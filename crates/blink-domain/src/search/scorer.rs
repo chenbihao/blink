@@ -12,6 +12,7 @@
 //! | 计算结果       | 1.0      | 精确命中，置信度最高                  |
 //! | Priority 插件  | >1.0     | 通过 BOOST_PRIORITY 加成置顶          |
 //! | 内置动作       | 1.2~2.0  | 硬编码分阶，默认高于应用              |
+//! | 系统入口       | 精确 1.5 / 模糊 [0,1] | 精确身份命中走 SYSTEM_EXACT_SCORE（0.29.4） |
 //! | 应用           | [0,1]    | fuzzy 分 + 历史加权后 top-relative    |
 //! | 文件           | [0,0.5]  | 刻意压低，避免干扰应用搜索            |
 //! | Inline 插件    | [0,1]    | 插件自行返回，clamp 限制              |
@@ -65,6 +66,18 @@ const BUILTIN_BASE_WEIGHT: f32 = 1.2;
 /// 设计值 1.5：让命中的 Priority 插件稳稳排在应用前面，
 /// 同时保留插件内部的排序关系（score 高的插件仍在前面）。
 const PRIORITY_BOOST: f32 = 1.5;
+
+/// 系统入口「精确身份命中」分数（0.29.4）。
+///
+/// 触发条件见 `system_entries::search`：查询与某变体的显示名/别名/英文名
+/// （忽略大小写）或其拼音首字母/全拼**完全相等**。
+///
+/// 设计值 1.5：与 builtin `KeywordExact` 同档——
+/// - 高于任何来源的模糊归一化榜首（≤1.0）：`hsz` 精确命中「回收站」首字母
+///   稳定压过 start_menu 池里以子序列凑中的全拼榜首（如 实时字幕 shishizimu）；
+/// - 低于 builtin `TitleContains`(2.0)：本体动作仍居上；
+/// - 低于应用最高理论分 1.0 + 历史上限 0.8 = 1.8：满档历史常用应用仍可反超（常用优先）。
+pub const SYSTEM_EXACT_SCORE: f32 = 1.5;
 
 /// Priority 占位符的分数（确保它在结果最顶端）。
 ///
@@ -227,7 +240,7 @@ pub fn file_search_score(rank: usize) -> f32 {
 /// source 优先级排名（小 = 靠前）。
 ///
 /// # 排序逻辑
-/// calc/color > builtin > start_menu > file > 插件
+/// calc/color > builtin > start_menu = system > file > 插件
 ///
 /// # 用途
 /// 1. fuse_items 二级排序（同分时的 tie-break）
@@ -237,7 +250,14 @@ pub fn source_rank(source: &str) -> u8 {
         "calc" => 0,
         "color" => 0, // 0.20.3：颜色字面量确定性匹配，与 calc 同梯队
         "builtin" => 1,
-        "start_menu" => 2,
+        // 0.29.4：系统入口与 start_menu 同档。**刻意不单独抬档**——两个来源都做
+        // 池内 top-relative 归一化（各自榜首恒 1.0），若 system 高于 start_menu，
+        // 任何查询下 system 池的弱子序列榜首都会凭档位压制 start_menu 的真实应用
+        // 命中；同档时平局由 fuse 的稳定排序交给先注册的 start_menu（应用优先），
+        // 精确命中场景由 `SYSTEM_EXACT_SCORE` 直接以分数胜出，不靠档位。
+        // 此前 "system" 未列，落入 `_ => 4`（插件最低档），平局被 start_menu 无差别
+        // 压过且语义失真。
+        "start_menu" | "system" => 2,
         "file" => 3,
         _ => 4, // 插件默认最低
     }
@@ -249,12 +269,13 @@ pub fn source_rank(source: &str) -> u8 {
 /// 给分数叠加 `SOURCE_BOOST_STEP * (4 - rank)`：
 /// - calc/color(0) → +0.8
 /// - builtin(1) → +0.6
-/// - start_menu(2) → +0.4
+/// - start_menu/system(2) → +0.4
 /// - file(3) → +0.2
 /// - 插件(4) → +0.0
 ///
 /// 步长 0.2 确保来源优先级在排序中有足够区分度，同时不碾压真实匹配质量差异
-/// （如 start_menu 精确匹配 1.0+0.4=1.4 仍低于 builtin 精确匹配 1.5+0.6=2.1）。
+/// （如 start_menu 精确匹配 1.0+0.4=1.4 仍低于 builtin 精确匹配 1.5+0.6=2.1；
+/// system 精确命中 1.5+0.4=1.9 高于 start_menu 榜首、低于 builtin KeywordExact）。
 const SOURCE_BOOST_STEP: f32 = 0.2;
 
 pub fn bake_source_boost(score: f32, source: &str) -> f32 {
@@ -383,6 +404,9 @@ mod tests {
         assert_eq!(source_rank("color"), 0);
         assert_eq!(source_rank("builtin"), 1);
         assert_eq!(source_rank("start_menu"), 2);
+        // 0.29.4：system 与 start_menu 同档（不高于 start_menu，避免归一化弱榜首
+        // 凭档位压制真实应用命中；不低于 file，脱离"插件最低"桶）
+        assert_eq!(source_rank("system"), 2);
         assert_eq!(source_rank("file"), 3);
         assert_eq!(source_rank("plugin"), 4);
         assert_eq!(source_rank("unknown"), 4);
@@ -396,9 +420,21 @@ mod tests {
         assert!((bake_source_boost(1.0, "builtin") - 1.6).abs() < 1e-6);
         // start_menu 加 0.4
         assert!((bake_source_boost(1.0, "start_menu") - 1.4).abs() < 1e-6);
+        // system 与 start_menu 同档，同样加 0.4
+        assert!((bake_source_boost(1.0, "system") - 1.4).abs() < 1e-6);
         // file 加 0.2
         assert!((bake_source_boost(1.0, "file") - 1.2).abs() < 1e-6);
         // 插件加 0.0
         assert!((bake_source_boost(1.0, "plugin") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn system_exact_score_tier_invariants() {
+        // 高于任何来源的模糊归一化榜首（≤1.0）
+        assert!(SYSTEM_EXACT_SCORE > 1.0);
+        // 低于 builtin TitleContains：本体动作仍居上
+        assert!(SYSTEM_EXACT_SCORE < BuiltinMatch::TitleContains.score());
+        // 满档历史应用（归一化 1.0 + 历史上限 0.8）仍可反超：常用优先
+        assert!(SYSTEM_EXACT_SCORE < 1.0 + HISTORY_BOOST_CEILING);
     }
 }

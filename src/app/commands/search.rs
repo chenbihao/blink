@@ -88,7 +88,9 @@ pub async fn search_apps(
     );
     for (i, item) in results.entries.iter().enumerate() {
         let detail = item.score_detail.as_deref().unwrap_or("");
-        tracing::trace!(
+        // 0.29.4：逐条结果从 trace 提到 debug——排序链路（fuzzy/归一化/历史/来源档）
+        // 是主流程的核心分支决策，设置页调到 debug 即可看完整排序依据，无需进 trace。
+        tracing::debug!(
             index = i,
             score = if detail.is_empty() {
                 format!("{:.4}", item.score)

@@ -4,7 +4,7 @@
 
 > 📖 **文档入口**：[docs/README.md](docs/README.md)（文档体系总览）→ [docs/product.md](docs/product.md)（产品是什么、为什么）→ [docs/specs/](docs/specs/)（怎么做·铁则）→ [docs/phases/](docs/phases/)（各版做了什么）。
 
-更新时间 20261029
+更新时间 20261126
 
 ---
 
@@ -73,6 +73,7 @@ cargo test -p blink-domain-stt
 | **热键默认不吞键** | hook 回调全程 `CallNextHookEx` 放行，Alt 仍可作系统修饰键。tap/hold 靠按压时长 + 期间是否出现其他键区分。**例外**：chord 独占模式下，主窗 Alt hold 时吞 chord 键 keydown（仅字母键），避免与其他软件 Alt+A 冲突；退出 chord mode 即恢复放行 |
 | **看门狗失焦检测** | 不依赖 `WM_ACTIVATE`，每 150ms 轮询 `GetForegroundWindow()`，按**进程 PID** 判定（非死比 HWND） |
 | **搜索双路匹配** | 同时对原始名和拼音首字母做 nucleo fuzzy 取最高分；历史 `ln(hit+1)*0.3` 加权（上限 0.8） |
+| **系统入口精确身份命中走确定性分** | 查询与条目名/别名/英文名或拼音首字母/全拼**完全相等** → `SYSTEM_EXACT_SCORE`=1.5（高于模糊归一化榜首、低于 builtin TitleContains 与满档历史应用分）；`source_rank` 中 system 与 start_menu 同档且**不可抬档**——归一化池各自榜首恒 1.0，档位加成实际决定"谁家榜首赢"，抬档会让弱子序列榜首压制真实应用命中 |
 | **图标懒加载** | 图标提取**不进搜索热路径**，由自定义协议 `blink-icon` 按需提供 |
 | **lnk_path 是 history 主键** | 扫描产生的路径字符串不可随意归一化/改写，否则历史权重 key 失配 |
 

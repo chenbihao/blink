@@ -1507,7 +1507,9 @@ fn emit_results(
             tracing::debug!("增量结果: 空结果标记(清除占位符)");
         } else {
             let detail = item.score_detail.as_deref().unwrap_or("");
-            tracing::trace!(
+            // 0.29.4：与 search_apps 同步返回的逐条结果一致，提到 debug——
+            // async lane 增量的排序依据同样属于主流程分支决策。
+            tracing::debug!(
                 index = i,
                 score = if detail.is_empty() {
                     format!("{:.4}", item.score)

@@ -39,6 +39,9 @@ impl SearchEngine for SystemShortcutEngine {
                     .get(&entry.history_key)
                     .copied()
                     .unwrap_or((0, 0));
+                // 0.29.4：补分数构成明细（与 start_menu 的 fuzzy/hist 同式），
+                // base=1.5 即 SYSTEM_EXACT_SCORE 精确身份命中，≤1.0 为池内归一化分。
+                let hist_boost = history_boost(hits, last);
                 SearchItem {
                     id: entry.id.clone(),
                     title: entry.title,
@@ -47,13 +50,13 @@ impl SearchEngine for SystemShortcutEngine {
                     } else {
                         "Windows 系统入口".into()
                     }),
-                    score: base_score + history_boost(hits, last),
+                    score: base_score + hist_boost,
                     action: SearchAction::SystemEntry {
                         entry_id: entry.id,
                         icon_path: entry.icon,
                     },
                     source: "system".into(),
-                    score_detail: None,
+                    score_detail: Some(format!("sys={:.2} hist=+{:.2}", base_score, hist_boost)),
                     context_aware: false,
                     color_list_hex: None,
                     pinned_until: 0,
@@ -89,6 +92,10 @@ mod tests {
         };
         let result = engine.search("编辑账户的环境变量", &ctx).await.remove(0);
         assert!(result.score > 1.0);
+        // 0.29.4：分数构成明细（base=1.5 精确身份命中 + 历史加权）
+        let detail = result.score_detail.as_deref().expect("system 结果应带 score_detail");
+        assert!(detail.starts_with("sys="), "{detail}");
+        assert!(detail.contains("hist=+"), "{detail}");
         let projected = result.into_app_entry();
         assert!(projected.lnk_path.is_empty());
         assert_eq!(projected.icon_path.as_deref(), Some("rundll32.exe"));

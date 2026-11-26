@@ -1,5 +1,8 @@
 pub mod catalog;
-use super::{AppEntry, fuzzy_entry_scores, to_pinyin_full, to_pinyin_initials};
+use super::{
+    AppEntry, fuzzy_entry_scores, to_pinyin_full, to_pinyin_initials,
+    scorer::SYSTEM_EXACT_SCORE,
+};
 use crate::config::StartMenuConfig;
 use blink_infra::platform::system_entries::{
     self as platform, Discovery, DiscoveryState, LaunchTarget,
@@ -173,10 +176,26 @@ impl SystemEntries {
             }
         }
         let max = scores.values().copied().max().unwrap_or(1).max(1) as f32;
+        // 0.29.4 精确身份命中：查询与某变体的显示名/别名/英文名（忽略大小写）或其
+        // 拼音首字母/全拼**完全相等** → 给确定性 `SYSTEM_EXACT_SCORE`，不再随池内
+        // top-relative 归一化浮动。动机：归一化把"本池最弱榜首"也抬到 1.0，跨来源
+        // 同分时 start_menu 凭先注册平局反超——"hsz" 精确命中「回收站」首字母
+        // 却排在全拼子序列命中的 UWP 应用（实时字幕 shishizimu）之后。
+        let q = query.trim().to_lowercase();
+        let exact: std::collections::HashSet<&str> = matches
+            .iter()
+            .flat_map(|variants| variants.iter())
+            .filter(|v| q == v.pinyin_name || q == v.pinyin_full || q == v.name.to_lowercase())
+            .map(|v| v.lnk_path.as_str())
+            .collect();
         let mut results: Vec<_> = entries
             .iter()
             .filter_map(|entry| {
-                let score = *scores.get(entry.id.as_str())? as f32 / max;
+                let score = if exact.contains(entry.id.as_str()) {
+                    SYSTEM_EXACT_SCORE
+                } else {
+                    *scores.get(entry.id.as_str())? as f32 / max
+                };
                 let mut entry = entry.clone();
                 if language.starts_with("en") && !entry.english.is_empty() {
                     entry.title = entry.english.clone();
@@ -481,6 +500,35 @@ mod tests {
             assert!(service.resolve("system:control_panel").is_some());
         }
     }
+    /// 0.29.4：精确身份命中（查询 == 变体名/别名/英文名或拼音首字母/全拼）给
+    /// 确定性 `SYSTEM_EXACT_SCORE`，不再随池内 top-relative 归一化浮动。
+    #[tokio::test]
+    async fn exact_identity_hit_pins_score_above_normalized_pool() {
+        if !cfg!(windows) {
+            return;
+        }
+        let service = SystemEntries::new(StartMenuConfig::default());
+        // 首字母精确：hsz == 回收站 initials
+        let results = service.search("hsz", "zh");
+        assert_eq!(
+            results[0].0.id, "system:recycle_bin",
+            "hsz 精确命中回收站应排第一"
+        );
+        assert!((results[0].1 - SYSTEM_EXACT_SCORE).abs() < 1e-6);
+        assert!(
+            results.iter().skip(1).all(|(_, s)| *s <= 1.0),
+            "非精确命中保持池内归一化 ≤ 1.0"
+        );
+        // 全拼精确：huishouzhan == 回收站 pinyin_full
+        let full = service.search("huishouzhan", "zh");
+        assert_eq!(full[0].0.id, "system:recycle_bin");
+        assert!((full[0].1 - SYSTEM_EXACT_SCORE).abs() < 1e-6);
+        // 中文名精确：查询 == 变体显示名
+        let zh = service.search("回收站", "zh");
+        assert_eq!(zh[0].0.id, "system:recycle_bin");
+        assert!((zh[0].1 - SYSTEM_EXACT_SCORE).abs() < 1e-6);
+    }
+
     #[test]
     fn common_aliases_pinyin_languages_and_identity() {
         if !cfg!(windows) {
@@ -508,6 +556,123 @@ mod tests {
         assert_ne!(system.id, advanced.id);
         assert_ne!(system.history_key, advanced.history_key);
     }
+    #[tokio::test]
+    #[ignore = "本机 Windows 只读回放：hsz 排序诊断（发现路径/原始分/混合排序，见 0.29.4）"]
+    async fn replay_hsz_ranking_diagnosis() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let Some(discovery) = platform::discover().unwrap() else {
+            return;
+        };
+        let service = SystemEntries::new(StartMenuConfig {
+            discover_system_settings: true,
+            ..Default::default()
+        });
+        service.finish(0, ready(convert(discovery)));
+
+        let results = service.search("hsz", "zh");
+        println!("=== 系统入口 search(hsz) top15（归一化后） ===");
+        for (e, s) in results.iter().take(15) {
+            println!("  score={:.4}  title={}  id={}", s, e.title, e.id);
+        }
+
+        // 定位"实时字幕"/"回收站"相关 variant 的原始分与命中字段
+        let state = service.state.read().unwrap();
+        let mut subs: Vec<AppEntry> = Vec::new();
+        for m in &state.matches {
+            for v in m.iter() {
+                if v.name.contains("字幕")
+                    || v.name.contains("回收")
+                    || v.name.to_lowercase().contains("caption")
+                {
+                    subs.push(v.clone());
+                }
+            }
+        }
+        println!("=== 相关 variants（name / pinyin / full / lnk） ===");
+        for v in &subs {
+            println!(
+                "  name={:?} py={:?} full={:?} lnk={}",
+                v.name, v.pinyin_name, v.pinyin_full, v.lnk_path
+            );
+        }
+        println!("=== 上述 variants 对 hsz 的原始分 ===");
+        for (score, e) in fuzzy_entry_scores("hsz", &subs) {
+            println!(
+                "  raw={}  variant={:?} py={:?} full={:?} lnk={}",
+                score, e.name, e.pinyin_name, e.pinyin_full, e.lnk_path
+            );
+        }
+
+        // 开始菜单引擎（lnk + UWP）对 hsz 的召回
+        let mut apps = crate::search::scan_start_menu(4);
+        apps.extend(crate::search::scan_apps_folder());
+        println!("=== start_menu/UWP 中含字幕/回收的条目 ===");
+        for e in apps
+            .iter()
+            .filter(|e| e.name.contains("字幕") || e.name.contains("回收"))
+        {
+            println!(
+                "  name={:?} py={:?} full={:?} path={}",
+                e.name, e.pinyin_name, e.pinyin_full, e.lnk_path
+            );
+        }
+        let top = crate::search::fuzzy_score_entries("hsz", &apps, 10);
+        println!("=== start_menu search(hsz) top10 原始分 ===");
+        for (s, e) in &top {
+            println!("  raw={}  name={:?}  path={}", s, e.name, e.lnk_path);
+        }
+
+        // ── 完整混合流程复现：开始菜单引擎 + 系统入口引擎 + fuse 排序（空 history） ──
+        use crate::search::engine::SearchEngine;
+        let history = std::collections::HashMap::new();
+        let snapshot = blink_infra::platform::context::ContextSnapshot::default();
+        let ctx = crate::search::QueryContext {
+            history: &history,
+            snapshot: &snapshot,
+            disabled_builtin_actions: &[],
+            disabled_context_bindings: &[],
+            language: "zh",
+            takeover_keyword: None,
+        };
+        let sm = crate::search::StartMenuEngine::with_config(StartMenuConfig {
+            discover_system_settings: true,
+            ..Default::default()
+        });
+        sm.prewarm().await;
+        let sys = crate::search::system_shortcuts::SystemShortcutEngine::with_config(StartMenuConfig {
+            discover_system_settings: true,
+            ..Default::default()
+        });
+        let mut all = sm.search("hsz", &ctx).await;
+        all.extend(sys.search("hsz", &ctx).await);
+        let rank = |s: &str| match s {
+            "calc" | "color" => 0,
+            "builtin" => 1,
+            "start_menu" | "system" => 2,
+            "file" => 3,
+            _ => 4,
+        };
+        all.sort_by(|x, y| {
+            y.score
+                .partial_cmp(&x.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| rank(&x.source).cmp(&rank(&y.source)))
+        });
+        println!("=== 最终混合排序 top10 ===");
+        for it in all.iter().take(10) {
+            println!(
+                "  score={:.4} [{}] {} ({})",
+                it.score,
+                it.source,
+                it.title,
+                it.score_detail.as_deref().unwrap_or("-")
+            );
+        }
+    }
+
     #[test]
     #[ignore = "本机 Windows 只读目录与搜索快照回放"]
     fn replay_installed_discovery_and_snapshot_search() {
