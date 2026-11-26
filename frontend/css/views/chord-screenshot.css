@@ -318,7 +318,7 @@ body.image-editor-mode #canvas.long-image-editing {
     gap: 8px;
     pointer-events: none;
     transform: translate(-50%, -50%);
-    background: rgba(24, 24, 32, 0.96);
+    background: rgba(24, 24, 32, 0.3);
     border: 1px solid rgba(255, 255, 255, 0.15);
     border-radius: var(--radius-md);
     padding: 14px 22px;

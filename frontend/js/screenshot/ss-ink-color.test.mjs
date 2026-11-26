@@ -1,4 +1,5 @@
-//! 原文字色采样（sampleOriginalInkColorFromPixels）测试（0.23.x）。
+//! 原文字色采样（sampleOriginalInkColorFromPixels）测试（0.23.x；0.29.4 随配色算法
+//! 迁入 overlay-ink-color.js 改为直接导入纯模块，不再需要 DOM mock）。
 //!
 //! 覆盖嵌字字色匹配的核心行为：
 //! 1. 白底黑字 / 白底彩字 → 采出接近原文字的颜色
@@ -6,46 +7,19 @@
 //! 3. 低对比文字（#eee on white）→ null；合法浅灰（#999）→ 保留
 //! 4. solid 白底策略 + 深底白字 → null（防白底画白字）
 //! 5. rect 越界钳制 / 空输入 → 不崩、正确返回
+//! 6. 0.29.4：「模糊背景」档中性字色按底选并保证 4.5:1；配置值 → 图层样式换算
 
 import {describe, test} from 'node:test';
 import assert from 'node:assert';
-
-// Mock window before importing production modules (ss-state → api.js → tauri.js)
-globalThis.window = globalThis;
-globalThis.document = {
-    getElementById: () => null,
-    createElement: () => ({
-        style: {},
-        setAttribute() {
-        },
-        removeAttribute() {
-        },
-        addEventListener() {
-        },
-        appendChild() {
-        },
-    }),
-    body: {
-        appendChild() {
-        },
-        contains: () => false,
-        classList: {add() {
-        }, remove() {
-        }},
-    },
-    addEventListener() {
-    },
-    removeEventListener() {
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-};
 
 const {sampleOriginalInkColorFromPixels, sampleOriginalInkColorsFromPixels,
     sampleAverageBackgroundColorFromPixels, chooseStableTranslatedInk,
     buildInkSegments, quantizeInkColors, wcagContrastRatio,
     countSolidInkClusters, isCodeLikeInkLayout,
-    mergeTranslatedInkFragments, alignInkColorsToWords} = await import('./annotation-engine.js');
+    mergeTranslatedInkFragments, alignInkColorsToWords,
+    chooseNeutralInk, measurePatchTone, patchToneFromColor, relativeLuminance, parseRgb,
+    normalizeTranslateOverlayStyle, resolveOverlayStyle, NEUTRAL_INK_MIN_CONTRAST,
+} = await import('./overlay-ink-color.js');
 
 /** 构造 ImageData 样例。fill(x, y) → [r, g, b]。 */
 function makeImage(w, h, fill) {
@@ -697,5 +671,123 @@ describe('alignInkColorsToWords — 词单元染色对齐', () => {
         assert.strictEqual(alignInkColorsToWords(null, null), null);
         // 单字符输入返回内容一致的新数组
         assert.deepStrictEqual(alignInkColorsToWords('a', [BLUE]), [BLUE]);
+    });
+});
+
+describe('measurePatchTone — 底的明暗分布（0.29.4）', () => {
+    const lumOf = (g) => relativeLuminance({r: g, g: g, b: g});
+
+    test('空输入 → null', () => {
+        assert.strictEqual(measurePatchTone(null), null);
+        assert.strictEqual(measurePatchTone(new Uint8ClampedArray(0)), null);
+    });
+
+    test('平整底：低端 = 高端 = 该颜色的 WCAG 亮度', () => {
+        const tone = measurePatchTone(makeImage(8, 4, () => [100, 150, 200]).data);
+        const lum = relativeLuminance({r: 100, g: 150, b: 200});
+        assert.ok(Math.abs(tone.minLum - lum) < 1e-9 && Math.abs(tone.maxLum - lum) < 1e-9);
+        assert.deepStrictEqual(tone.minRgb, {r: 100, g: 150, b: 200});
+        assert.deepStrictEqual(tone.maxRgb, {r: 100, g: 150, b: 200});
+    });
+
+    test('≤2% 的离群亮像素不抬高暗底的高端', () => {
+        const img = makeImage(101, 2, () => [30, 30, 30]);   // 202 像素暗底
+        img.data.fill(255, 0, 8);                       // 前 2 个像素（≈1%）纯白
+        const tone = measurePatchTone(img.data);
+        assert.ok(Math.abs(tone.maxLum - lumOf(30)) < 1e-9, '1% 白点是离群点，不该进高端');
+        assert.ok(Math.abs(tone.minLum - lumOf(30)) < 1e-9);
+    });
+
+    test('超过 2% 的亮部如实计入高端', () => {
+        const img = makeImage(101, 2, () => [30, 30, 30]);
+        img.data.fill(255, 0, 20);                      // 5 个像素（≈2.5%）纯白
+        assert.ok(measurePatchTone(img.data).maxLum > 0.99);
+    });
+
+    test('半明半暗：两端各自反映真实明暗', () => {
+        const img = makeImage(100, 2, () => [0, 0, 0]);
+        img.data.fill(255, 100 * 4);                    // 右半 100 像素纯白
+        const tone = measurePatchTone(img.data);
+        assert.strictEqual(tone.minLum, 0);
+        assert.ok(tone.maxLum > 0.99);
+    });
+
+    test('count 限定参与统计的像素数', () => {
+        const img = makeImage(10, 1, () => [0, 0, 0]);
+        img.data.fill(255, 5 * 4);                      // 后 5 个像素纯白
+        assert.strictEqual(measurePatchTone(img.data, 5).maxLum, 0);
+        assert.ok(measurePatchTone(img.data).maxLum > 0.99);
+    });
+});
+
+describe('chooseNeutralInk — 中性字色与 scrim（0.29.4）', () => {
+    const grey = (g) => ({r: g, g: g, b: g});
+    // 不锁死调参值：远离翻转带的灰阶用柔和色，纯白/纯黑只出现在翻转带附近
+    const SOFT_LIGHT = '#f5f5f5', SOFT_DARK = '#111111';
+
+    test('平整底 0–255：对比度 ≥ 4.5、不加 scrim、极性正确', () => {
+        let strong = 0;
+        for (let g = 0; g <= 255; g++) {
+            const r = chooseNeutralInk(patchToneFromColor(grey(g)));
+            assert.strictEqual(r.scrim, null, `灰阶 ${g} 不应加 scrim`);
+            assert.ok(wcagContrastRatio(parseRgb(r.ink), grey(g)) >= NEUTRAL_INK_MIN_CONTRAST, `灰阶 ${g} 对比度不足`);
+            assert.ok(Math.abs(r.contrast - wcagContrastRatio(parseRgb(r.ink), grey(g))) < 1e-9);
+            if (g <= 110) assert.strictEqual(r.ink, SOFT_LIGHT, `灰阶 ${g}`);
+            if (g >= 126) assert.strictEqual(r.ink, SOFT_DARK, `灰阶 ${g}`);
+            if (r.ink === '#ffffff' || r.ink === '#000000') strong++;
+        }
+        assert.ok(strong >= 1 && strong <= 16, `纯白/纯黑应只出现在浅深翻转带，实际 ${strong} 个灰阶`);
+    });
+
+    test('tone 缺省按白色底处理 → 深色字', () => {
+        const r = chooseNeutralInk(null);
+        assert.strictEqual(r.ink, SOFT_DARK);
+        assert.strictEqual(r.scrim, null);
+        assert.ok(Math.abs(r.contrast - wcagContrastRatio(parseRgb(SOFT_DARK), grey(255))) < 1e-9);
+    });
+
+    test('明暗跨度大：返回 scrim，强度是达到可读的最小档', () => {
+        const half = {minLum: 0, maxLum: 1, minRgb: grey(0), maxRgb: grey(255)};
+        const r = chooseNeutralInk(half);
+        assert.ok(r.scrim, '黑白各半的底必须加 scrim');
+        const m = /^rgba\((\d+), \d+, \d+, (0\.\d\d)\)$/.exec(r.scrim);
+        assert.ok(m, `scrim 形如 rgba(k, k, k, a)：${r.scrim}`);
+        const k = Number(m[1]);
+        const a = Number(m[2]);
+        // scrim 与字色同侧：深字配提亮（白层）、浅字配压暗（黑层）
+        const darkInk = r.ink === '#000000';
+        assert.strictEqual(r.ink, darkInk ? '#000000' : '#ffffff', '加 scrim 时用最强候选');
+        assert.strictEqual(k, darkInk ? 255 : 0);
+        const worst = darkInk ? grey(0) : grey(255);
+        const lift = (alpha) => ({
+            r: worst.r + (k - worst.r) * alpha,
+            g: worst.g + (k - worst.g) * alpha,
+            b: worst.b + (k - worst.b) * alpha,
+        });
+        assert.ok(wcagContrastRatio(parseRgb(r.ink), lift(a)) >= NEUTRAL_INK_MIN_CONTRAST, 'scrim 后最坏处可读');
+        assert.ok(wcagContrastRatio(parseRgb(r.ink), lift(a - 0.02)) < NEUTRAL_INK_MIN_CONTRAST, '再小一档就不够');
+        assert.ok(Math.abs(r.contrast - wcagContrastRatio(parseRgb(r.ink), lift(a))) < 1e-9);
+    });
+
+    test('两侧候选都不够但跨度有限：仍按最小干预加 scrim，字色与 scrim 同侧', () => {
+        const r = chooseNeutralInk({minLum: 0.05, maxLum: 0.5, minRgb: grey(63), maxRgb: grey(188)});
+        assert.ok(r.scrim);
+        assert.ok(['#ffffff', '#000000'].includes(r.ink));
+        assert.ok(r.contrast >= NEUTRAL_INK_MIN_CONTRAST);
+    });
+});
+
+describe('配色样式换算：配置值 → 图层样式（0.29.4）', () => {
+    test('缺省 / 未知值 → 安全默认：模糊底 + 中性字', () => {
+        for (const v of [undefined, null, '', 'blurNeutral', 'garbage', 0, {}, true]) {
+            assert.deepStrictEqual(resolveOverlayStyle(v), {inkMode: 'neutral', bgStrategy: 'blur'}, `输入 ${String(v)}`);
+        }
+        assert.strictEqual(normalizeTranslateOverlayStyle(undefined), 'blurNeutral');
+        assert.strictEqual(normalizeTranslateOverlayStyle('blurNeutral'), 'blurNeutral');
+    });
+
+    test('sampled → 平均色底 + 采样字色', () => {
+        assert.deepStrictEqual(resolveOverlayStyle('sampled'), {inkMode: 'sampled', bgStrategy: 'average'});
+        assert.strictEqual(normalizeTranslateOverlayStyle('sampled'), 'sampled');
     });
 });

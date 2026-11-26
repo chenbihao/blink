@@ -902,7 +902,7 @@ fn try_reinstall_if_safe() {
 /// 回调漏收”的平台差异。初装和心跳重装必须共用这一个入口，防止参数再次漂移。
 unsafe fn install_low_level_keyboard_hook() -> windows::core::Result<HHOOK> {
     let module = unsafe { GetModuleHandleW(None)? };
-    tracing::debug!(
+    tracing::trace!(
         module_ptr = module.0 as usize,
         "installing WH_KEYBOARD_LL with executable module"
     );
@@ -952,7 +952,7 @@ fn do_reinstall(reason: state::ReinstallReason) -> bool {
             Ok(new_hook) => {
                 *slot = Some(new_hook);
                 let new_generation = HOOK_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-                tracing::info!(
+                tracing::trace!(
                     ?reason,
                     old_generation,
                     new_generation,

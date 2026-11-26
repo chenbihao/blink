@@ -146,6 +146,7 @@ Summon: `Alt+A` in the main window (empty input; can be promoted to a global hot
 | Double-click full-screen copy | Double-click the dim overlay without a selection | Copies the whole screen |
 | Right-click has three meanings | No selection = cancel / annotating = copy region / selecting text = text menu | One right-click, three semantics |
 | Silent text layer | OCR runs in the background right after you select | Drag-select text, then press `Ctrl+C` to copy; right-click can copy all text. Double-click still confirms copying the screenshot. Recognition does not open the panel automatically; click "Extract text" when needed |
+| Translation overlay colors | Settings → Chord → Screenshot → Translation overlay colors | Default "Blurred background": a blurred backdrop with a light or dark neutral text picked from it. Switch to "Enhanced color detection" to restore the original text and background colors (colored links, syntax highlighting) — small text on dark UIs may look tinted |
 | Pixel magnifier | Follows automatically during selection | Built-in hints: `Shift` toggles HEX/RGB/HSL, `C` copies the color |
 | Eyedropper | "Pick from screenshot" in the color panel | Full-screen click sampling; arrow keys fine-tune by 1px; `Esc` exits only the picker, not the screenshot |
 | Arrow-key nudge | Arrow keys in annotation mode | Moves the region by 1 physical pixel |

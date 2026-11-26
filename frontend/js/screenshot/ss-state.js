@@ -69,7 +69,10 @@ export const ss = {
         controlSnapDeadlineMs: 1000,
         controlSnapMinSize: 50,
         windowEdgeSnap: 10,
-        preselectionCutout: true
+        preselectionCutout: true,
+        // 0.29.4：「翻译图层颜色渲染」blurNeutral（模糊背景，默认）| sampled（算法增强识别颜色）。
+        // 默认值即安全默认：配置未加载/读取失败时译文图层走模糊底 + 中性字。
+        translateOverlayStyle: 'blurNeutral'
     },
     selectionRevision: 0,
     translationRevision: 0,

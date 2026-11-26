@@ -69,8 +69,44 @@ export function hasText(value) {
  * OCR 结果 → overlay 行数组（`toOverlayLines`）已移入 annotation-engine.js——
  * 识别/翻译嵌图/静默划词（截图窗口）与 pin 右键翻译覆盖（pin 窗口）两窗口共用，
  * 避免 char_boxes→line_index 映射语义双份漂移。
+ * 0.29.4：`resolveOverlayStyle`（「翻译图层颜色渲染」配置值 → 图层配色样式）与之同源，
+ * 实现在 overlay-ink-color.js，经 annotation-engine 透传。
  */
-import {toOverlayLines} from './annotation-engine.js';
+import {toOverlayLines, resolveOverlayStyle} from './annotation-engine.js';
+
+/**
+ * 0.29.4：按「翻译图层颜色渲染」设置得到图层配色样式。
+ * 配置值 → 样式的换算只在 resolveOverlayStyle 一处；配置尚未加载或读取失败时
+ * ss.screenshotConfig 保持默认值，即安全默认（模糊背景）。
+ */
+function overlayStyleFromConfig() {
+    return resolveOverlayStyle(ss.screenshotConfig?.translateOverlayStyle);
+}
+
+/**
+ * 0.29.4：设置变更后把新样式套到已存在的图层（无图层或样式未变时无操作）。
+ * 由 index.js 在截图配置加载/重载完成后调用。
+ *
+ * 算法增强档的背景策略是用户在 OCR 面板里的临时选择，配置重载不该冲掉它——所以
+ * 目标是算法增强档时只同步字色模式；目标是模糊背景档时底固定为模糊，两个维度一起落。
+ */
+export function applyOverlayStyleFromConfig() {
+    if (!annot.hasOverlay()) return;
+    const style = overlayStyleFromConfig();
+    annot.setOverlayStyle(style.inkMode === 'neutral' ? style : {inkMode: style.inkMode});
+    syncBgStrategyVisibility();
+}
+
+/**
+ * 0.29.4：「模糊背景」档的底固定为高斯模糊，背景策略下拉无意义 → 整项隐藏；
+ * 算法增强档恢复可见。面板不存在时无操作。
+ */
+function syncBgStrategyVisibility(panel = document.getElementById('ocr-panel')) {
+    const item = panel ? panel.querySelector('.ocr-adv-bg') : null;
+    if (item) {
+        item.classList.toggle('hidden', (annot.getOverlay()?.inkMode ?? 'sampled') === 'neutral');
+    }
+}
 
 export function showSelLoading(text) {
     const el = document.getElementById('sel-loading');
@@ -419,6 +455,10 @@ export async function doTranslateAndPin() {
 
     ss._translateAndPinPending = true;
     const jobEpoch = ss.editorSession.epoch;
+    // 0.29.4：任务自持的像素快照（前端 spec §5.1）——二次合成的采样只用它，不再读截图
+    // 会话的全局像素：任何 await 之后会话都可能已重置/重选，全局像素已换成别的图。
+    // ImageData 由 getImageData 产生且引擎从不改写，持有引用即持有快照。
+    const jobImageData = annot.getCropImageData();
     let rawPng = null;
     let pinned = false;
     let jobWidth = 0;
@@ -507,11 +547,11 @@ export async function doTranslateAndPin() {
             return;
         }
 
-        // 2b. 构造任务局部 overlay（最终 Pin 合成以此为准）
+        // 2b. 构造任务局部 overlay（最终 Pin 合成以此为准；配色样式跟随设置，0.29.4 起不再写死平均色）
         const jobOverlay = {
             lines: lines.map((l) => ({...l, dstText: null, bgColor: null, inkColor: null})),
             mode: 'translated',
-            bgStrategy: 'average',
+            ...overlayStyleFromConfig(),
             fontScale: 1.0,
             showOriginal: false,
             translationTargetLang: null,
@@ -554,12 +594,13 @@ export async function doTranslateAndPin() {
             redrawAnnotFull();
         }
 
-        // 2e. 用 job-local 合成链路生成译文 PNG（不依赖 ss.annotCanvas）
+        // 2e. 用 job-local 合成链路生成译文 PNG（不依赖 ss.annotCanvas；像素源用任务自持快照）
         const translatedPng = await composeTranslatedPinPng({
             rawPng,
             overlay: jobOverlay,
             width: jobWidth,
             height: jobHeight,
+            imageData: jobImageData,
         });
 
         if (!translatedPng) {
@@ -699,6 +740,7 @@ export function activateSilentOcrReading(result) {
     annot.setOverlay({
         lines: nonEmpty,
         mode: null,
+        ...overlayStyleFromConfig(),
     });
     enterReadingMode(result);
 }
@@ -714,6 +756,7 @@ function activateOverlay(result, opts = {}) {
     annot.setOverlay({
         lines: nonEmpty,
         mode,
+        ...overlayStyleFromConfig(),
     });
     ss.ocrResultCache = result;
     // 新 OCR 结果 → 旧译文与引擎/错误信息作废（译文徽标、失败提示不残留）
@@ -894,7 +937,7 @@ export function showOcrResult(result, options = {}) {
     <textarea id="ocr-textarea-source" class="ocr-panel-textarea" spellcheck="false"></textarea>
     <textarea id="ocr-textarea-translated" class="ocr-panel-textarea" spellcheck="false" hidden placeholder="点击翻译按钮生成译文"></textarea>
     <div class="ocr-panel-adv">
-      <label class="ocr-adv-item">
+      <label class="ocr-adv-item ocr-adv-bg">
         <span>嵌图背景</span>
         <select id="ocr-bg-strategy">
           <option value="average">平均色</option>
@@ -927,6 +970,8 @@ export function showOcrResult(result, options = {}) {
     const translateBtn = panel.querySelector('#ocr-translate');
     const copyBtn = panel.querySelector('#ocr-copy');
     const bgStrategySelect = panel.querySelector('#ocr-bg-strategy');
+    // 0.29.4：「模糊背景」档隐藏背景策略下拉（见 syncBgStrategyVisibility）
+    syncBgStrategyVisibility(panel);
     const fontScaleInput = panel.querySelector('#ocr-font-scale');
     const fontScaleVal = panel.querySelector('#ocr-font-scale-val');
 
@@ -1165,12 +1210,8 @@ export function showOcrResult(result, options = {}) {
         bgStrategySelect.addEventListener('change', () => {
             const cur = annot.getOverlay();
             if (!cur) return;
-            annot.setOverlay({
-                lines: cur.lines,
-                mode: cur.mode,
-                bgStrategy: bgStrategySelect.value,
-                targetLang: cur.translationTargetLang,
-            });
+            // 0.29.4：原地改样式（保留 loading 等瞬态；缓存由引擎按需清空）
+            annot.setOverlayStyle({bgStrategy: bgStrategySelect.value});
             redrawAnnotFull();
         });
     }

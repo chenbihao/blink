@@ -1643,6 +1643,20 @@ input[type="number"]::-webkit-outer-spin-button {
     gap: 4px;
 }
 
+/* 0.29.4：截图详情区的下拉（翻译图层颜色渲染）。与插件配置项下拉同规格
+   （.plugin-field-row select），控件左缘对齐同区块其它字段；颜色全走主题变量。 */
+.chord-screenshot-detail select.screenshot-field {
+    width: 220px;
+    flex-shrink: 0;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--surface-2);
+    border-radius: var(--radius-md);
+    padding: 6px 10px;
+    font-size: var(--text-md);
+    height: 32px;
+}
+
 .chord-clipboard-detail input[type="number"],
 .chord-clipboard-detail input[type="text"] {
     width: 180px;

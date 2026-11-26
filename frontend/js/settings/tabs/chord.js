@@ -119,7 +119,7 @@ async function readChordActions() {
         console.warn("load global hotkey statuses failed:", e);
     }
 
-    // 截图详细配置（0.11.10-b：预热 OCR 开关）——仅 screenshot 动作展开时用
+    // 截图详细配置（0.11.10-b 起；预热 OCR、预选提亮、翻译图层配色等）——仅 screenshot 动作展开时用
     let screenshotCfg = null;
     try {
         const sc = await invoke("get_config_section", {key: "screenshot:config"});
@@ -131,10 +131,15 @@ async function readChordActions() {
             controlSnap: sc?.controlSnap === true,
             windowEdgeSnap: sc?.windowEdgeSnap ?? 10,
             preselectionCutout: sc?.preselectionCutout !== false,
+            // 0.29.4：只有 'sampled' 是算法增强档，其余（缺省/未知）落安全默认「模糊背景」
+            translateOverlayStyle: sc?.translateOverlayStyle === "sampled" ? "sampled" : "blurNeutral",
         };
     } catch (e) {
         console.warn("load screenshot config failed:", e);
-        screenshotCfg = {prewarmOcr: true, scrollDebug: false, ocrDebug: false, controlSnap: true, windowEdgeSnap: 10, preselectionCutout: true};
+        screenshotCfg = {
+            prewarmOcr: true, scrollDebug: false, ocrDebug: false, controlSnap: true,
+            windowEdgeSnap: 10, preselectionCutout: true, translateOverlayStyle: "blurNeutral",
+        };
     }
 
     // 后端配置是已确认状态的真源。每次完整加载时重建快照，确保首次保存
@@ -749,8 +754,9 @@ function renderClipboardDetail(cfg) {
 /**
  * 渲染截图详细配置区块（screenshot 动作展开体内，0.11.10-b）。
  *
- * 目前只承载 `prewarm_ocr`（拖完选区就后台跑 OCR,让「识别」/「翻译」秒响应）。
- * 后续 0.11.10-i/j 的背景遮罩策略等也归到此区。
+ * 承载截图行为开关与参数，自上而下：预热 OCR、预选区提亮、（仅开发者可见的）诊断
+ * 开关、控件级吸附、翻译图层颜色渲染（0.29.4 下拉，按用户要求放在控件级吸附下方）。
+ * 带 `.screenshot-field` 的控件由 bindRowEvents 统一接 change → saveScreenshotDetail（整份提交）。
  */
 function renderScreenshotDetail(cfg) {
     cfg = cfg || {
@@ -763,7 +769,9 @@ function renderScreenshotDetail(cfg) {
         controlSnapMinSize: 50,
         windowEdgeSnap: 10,
         preselectionCutout: true,
+        translateOverlayStyle: "blurNeutral",
     };
+    const sampled = cfg.translateOverlayStyle === "sampled";
     return `<div class="chord-screenshot-detail">
 <button class="btn-small screenshot-customize" type="button">${t("ss.customize")}</button>
 <div class="chord-field">
@@ -810,6 +818,15 @@ function renderScreenshotDetail(cfg) {
 <input type="checkbox" class="screenshot-field" data-field="control_snap" ${cfg.controlSnap === true ? "checked" : ""} />
 <span class="slider"></span>
 </label>
+</div>
+<div class="chord-field">
+<label class="setting-label chord-field-label">${t("chord.screenshot.translate_overlay_style.label")}
+<span class="field-hint-icon" title="${escapeAttr(t("chord.screenshot.translate_overlay_style.hint"))}">ⓘ</span>
+</label>
+<select class="screenshot-field chord-field-select" data-field="translate_overlay_style">
+<option value="blurNeutral" ${sampled ? "" : "selected"}>${t("chord.screenshot.translate_overlay_style.blur")}</option>
+<option value="sampled" ${sampled ? "selected" : ""}>${t("chord.screenshot.translate_overlay_style.sampled")}</option>
+</select>
 </div>
 <!-- 
 <div class="chord-field control-snap-params" style="${cfg.controlSnap === true ? "" : "display:none"}">
@@ -1195,8 +1212,10 @@ async function startRecording(btn) {
 }
 
 /**
- * 保存截图 detail（0.11.10-b：目前只 prewarm_ocr 一个字段）。
- * 走 set_config('screenshot_config', {...})——后端按 key 路由到 screenshot:config 分片。
+ * 保存截图 detail（0.11.10-b 起；预热 OCR、预选提亮、翻译图层配色、控件吸附及其参数）。
+ * 走 saveConfig('screenshot_config', {...})——后端按 key 路由到 screenshot:config 分片。
+ * 后端是按前端提交的对象整份反序列化（缺字段落 serde 默认），所以这里必须带上
+ * 本区块管理的**全部**字段，漏一个就会被重置为默认值。
  */
 async function saveScreenshotDetail(container) {
     const detail = container.querySelector(".chord-screenshot-detail");
@@ -1211,6 +1230,9 @@ async function saveScreenshotDetail(container) {
         const controlSnapDeadlineMs = parseInt(detail.querySelector('[data-field="control_snap_deadline_ms"]')?.value, 10) || 1000;
         const controlSnapMinSize = parseInt(detail.querySelector('[data-field="control_snap_min_size"]')?.value, 10) || 50;
         const windowEdgeSnap = parseInt(detail.querySelector('[data-field="window_edge_snap"]')?.value, 10) || 10;
+        // 0.29.4：翻译图层配色；下拉缺失或取值异常时回落安全默认
+        const overlayStyleEl = detail.querySelector('[data-field="translate_overlay_style"]');
+        const translateOverlayStyle = overlayStyleEl?.value === "sampled" ? "sampled" : "blurNeutral";
         await saveConfig("screenshot_config", {
             prewarmOcr,
             scrollDebug,
@@ -1220,7 +1242,8 @@ async function saveScreenshotDetail(container) {
             controlSnapDepth,
             controlSnapDeadlineMs,
             controlSnapMinSize,
-            windowEdgeSnap
+            windowEdgeSnap,
+            translateOverlayStyle
         });
     } catch (e) {
         console.error("save screenshot detail failed:", e);
@@ -1259,6 +1282,8 @@ function escapeAttr(str) {
 
 export const __test__ = {
     bindRowEvents,
+    renderScreenshotDetail,
+    saveScreenshotDetail,
     retryGlobalBinding,
     globalStatusBlockHtml,
     globalRetries,

@@ -500,10 +500,16 @@ function cleanupLongCapture() {
  * 不读取 ss.screenshot、ss.annotCanvas、ss.editorSession.baseCanvas。
  * 专供「翻译并 Pin」后台第二次合成使用，避免依赖已可能被清理的全局 canvas。
  *
- * @param {{ rawPng: Uint8Array, overlay: object|null, width: number, height: number }} opts
+ * 0.29.4：嵌图渲染的像素源由本函数显式给出（前端 spec §5.1 跨窗口任务自持快照）——
+ * 模糊取样用本任务解码出的 ImageBitmap（不含已画的译文）；采样用调用方在任务启动时
+ * 取得的 `imageData`（与原图同坐标系）。此前这里读的是标注引擎的会话全局像素，
+ * 会话重置/重选后已换成别的图，模糊无源还会静默退成白板。
+ *
+ * @param {{ rawPng: Uint8Array, overlay: object|null, width: number, height: number, imageData?: ImageData|null }} opts
+ *   `imageData` 缺省时才从本画布读一份（大图代价高，仅兜底）
  * @returns {Promise<Uint8Array|null>} PNG bytes
  */
-export async function composeTranslatedPinPng({rawPng, overlay, width, height}) {
+export async function composeTranslatedPinPng({rawPng, overlay, width, height, imageData = null}) {
     if (!rawPng) {
         throw new Error('composeTranslatedPinPng: rawPng is null');
     }
@@ -519,16 +525,20 @@ export async function composeTranslatedPinPng({rawPng, overlay, width, height}) 
     // 解码 rawPng 到离屏 canvas
     const blob = new Blob([rawPng], {type: 'image/png'});
     const bitmap = await createImageBitmap(blob);
-    if (bitmap.width <= 0 || bitmap.height <= 0) {
-        bitmap.close?.();
-        throw new Error(`composeTranslatedPinPng: decoded bitmap has zero dimensions { w: ${bitmap.width}, h: ${bitmap.height} }`);
-    }
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    bitmap.close?.();
+    try {
+        if (bitmap.width <= 0 || bitmap.height <= 0) {
+            throw new Error(`composeTranslatedPinPng: decoded bitmap has zero dimensions { w: ${bitmap.width}, h: ${bitmap.height} }`);
+        }
+        ctx.drawImage(bitmap, 0, 0, width, height);
 
-    // 在其上绘制显式传入的 translated overlay
-    if (overlay) {
-        annot.renderOverlaySnapshotTo(overlay, ctx, width, height);
+        // 在其上绘制显式传入的 translated overlay
+        if (overlay) {
+            // 兜底快照必须在画译文之前取，否则会把译文一起采进去
+            const pixels = imageData || ctx.getImageData(0, 0, width, height);
+            annot.renderOverlaySnapshotTo(overlay, ctx, width, height, {imageData: pixels, canvas: bitmap});
+        }
+    } finally {
+        bitmap.close?.();
     }
 
     // 编码 PNG

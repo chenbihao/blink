@@ -66,7 +66,8 @@
     import {normalizeError, getCurrentWindow} from "./js/shared/tauri.js";
     import {applyThemeFromConfig} from "./js/shared/theme.js";
     // 0.23.12：嵌图渲染引擎复用——独立模块（仅依赖 ss-state 的 TOOL_CAPS 常量），
-    // pin 窗口 import 得到独立实例，与截图窗口互不影响
+    // pin 窗口 import 得到独立实例，与截图窗口互不影响。0.29.4 起配色纯函数在
+    // overlay-ink-color.js、绘制在 overlay-render.js，经本模块透传，pin 仍只 import 这一处。
     import * as annotEngine from "./js/screenshot/annotation-engine.js";
     import {
         PIN_PAD_CSS,
@@ -1362,7 +1363,18 @@
             }
             if (generation !== pinSessionGeneration) return;
 
-            // job-local overlay（与截图 composeTranslatedPinPng 同构）+ 嵌图渲染
+            // job-local overlay（与截图 composeTranslatedPinPng 同构）+ 嵌图渲染。
+            // 0.29.4：配色样式跟随「翻译图层颜色渲染」设置（此前写死平均色且本窗口不读截图
+            // 配置）；未配置或读取失败落安全默认（模糊背景）。
+            let overlayStyle = annotEngine.resolveOverlayStyle(null);
+            try {
+                const cfg = await invoke('get_config_section', {key: 'screenshot:config'});
+                overlayStyle = annotEngine.resolveOverlayStyle(cfg && typeof cfg === 'object'
+                    ? cfg.translateOverlayStyle : null);
+            } catch (e) {
+                console.warn('[pin] 翻译覆盖：读取截图配置失败，配色用默认的模糊背景', e);
+            }
+            if (generation !== pinSessionGeneration) return;
             const jobOverlay = {
                 lines: lines.map((ln, i) => ({
                     ...ln,
@@ -1371,18 +1383,18 @@
                     inkColor: null,
                 })),
                 mode: 'translated',
-                bgStrategy: 'average',
+                ...overlayStyle,
                 fontScale: 1.0,
                 showOriginal: false,
                 translationTargetLang: null,
             };
             const baseCanvas = await decodePngToCanvas(originalPng);
             const baseCtx = baseCanvas.getContext('2d');
-            // reset 提供底图采样源（背景平均色/字色采样依赖 cropImageData）
-            annotEngine.reset(baseCanvas.width, baseCanvas.height,
-                baseCtx.getImageData(0, 0, baseCanvas.width, baseCanvas.height));
+            // 像素源显式传入（0.29.4）：采样用原图像素；模糊取样用按它铺出的**独立**画布——
+            // 不能拿 baseCanvas 自己当源，否则相邻行已画的译文会渗进本行的模糊底。
+            const baseImageData = baseCtx.getImageData(0, 0, baseCanvas.width, baseCanvas.height);
             annotEngine.renderOverlaySnapshotTo(jobOverlay, baseCtx,
-                baseCanvas.width, baseCanvas.height);
+                baseCanvas.width, baseCanvas.height, annotEngine.createPixelSource(baseImageData));
             const translatedPng = await canvasToPngBytes(baseCanvas);
             if (generation !== pinSessionGeneration) return;
 

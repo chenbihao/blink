@@ -8,6 +8,7 @@
  * 4. showGlobalStatusMessage：8 秒 timer 生命周期
  * 5. showGlobalStatusMessage：新消息替换旧消息取消旧 timer
  * 6. 键位展示：normalizeCombo + renderComboHTML 不再使用手拼 formatCombo
+ * 7. 0.29.4 截图详情：翻译图层颜色渲染下拉的渲染与整份保存载荷
  */
 
 import {before, describe, test} from "node:test";
@@ -583,5 +584,78 @@ describe("键位展示 — formatCombo 已移除，使用 normalizeCombo + rende
         assert.equal(normalizeCombo(["rctrl", "ralt"], "k"), "Ctrl+Alt+K");
         assert.equal(normalizeCombo(["control"], "x"), "Ctrl+X");
         assert.equal(normalizeCombo(["win"], "x"), "Win+X");
+    });
+});
+
+// ── 0.29.4 截图详情：翻译图层颜色渲染下拉 ──────────────────────────────────
+
+describe("chord.js 截图详情：翻译图层颜色渲染", () => {
+    const BASE_CFG = {
+        prewarmOcr: true, scrollDebug: false, ocrDebug: false, controlSnap: true,
+        windowEdgeSnap: 10, preselectionCutout: true, translateOverlayStyle: "blurNeutral",
+    };
+
+    test("渲染两档下拉；缺省落模糊背景，配置为算法增强时选中对应项", () => {
+        const htmlDefault = __test__.renderScreenshotDetail(null);
+        assert.ok(htmlDefault.includes('data-field="translate_overlay_style"'), "应含配色下拉");
+        assert.match(htmlDefault, /<option value="blurNeutral" selected>/, "缺省选中模糊背景");
+        assert.match(htmlDefault, /<option value="sampled" >/);
+        const htmlSampled = __test__.renderScreenshotDetail({...BASE_CFG, translateOverlayStyle: "sampled"});
+        assert.match(htmlSampled, /<option value="blurNeutral" >/);
+        assert.match(htmlSampled, /<option value="sampled" selected>/, "算法增强档被选中");
+        // 下拉带 .screenshot-field：由 bindRowEvents 统一接 change 自动保存
+        assert.match(htmlSampled, /<select class="screenshot-field chord-field-select" data-field="translate_overlay_style">/);
+        // 位置约定（用户要求）：配色下拉排在「控件级吸附」下方，是区块最后一个可见项
+        const snapAt = htmlSampled.indexOf('data-field="control_snap"');
+        const styleAt = htmlSampled.indexOf('data-field="translate_overlay_style"');
+        assert.ok(snapAt > 0 && styleAt > snapAt, "配色下拉应位于控件级吸附下方");
+        assert.ok(htmlSampled.indexOf('data-field="preselection_cutout"') < snapAt, "其余开关的相对顺序不变");
+    });
+
+    function makeDetail(overlayStyleValue) {
+        const fields = {
+            prewarm_ocr: {checked: true},
+            scroll_debug: {checked: false},
+            ocr_debug: {checked: false},
+            control_snap: {checked: true},
+            preselection_cutout: {checked: true},
+            translate_overlay_style: {value: overlayStyleValue},
+        };
+        const detail = makeElement("div");
+        detail.querySelector = selector => {
+            const field = selector.startsWith('[data-field="') ? selector.slice(13, -2) : null;
+            return field ? (fields[field] ?? null) : null;
+        };
+        const container = makeElement("div");
+        container.querySelector = selector => selector === ".chord-screenshot-detail" ? detail : null;
+        return container;
+    }
+
+    async function captureSave(container) {
+        let saved = null;
+        mockSaveConfigShouldFail = false;
+        mockBeforeSave = async args => { saved = args; };
+        try {
+            await __test__.saveScreenshotDetail(container);
+        } finally {
+            mockBeforeSave = null;
+        }
+        return saved;
+    }
+
+    test("保存载荷带 translateOverlayStyle，且整份提交不丢本区块其它字段", async () => {
+        const saved = await captureSave(makeDetail("sampled"));
+        assert.ok(saved, "应触发保存");
+        assert.equal(saved.key, "screenshot_config");
+        assert.deepEqual(saved.value, {
+            prewarmOcr: true, scrollDebug: false, ocrDebug: false, controlSnap: true,
+            preselectionCutout: true, controlSnapDepth: 15, controlSnapDeadlineMs: 1000,
+            controlSnapMinSize: 50, windowEdgeSnap: 10, translateOverlayStyle: "sampled",
+        });
+    });
+
+    test("下拉取值异常时回落安全默认 blurNeutral", async () => {
+        const saved = await captureSave(makeDetail("something-new"));
+        assert.equal(saved.value.translateOverlayStyle, "blurNeutral");
     });
 });

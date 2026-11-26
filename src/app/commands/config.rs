@@ -822,6 +822,7 @@ async fn set_config_value(
                 scroll_debug = sc.scroll_debug,
                 window_edge_snap = sc.window_edge_snap,
                 preselection_cutout = sc.preselection_cutout,
+                translate_overlay_style = ?sc.translate_overlay_style,
                 "截图配置已更新"
             );
         }

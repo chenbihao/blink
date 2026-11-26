@@ -695,6 +695,21 @@ impl ContextConfig {
 
 // ── ScreenshotConfig ──────────────────────────────────────────────────────────
 
+/// 截图翻译图层（译文盖回图片）的配色档位（0.29.4）。
+///
+/// 界面上是一个下拉，前端内部拆成「背景策略 × 字色模式」两个维度：
+/// [`TranslateOverlayStyle::BlurNeutral`] = 高斯模糊底 + 按底色深浅自动选的中性字；
+/// [`TranslateOverlayStyle::Sampled`] = 平均色底 + 采样原文字色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TranslateOverlayStyle {
+    /// 模糊背景（默认，安全档）：观感稳定，任何界面都不会出现偏色的译文。
+    #[default]
+    BlurNeutral,
+    /// 算法增强识别颜色：还原原文字色与背景色，彩色文字更贴近原图。
+    Sampled,
+}
+
 /// 截图 overlay 配置分片。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -733,6 +748,11 @@ pub struct ScreenshotConfig {
     /// 框外保持暗罩，对标 PixPin）。默认开启；关闭后回退整屏暗罩视觉。
     #[serde(default = "default_true")]
     pub preselection_cutout: bool,
+    /// 翻译图层颜色渲染（0.29.4）：译文盖回图片时的底与字色。
+    /// 默认「模糊背景」；旧配置缺此字段时走 serde 默认，零迁移。
+    /// 本机配置，不参与跨设备同步（与 `toolbar_layout` 以外的截图字段一致）。
+    #[serde(default)]
+    pub translate_overlay_style: TranslateOverlayStyle,
 }
 
 impl Default for ScreenshotConfig {
@@ -748,6 +768,7 @@ impl Default for ScreenshotConfig {
             control_snap_min_size: default_control_snap_min_size(),
             window_edge_snap: default_window_edge_snap(),
             preselection_cutout: true,
+            translate_overlay_style: TranslateOverlayStyle::BlurNeutral,
         }
     }
 }
@@ -1100,5 +1121,23 @@ mod tests {
         assert_eq!(empty.control_snap, default.control_snap);
         assert_eq!(empty.window_edge_snap, default.window_edge_snap);
         assert_eq!(empty.preselection_cutout, default.preselection_cutout);
+    }
+
+    /// 0.29.4：翻译图层配色档位——旧配置缺字段默认「模糊背景」（安全默认），显式值保持；
+    /// 线上字段名用 camelCase，与设置页和截图窗口的读取约定一致。
+    #[test]
+    fn screenshot_config_translate_overlay_style_defaults_to_blur_neutral() {
+        let legacy = r#"{"prewarm_ocr":true,"windowEdgeSnap":10}"#;
+        let c: ScreenshotConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            c.translate_overlay_style,
+            TranslateOverlayStyle::BlurNeutral,
+            "旧配置缺字段应默认模糊背景"
+        );
+        let c: ScreenshotConfig = serde_json::from_str(r#"{"translateOverlayStyle":"sampled"}"#).unwrap();
+        assert_eq!(c.translate_overlay_style, TranslateOverlayStyle::Sampled);
+        let json = serde_json::to_value(ScreenshotConfig::default()).unwrap();
+        assert_eq!(json["translateOverlayStyle"], "blurNeutral");
+        assert_eq!(json["translateOverlayStyle"], serde_json::to_value(TranslateOverlayStyle::default()).unwrap());
     }
 }
