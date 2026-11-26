@@ -230,3 +230,34 @@ describe('算法增强档与原文嵌图不受中性档影响', () => {
         assert.deepEqual(textsOf(ops).map((t) => [t.style, t.text]), [['rgb(0, 0, 255)', 'Hello']]);
     });
 });
+
+describe('词框分组传入字色采样（0.29.5）', () => {
+    // 三个蓝词 + 一个红词的细笔画行，没有字符框（WinRT 等 OCR 路径）
+    const src = (() => {
+        const img = makeImage(200, 100, [255, 255, 255]);
+        const words = [[54, 66], [72, 84], [90, 102], [110, 122]].map(([x0, x1]) => ({x: x0 - 2, y: 42, w: x1 - x0 + 5, h: 17}));
+        words.forEach((w, i) => {
+            for (let x = w.x + 3; x <= w.x + w.w - 4; x += 6) {
+                for (let y = 46; y <= 56; y++) {
+                    const k = (y * 200 + x) * 4;
+                    img.data.set(i < 3 ? [30, 90, 200] : [200, 40, 40], k);
+                }
+            }
+        });
+        return {img, words};
+    })();
+    const SRC_WORDS = {imageData: src.img, canvas: {width: 200, height: 100}};
+    const text = {srcText: 'aaa bbb ccc ddd', dstText: '甲 乙 丙 丁'};
+
+    test('行带 wordRects → 按词估计，译文取归属字符最多的颜色', () => {
+        const {ctx, ops} = makeTarget();
+        drawOverlay(ctx, {mode: 'translated', lines: [line({...text, wordRects: src.words})]}, SRC_WORDS);
+        assert.deepEqual(textsOf(ops).map((t) => [t.style, t.text]), [['rgb(30, 90, 200)', '甲 乙 丙 丁']]);
+    });
+
+    test('同一行不带 wordRects → 整行路径：取离背景最远的核心色（红）', () => {
+        const {ctx, ops} = makeTarget();
+        drawOverlay(ctx, {mode: 'translated', lines: [line(text)]}, SRC_WORDS);
+        assert.deepEqual(textsOf(ops).map((t) => [t.style, t.text]), [['rgb(200, 40, 40)', '甲 乙 丙 丁']]);
+    });
+});

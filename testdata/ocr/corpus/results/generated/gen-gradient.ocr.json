@@ -1,0 +1,1075 @@
+{
+  "text": "轻启动，快如闪电\n本地优先的效率启动器 Local-first launcher\n立即开始 Get started\n免费开源 Free and open source",
+  "lines": [
+    {
+      "text": "轻启动，快如闪电",
+      "rect": {
+        "x": 41,
+        "y": 35,
+        "w": 251,
+        "h": 40
+      },
+      "word_indices": [
+        0
+      ]
+    },
+    {
+      "text": "本地优先的效率启动器 Local-first launcher",
+      "rect": {
+        "x": 48,
+        "y": 93,
+        "w": 276,
+        "h": 18
+      },
+      "word_indices": [
+        1
+      ]
+    },
+    {
+      "text": "立即开始 Get started",
+      "rect": {
+        "x": 45,
+        "y": 196,
+        "w": 225,
+        "h": 27
+      },
+      "word_indices": [
+        2
+      ]
+    },
+    {
+      "text": "免费开源 Free and open source",
+      "rect": {
+        "x": 47,
+        "y": 242,
+        "w": 210,
+        "h": 18
+      },
+      "word_indices": [
+        3
+      ]
+    }
+  ],
+  "words": [
+    {
+      "text": "轻启动，快如闪电",
+      "rect": {
+        "x": 41,
+        "y": 35,
+        "w": 251,
+        "h": 40
+      },
+      "line_index": 0
+    },
+    {
+      "text": "本地优先的效率启动器 Local-first launcher",
+      "rect": {
+        "x": 48,
+        "y": 93,
+        "w": 276,
+        "h": 18
+      },
+      "line_index": 1
+    },
+    {
+      "text": "立即开始 Get started",
+      "rect": {
+        "x": 45,
+        "y": 196,
+        "w": 225,
+        "h": 27
+      },
+      "line_index": 2
+    },
+    {
+      "text": "免费开源 Free and open source",
+      "rect": {
+        "x": 47,
+        "y": 242,
+        "w": 210,
+        "h": 18
+      },
+      "line_index": 3
+    }
+  ],
+  "char_ranges": [
+    [
+      0,
+      8
+    ],
+    [
+      9,
+      40
+    ],
+    [
+      41,
+      57
+    ],
+    [
+      58,
+      83
+    ]
+  ],
+  "char_boxes": [
+    {
+      "text": "轻",
+      "rect": {
+        "x": 48,
+        "y": 35,
+        "w": 32,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 0,
+      "char_end": 1
+    },
+    {
+      "text": "启",
+      "rect": {
+        "x": 81,
+        "y": 35,
+        "w": 32,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 1,
+      "char_end": 2
+    },
+    {
+      "text": "动",
+      "rect": {
+        "x": 108,
+        "y": 35,
+        "w": 32,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 2,
+      "char_end": 3
+    },
+    {
+      "text": "，",
+      "rect": {
+        "x": 137,
+        "y": 35,
+        "w": 30,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 3,
+      "char_end": 4
+    },
+    {
+      "text": "快",
+      "rect": {
+        "x": 168,
+        "y": 35,
+        "w": 32,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 4,
+      "char_end": 5
+    },
+    {
+      "text": "如",
+      "rect": {
+        "x": 201,
+        "y": 35,
+        "w": 32,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 5,
+      "char_end": 6
+    },
+    {
+      "text": "闪",
+      "rect": {
+        "x": 228,
+        "y": 35,
+        "w": 32,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 6,
+      "char_end": 7
+    },
+    {
+      "text": "电",
+      "rect": {
+        "x": 261,
+        "y": 35,
+        "w": 31,
+        "h": 40
+      },
+      "line_index": 0,
+      "char_start": 7,
+      "char_end": 8
+    },
+    {
+      "text": "本",
+      "rect": {
+        "x": 54,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 9,
+      "char_end": 10
+    },
+    {
+      "text": "地",
+      "rect": {
+        "x": 69,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 10,
+      "char_end": 11
+    },
+    {
+      "text": "优",
+      "rect": {
+        "x": 81,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 11,
+      "char_end": 12
+    },
+    {
+      "text": "先",
+      "rect": {
+        "x": 96,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 12,
+      "char_end": 13
+    },
+    {
+      "text": "的",
+      "rect": {
+        "x": 111,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 13,
+      "char_end": 14
+    },
+    {
+      "text": "效",
+      "rect": {
+        "x": 123,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 14,
+      "char_end": 15
+    },
+    {
+      "text": "率",
+      "rect": {
+        "x": 138,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 15,
+      "char_end": 16
+    },
+    {
+      "text": "启",
+      "rect": {
+        "x": 153,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 16,
+      "char_end": 17
+    },
+    {
+      "text": "动",
+      "rect": {
+        "x": 165,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 17,
+      "char_end": 18
+    },
+    {
+      "text": "器",
+      "rect": {
+        "x": 180,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 18,
+      "char_end": 19
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 189,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 19,
+      "char_end": 20
+    },
+    {
+      "text": "L",
+      "rect": {
+        "x": 195,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 20,
+      "char_end": 21
+    },
+    {
+      "text": "o",
+      "rect": {
+        "x": 201,
+        "y": 93,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 21,
+      "char_end": 22
+    },
+    {
+      "text": "c",
+      "rect": {
+        "x": 210,
+        "y": 93,
+        "w": 7,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 22,
+      "char_end": 23
+    },
+    {
+      "text": "a",
+      "rect": {
+        "x": 217,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 23,
+      "char_end": 24
+    },
+    {
+      "text": "l",
+      "rect": {
+        "x": 223,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 24,
+      "char_end": 25
+    },
+    {
+      "text": "-",
+      "rect": {
+        "x": 229,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 25,
+      "char_end": 26
+    },
+    {
+      "text": "f",
+      "rect": {
+        "x": 235,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 26,
+      "char_end": 27
+    },
+    {
+      "text": "i",
+      "rect": {
+        "x": 241,
+        "y": 93,
+        "w": 5,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 27,
+      "char_end": 28
+    },
+    {
+      "text": "r",
+      "rect": {
+        "x": 246,
+        "y": 93,
+        "w": 4,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 28,
+      "char_end": 29
+    },
+    {
+      "text": "s",
+      "rect": {
+        "x": 250,
+        "y": 93,
+        "w": 5,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 29,
+      "char_end": 30
+    },
+    {
+      "text": "t",
+      "rect": {
+        "x": 255,
+        "y": 93,
+        "w": 4,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 30,
+      "char_end": 31
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 259,
+        "y": 93,
+        "w": 5,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 31,
+      "char_end": 32
+    },
+    {
+      "text": "l",
+      "rect": {
+        "x": 264,
+        "y": 93,
+        "w": 4,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 32,
+      "char_end": 33
+    },
+    {
+      "text": "a",
+      "rect": {
+        "x": 268,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 33,
+      "char_end": 34
+    },
+    {
+      "text": "u",
+      "rect": {
+        "x": 276,
+        "y": 93,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 34,
+      "char_end": 35
+    },
+    {
+      "text": "n",
+      "rect": {
+        "x": 285,
+        "y": 93,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 35,
+      "char_end": 36
+    },
+    {
+      "text": "c",
+      "rect": {
+        "x": 294,
+        "y": 93,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 36,
+      "char_end": 37
+    },
+    {
+      "text": "h",
+      "rect": {
+        "x": 303,
+        "y": 93,
+        "w": 7,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 37,
+      "char_end": 38
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 310,
+        "y": 93,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 38,
+      "char_end": 39
+    },
+    {
+      "text": "r",
+      "rect": {
+        "x": 316,
+        "y": 93,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 39,
+      "char_end": 40
+    },
+    {
+      "text": "立",
+      "rect": {
+        "x": 53,
+        "y": 196,
+        "w": 14,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 41,
+      "char_end": 42
+    },
+    {
+      "text": "即",
+      "rect": {
+        "x": 76,
+        "y": 196,
+        "w": 14,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 42,
+      "char_end": 43
+    },
+    {
+      "text": "开",
+      "rect": {
+        "x": 98,
+        "y": 196,
+        "w": 14,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 43,
+      "char_end": 44
+    },
+    {
+      "text": "始",
+      "rect": {
+        "x": 121,
+        "y": 196,
+        "w": 14,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 44,
+      "char_end": 45
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 135,
+        "y": 196,
+        "w": 13,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 45,
+      "char_end": 46
+    },
+    {
+      "text": "G",
+      "rect": {
+        "x": 148,
+        "y": 196,
+        "w": 14,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 46,
+      "char_end": 47
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 162,
+        "y": 196,
+        "w": 11,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 47,
+      "char_end": 48
+    },
+    {
+      "text": "t",
+      "rect": {
+        "x": 173,
+        "y": 196,
+        "w": 9,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 48,
+      "char_end": 49
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 182,
+        "y": 196,
+        "w": 9,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 49,
+      "char_end": 50
+    },
+    {
+      "text": "s",
+      "rect": {
+        "x": 191,
+        "y": 196,
+        "w": 9,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 50,
+      "char_end": 51
+    },
+    {
+      "text": "t",
+      "rect": {
+        "x": 200,
+        "y": 196,
+        "w": 11,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 51,
+      "char_end": 52
+    },
+    {
+      "text": "a",
+      "rect": {
+        "x": 211,
+        "y": 196,
+        "w": 11,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 52,
+      "char_end": 53
+    },
+    {
+      "text": "r",
+      "rect": {
+        "x": 222,
+        "y": 196,
+        "w": 9,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 53,
+      "char_end": 54
+    },
+    {
+      "text": "t",
+      "rect": {
+        "x": 231,
+        "y": 196,
+        "w": 12,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 54,
+      "char_end": 55
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 243,
+        "y": 196,
+        "w": 13,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 55,
+      "char_end": 56
+    },
+    {
+      "text": "d",
+      "rect": {
+        "x": 256,
+        "y": 196,
+        "w": 14,
+        "h": 27
+      },
+      "line_index": 2,
+      "char_start": 56,
+      "char_end": 57
+    },
+    {
+      "text": "免",
+      "rect": {
+        "x": 56,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 58,
+      "char_end": 59
+    },
+    {
+      "text": "费",
+      "rect": {
+        "x": 68,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 59,
+      "char_end": 60
+    },
+    {
+      "text": "开",
+      "rect": {
+        "x": 86,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 60,
+      "char_end": 61
+    },
+    {
+      "text": "源",
+      "rect": {
+        "x": 98,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 61,
+      "char_end": 62
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 105,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 62,
+      "char_end": 63
+    },
+    {
+      "text": "F",
+      "rect": {
+        "x": 111,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 63,
+      "char_end": 64
+    },
+    {
+      "text": "r",
+      "rect": {
+        "x": 117,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 64,
+      "char_end": 65
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 123,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 65,
+      "char_end": 66
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 131,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 66,
+      "char_end": 67
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 137,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 67,
+      "char_end": 68
+    },
+    {
+      "text": "a",
+      "rect": {
+        "x": 143,
+        "y": 242,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 68,
+      "char_end": 69
+    },
+    {
+      "text": "n",
+      "rect": {
+        "x": 152,
+        "y": 242,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 69,
+      "char_end": 70
+    },
+    {
+      "text": "d",
+      "rect": {
+        "x": 161,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 70,
+      "char_end": 71
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 167,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 71,
+      "char_end": 72
+    },
+    {
+      "text": "o",
+      "rect": {
+        "x": 173,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 72,
+      "char_end": 73
+    },
+    {
+      "text": "p",
+      "rect": {
+        "x": 181,
+        "y": 242,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 73,
+      "char_end": 74
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 190,
+        "y": 242,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 74,
+      "char_end": 75
+    },
+    {
+      "text": "n",
+      "rect": {
+        "x": 199,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 75,
+      "char_end": 76
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 207,
+        "y": 242,
+        "w": 4,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 76,
+      "char_end": 77
+    },
+    {
+      "text": "s",
+      "rect": {
+        "x": 211,
+        "y": 242,
+        "w": 6,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 77,
+      "char_end": 78
+    },
+    {
+      "text": "o",
+      "rect": {
+        "x": 217,
+        "y": 242,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 78,
+      "char_end": 79
+    },
+    {
+      "text": "u",
+      "rect": {
+        "x": 226,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 79,
+      "char_end": 80
+    },
+    {
+      "text": "r",
+      "rect": {
+        "x": 234,
+        "y": 242,
+        "w": 7,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 80,
+      "char_end": 81
+    },
+    {
+      "text": "c",
+      "rect": {
+        "x": 241,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 81,
+      "char_end": 82
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 249,
+        "y": 242,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 3,
+      "char_start": 82,
+      "char_end": 83
+    }
+  ]
+}

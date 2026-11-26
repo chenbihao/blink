@@ -4,14 +4,17 @@
 //! 把含 `lines` + `char_boxes` 的 `OcrResult` JSON 落到
 //! `testdata/ocr/corpus/results/<stem>.ocr.json`，供前端颜色采样
 //! （`sampleAverageBackgroundColorFromPixels` / `sampleOriginalInkColorsFromPixels`）
-//! 离线评估脚本消费。
+//! 离线评估脚本（`testdata/ocr/corpus/eval_ink_color.mjs`）消费。
+//!
+//! 两个来源：顶层是本地的真实截图（不入库），`generated/` 是入库的程序化语料
+//! （结果写到 `results/generated/`）。两处都跑，目录不存在或为空则跳过。
 //!
 //! 运行：
-//! `cargo test --bin blink ocr_corpus_color_probe -- --ignored --nocapture`
+//! `cargo test -p blink-infra ocr_corpus_color_probe -- --ignored --nocapture`
 //!
 //! 模型位置与 GUI 安装布局一致：`%APPDATA%\blink\runtimes\engines\paddleocr\slot-a\`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::pipeline::{OcrPipeline, OrtocrPipeline};
 
@@ -27,12 +30,38 @@ fn slot_a_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+/// 目录下的 PNG 路径（按文件名排序）；目录不存在时为空。
+fn pngs_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = read
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
 #[test]
 #[ignore]
 fn ocr_corpus_color_probe() {
     let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ocr/corpus");
     let out_dir = corpus_dir.join("results");
-    std::fs::create_dir_all(&out_dir).expect("创建 results 目录失败");
+
+    // (图片目录, 结果目录)
+    let sources = [
+        (corpus_dir.clone(), out_dir.clone()),
+        (corpus_dir.join("generated"), out_dir.join("generated")),
+    ];
+    let jobs: Vec<(PathBuf, PathBuf)> = sources
+        .iter()
+        .flat_map(|(img_dir, json_dir)| pngs_in(img_dir).into_iter().map(|p| (p, json_dir.clone())))
+        .collect();
+    assert!(!jobs.is_empty(), "corpus 目录没有 PNG 用例");
 
     let slot = slot_a_dir().expect("PaddleOCR slot-a 模型目录不存在（%APPDATA%\\blink\\runtimes）");
     let dll = slot.join("onnxruntime.dll");
@@ -48,20 +77,9 @@ fn ocr_corpus_color_probe() {
     let mut pipeline =
         OrtocrPipeline::build(&det, &rec, &dict, &dll, 1, 1).expect("pipeline 构建失败");
 
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
-        .expect("读取 corpus 目录失败")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-        })
-        .collect();
-    entries.sort();
-
-    assert!(!entries.is_empty(), "corpus 目录没有 PNG 用例");
-
-    for img_path in entries {
+    for (img_path, json_dir) in jobs {
         let stem = img_path.file_stem().unwrap().to_string_lossy().to_string();
+        std::fs::create_dir_all(&json_dir).expect("创建 results 目录失败");
         let png = std::fs::read(&img_path).expect("读取图片失败");
         let t0 = std::time::Instant::now();
         let result = pipeline.recognize(&png).expect("识别失败");
@@ -72,6 +90,6 @@ fn ocr_corpus_color_probe() {
             t0.elapsed().as_millis()
         );
         let json = serde_json::to_string_pretty(&result).expect("序列化失败");
-        std::fs::write(out_dir.join(format!("{stem}.ocr.json")), json).expect("写结果失败");
+        std::fs::write(json_dir.join(format!("{stem}.ocr.json")), json).expect("写结果失败");
     }
 }

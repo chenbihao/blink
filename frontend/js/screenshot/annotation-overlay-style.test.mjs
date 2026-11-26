@@ -203,6 +203,56 @@ describe('renderOverlaySnapshotTo：像素源', () => {
     });
 });
 
+describe('toOverlayLines：字符框与词框（0.29.5）', () => {
+    /** WinRT 形态：两行、每行两个词，没有 char_boxes；中间夹一行空文本（会被过滤）。 */
+    const winrt = {
+        lines: [
+            {text: 'Hello world', rect: {x: 10, y: 10, w: 90, h: 16}},
+            {text: '', rect: {x: 0, y: 0, w: 0, h: 0}},
+            {text: 'Second line', rect: {x: 10, y: 40, w: 100, h: 16}},
+        ],
+        words: [
+            {text: 'Hello', rect: {x: 10, y: 10, w: 40, h: 16}, line_index: 0},
+            {text: 'world', rect: {x: 60, y: 10, w: 40, h: 16}, line_index: 0},
+            {text: 'Second', rect: {x: 10, y: 40, w: 50, h: 16}, line_index: 2},
+            {text: 'line', rect: {x: 70, y: 40, w: 40, h: 16}, line_index: 2},
+            {text: '孤儿词（行已被过滤）', rect: {x: 0, y: 0, w: 30, h: 10}, line_index: 1},
+            {text: '无效框', rect: {x: 0, y: 0, w: 0, h: 0}, line_index: 2},
+        ],
+    };
+
+    test('无字符框的行把该行的 words 框聚合为 wordRects（按原始行下标归位）', () => {
+        const lines = annot.toOverlayLines(winrt);
+        assert.equal(lines.length, 2);
+        assert.equal(lines[0].charRects, undefined, '没有字符框');
+        assert.deepEqual(lines[0].wordRects, [{x: 10, y: 10, w: 40, h: 16}, {x: 60, y: 10, w: 40, h: 16}]);
+        assert.deepEqual(lines[1].wordRects, [{x: 10, y: 40, w: 50, h: 16}, {x: 70, y: 40, w: 40, h: 16}]);
+    });
+
+    test('有字符框的行带 charRects，不用词框', () => {
+        const lines = annot.toOverlayLines({
+            ...winrt,
+            char_boxes: [
+                {text: 'H', rect: {x: 10, y: 10, w: 9, h: 16}, line_index: 0},
+                {text: 'e', rect: {x: 19, y: 10, w: 8, h: 16}, line_index: 0},
+                {text: 'S', rect: {x: 10, y: 40, w: 10, h: 16}, line_index: 2},
+            ],
+        });
+        assert.deepEqual(lines[0].charRects, [{x: 10, y: 10, w: 9, h: 16}, {x: 19, y: 10, w: 8, h: 16}]);
+        assert.equal(lines[0].wordRects, undefined);
+        assert.equal(lines[1].charRects.length, 1);
+        assert.equal(lines[1].wordRects, undefined);
+    });
+
+    test('setOverlay 把词框带进图层，重建图层（如面板切背景策略）时不丢', () => {
+        newSession([]);
+        annot.setOverlay({lines: annot.toOverlayLines(winrt), mode: 'translated'});
+        assert.equal(annot.getOverlay().lines[0].wordRects.length, 2);
+        annot.setOverlay({lines: annot.getOverlay().lines, mode: 'translated', bgStrategy: 'solid'});
+        assert.deepEqual(annot.getOverlay().lines[1].wordRects, [{x: 10, y: 40, w: 50, h: 16}, {x: 70, y: 40, w: 40, h: 16}]);
+    });
+});
+
 describe('createPixelSource', () => {
     test('画布尺寸随像素数据，采样数据原样携带', () => {
         const imageData = makeImage(7, 5, [1, 2, 3]);

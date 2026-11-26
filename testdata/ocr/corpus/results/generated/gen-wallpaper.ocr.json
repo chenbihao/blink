@@ -1,0 +1,769 @@
+{
+  "text": "此电脑\n回收站\nDocuments\nPhotos 2026\n项目资料\nblink-backup.zip\n音乐",
+  "lines": [
+    {
+      "text": "此电脑",
+      "rect": {
+        "x": 31,
+        "y": 96,
+        "w": 43,
+        "h": 18
+      },
+      "word_indices": [
+        0
+      ]
+    },
+    {
+      "text": "回收站",
+      "rect": {
+        "x": 146,
+        "y": 95,
+        "w": 42,
+        "h": 18
+      },
+      "word_indices": [
+        1
+      ]
+    },
+    {
+      "text": "Documents",
+      "rect": {
+        "x": 267,
+        "y": 96,
+        "w": 71,
+        "h": 18
+      },
+      "word_indices": [
+        2
+      ]
+    },
+    {
+      "text": "Photos 2026",
+      "rect": {
+        "x": 406,
+        "y": 94,
+        "w": 80,
+        "h": 20
+      },
+      "word_indices": [
+        3
+      ]
+    },
+    {
+      "text": "项目资料",
+      "rect": {
+        "x": 33,
+        "y": 227,
+        "w": 54,
+        "h": 18
+      },
+      "word_indices": [
+        4
+      ]
+    },
+    {
+      "text": "blink-backup.zip",
+      "rect": {
+        "x": 186,
+        "y": 225,
+        "w": 104,
+        "h": 23
+      },
+      "word_indices": [
+        5
+      ]
+    },
+    {
+      "text": "音乐",
+      "rect": {
+        "x": 395,
+        "y": 226,
+        "w": 32,
+        "h": 21
+      },
+      "word_indices": [
+        6
+      ]
+    }
+  ],
+  "words": [
+    {
+      "text": "此电脑",
+      "rect": {
+        "x": 31,
+        "y": 96,
+        "w": 43,
+        "h": 18
+      },
+      "line_index": 0
+    },
+    {
+      "text": "回收站",
+      "rect": {
+        "x": 146,
+        "y": 95,
+        "w": 42,
+        "h": 18
+      },
+      "line_index": 1
+    },
+    {
+      "text": "Documents",
+      "rect": {
+        "x": 267,
+        "y": 96,
+        "w": 71,
+        "h": 18
+      },
+      "line_index": 2
+    },
+    {
+      "text": "Photos 2026",
+      "rect": {
+        "x": 406,
+        "y": 94,
+        "w": 80,
+        "h": 20
+      },
+      "line_index": 3
+    },
+    {
+      "text": "项目资料",
+      "rect": {
+        "x": 33,
+        "y": 227,
+        "w": 54,
+        "h": 18
+      },
+      "line_index": 4
+    },
+    {
+      "text": "blink-backup.zip",
+      "rect": {
+        "x": 186,
+        "y": 225,
+        "w": 104,
+        "h": 23
+      },
+      "line_index": 5
+    },
+    {
+      "text": "音乐",
+      "rect": {
+        "x": 395,
+        "y": 226,
+        "w": 32,
+        "h": 21
+      },
+      "line_index": 6
+    }
+  ],
+  "char_ranges": [
+    [
+      0,
+      3
+    ],
+    [
+      4,
+      7
+    ],
+    [
+      8,
+      17
+    ],
+    [
+      18,
+      29
+    ],
+    [
+      30,
+      34
+    ],
+    [
+      35,
+      51
+    ],
+    [
+      52,
+      54
+    ]
+  ],
+  "char_boxes": [
+    {
+      "text": "此",
+      "rect": {
+        "x": 37,
+        "y": 96,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 0,
+      "char_start": 0,
+      "char_end": 1
+    },
+    {
+      "text": "电",
+      "rect": {
+        "x": 46,
+        "y": 96,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 0,
+      "char_start": 1,
+      "char_end": 2
+    },
+    {
+      "text": "脑",
+      "rect": {
+        "x": 61,
+        "y": 96,
+        "w": 13,
+        "h": 18
+      },
+      "line_index": 0,
+      "char_start": 2,
+      "char_end": 3
+    },
+    {
+      "text": "回",
+      "rect": {
+        "x": 149,
+        "y": 95,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 4,
+      "char_end": 5
+    },
+    {
+      "text": "收",
+      "rect": {
+        "x": 161,
+        "y": 95,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 5,
+      "char_end": 6
+    },
+    {
+      "text": "站",
+      "rect": {
+        "x": 173,
+        "y": 95,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 1,
+      "char_start": 6,
+      "char_end": 7
+    },
+    {
+      "text": "D",
+      "rect": {
+        "x": 267,
+        "y": 96,
+        "w": 13,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 8,
+      "char_end": 9
+    },
+    {
+      "text": "o",
+      "rect": {
+        "x": 280,
+        "y": 96,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 9,
+      "char_end": 10
+    },
+    {
+      "text": "c",
+      "rect": {
+        "x": 288,
+        "y": 96,
+        "w": 7,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 10,
+      "char_end": 11
+    },
+    {
+      "text": "u",
+      "rect": {
+        "x": 295,
+        "y": 96,
+        "w": 8,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 11,
+      "char_end": 12
+    },
+    {
+      "text": "m",
+      "rect": {
+        "x": 303,
+        "y": 96,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 12,
+      "char_end": 13
+    },
+    {
+      "text": "e",
+      "rect": {
+        "x": 312,
+        "y": 96,
+        "w": 7,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 13,
+      "char_end": 14
+    },
+    {
+      "text": "n",
+      "rect": {
+        "x": 319,
+        "y": 96,
+        "w": 5,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 14,
+      "char_end": 15
+    },
+    {
+      "text": "t",
+      "rect": {
+        "x": 324,
+        "y": 96,
+        "w": 5,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 15,
+      "char_end": 16
+    },
+    {
+      "text": "s",
+      "rect": {
+        "x": 329,
+        "y": 96,
+        "w": 9,
+        "h": 18
+      },
+      "line_index": 2,
+      "char_start": 16,
+      "char_end": 17
+    },
+    {
+      "text": "P",
+      "rect": {
+        "x": 406,
+        "y": 94,
+        "w": 11,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 18,
+      "char_end": 19
+    },
+    {
+      "text": "h",
+      "rect": {
+        "x": 417,
+        "y": 94,
+        "w": 8,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 19,
+      "char_end": 20
+    },
+    {
+      "text": "o",
+      "rect": {
+        "x": 425,
+        "y": 94,
+        "w": 6,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 20,
+      "char_end": 21
+    },
+    {
+      "text": "t",
+      "rect": {
+        "x": 431,
+        "y": 94,
+        "w": 5,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 21,
+      "char_end": 22
+    },
+    {
+      "text": "o",
+      "rect": {
+        "x": 436,
+        "y": 94,
+        "w": 8,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 22,
+      "char_end": 23
+    },
+    {
+      "text": "s",
+      "rect": {
+        "x": 444,
+        "y": 94,
+        "w": 6,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 23,
+      "char_end": 24
+    },
+    {
+      "text": " ",
+      "rect": {
+        "x": 450,
+        "y": 94,
+        "w": 5,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 24,
+      "char_end": 25
+    },
+    {
+      "text": "2",
+      "rect": {
+        "x": 455,
+        "y": 94,
+        "w": 6,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 25,
+      "char_end": 26
+    },
+    {
+      "text": "0",
+      "rect": {
+        "x": 461,
+        "y": 94,
+        "w": 8,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 26,
+      "char_end": 27
+    },
+    {
+      "text": "2",
+      "rect": {
+        "x": 469,
+        "y": 94,
+        "w": 8,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 27,
+      "char_end": 28
+    },
+    {
+      "text": "6",
+      "rect": {
+        "x": 477,
+        "y": 94,
+        "w": 9,
+        "h": 20
+      },
+      "line_index": 3,
+      "char_start": 28,
+      "char_end": 29
+    },
+    {
+      "text": "项",
+      "rect": {
+        "x": 36,
+        "y": 227,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 4,
+      "char_start": 30,
+      "char_end": 31
+    },
+    {
+      "text": "目",
+      "rect": {
+        "x": 48,
+        "y": 227,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 4,
+      "char_start": 31,
+      "char_end": 32
+    },
+    {
+      "text": "资",
+      "rect": {
+        "x": 60,
+        "y": 227,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 4,
+      "char_start": 32,
+      "char_end": 33
+    },
+    {
+      "text": "料",
+      "rect": {
+        "x": 72,
+        "y": 227,
+        "w": 14,
+        "h": 18
+      },
+      "line_index": 4,
+      "char_start": 33,
+      "char_end": 34
+    },
+    {
+      "text": "b",
+      "rect": {
+        "x": 186,
+        "y": 225,
+        "w": 8,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 35,
+      "char_end": 36
+    },
+    {
+      "text": "l",
+      "rect": {
+        "x": 194,
+        "y": 225,
+        "w": 7,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 36,
+      "char_end": 37
+    },
+    {
+      "text": "i",
+      "rect": {
+        "x": 201,
+        "y": 225,
+        "w": 6,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 37,
+      "char_end": 38
+    },
+    {
+      "text": "n",
+      "rect": {
+        "x": 207,
+        "y": 225,
+        "w": 3,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 38,
+      "char_end": 39
+    },
+    {
+      "text": "k",
+      "rect": {
+        "x": 210,
+        "y": 225,
+        "w": 7,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 39,
+      "char_end": 40
+    },
+    {
+      "text": "-",
+      "rect": {
+        "x": 217,
+        "y": 225,
+        "w": 7,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 40,
+      "char_end": 41
+    },
+    {
+      "text": "b",
+      "rect": {
+        "x": 224,
+        "y": 225,
+        "w": 7,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 41,
+      "char_end": 42
+    },
+    {
+      "text": "a",
+      "rect": {
+        "x": 231,
+        "y": 225,
+        "w": 9,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 42,
+      "char_end": 43
+    },
+    {
+      "text": "c",
+      "rect": {
+        "x": 240,
+        "y": 225,
+        "w": 5,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 43,
+      "char_end": 44
+    },
+    {
+      "text": "k",
+      "rect": {
+        "x": 245,
+        "y": 225,
+        "w": 7,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 44,
+      "char_end": 45
+    },
+    {
+      "text": "u",
+      "rect": {
+        "x": 252,
+        "y": 225,
+        "w": 9,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 45,
+      "char_end": 46
+    },
+    {
+      "text": "p",
+      "rect": {
+        "x": 261,
+        "y": 225,
+        "w": 5,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 46,
+      "char_end": 47
+    },
+    {
+      "text": ".",
+      "rect": {
+        "x": 266,
+        "y": 225,
+        "w": 5,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 47,
+      "char_end": 48
+    },
+    {
+      "text": "z",
+      "rect": {
+        "x": 271,
+        "y": 225,
+        "w": 6,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 48,
+      "char_end": 49
+    },
+    {
+      "text": "i",
+      "rect": {
+        "x": 277,
+        "y": 225,
+        "w": 5,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 49,
+      "char_end": 50
+    },
+    {
+      "text": "p",
+      "rect": {
+        "x": 282,
+        "y": 225,
+        "w": 8,
+        "h": 23
+      },
+      "line_index": 5,
+      "char_start": 50,
+      "char_end": 51
+    },
+    {
+      "text": "音",
+      "rect": {
+        "x": 398,
+        "y": 226,
+        "w": 16,
+        "h": 21
+      },
+      "line_index": 6,
+      "char_start": 52,
+      "char_end": 53
+    },
+    {
+      "text": "乐",
+      "rect": {
+        "x": 411,
+        "y": 226,
+        "w": 16,
+        "h": 21
+      },
+      "line_index": 6,
+      "char_start": 53,
+      "char_end": 54
+    }
+  ]
+}

@@ -26,6 +26,9 @@ const ssState = read('./ss-state.js');
 const pinHtml = read('../../pin.html');
 const engine = read('./annotation-engine.js');
 const inkColor = read('./overlay-ink-color.js');
+const inkEstimate = read('./overlay-ink-estimate.js');
+const inkPlateau = read('./overlay-ink-plateau.js');
+const inkPixels = read('./overlay-ink-pixels.js');
 const textLayout = read('./overlay-text-layout.js');
 const render = read('./overlay-render.js');
 
@@ -93,9 +96,19 @@ describe('Tauri command 契约（前端 spec §6.2.1）', () => {
 
 describe('模块边界与行数', () => {
     test('配色与排版模块不碰 DOM / 画布状态', () => {
-        for (const [name, src] of [['overlay-ink-color.js', inkColor], ['overlay-text-layout.js', textLayout]]) {
+        for (const [name, src] of [['overlay-ink-color.js', inkColor], ['overlay-ink-estimate.js', inkEstimate],
+            ['overlay-ink-plateau.js', inkPlateau], ['overlay-ink-pixels.js', inkPixels],
+            ['overlay-text-layout.js', textLayout]]) {
             assert.doesNotMatch(src, /\bdocument\.|\bwindow\./, `${name} 不应依赖 DOM`);
         }
+    });
+
+    test('字色估计的分层单向依赖：像素底层 → 实心平台判别 → 估计器 → 配色', () => {
+        const importsOf = (src) => [...codeOnly(src).matchAll(/from '\.\/(overlay-[\w-]+\.js)'/g)].map((m) => m[1]);
+        assert.deepEqual(importsOf(inkPixels), [], '像素底层不依赖其它 overlay-* 模块');
+        assert.deepEqual(importsOf(inkPlateau), ['overlay-ink-pixels.js']);
+        assert.deepEqual(importsOf(inkEstimate).sort(), ['overlay-ink-pixels.js', 'overlay-ink-plateau.js']);
+        assert.ok(importsOf(inkColor).includes('overlay-ink-estimate.js'));
     });
 
     test('绘制模块只吃显式像素源，不回读标注引擎', () => {
@@ -107,6 +120,27 @@ describe('模块边界与行数', () => {
     test('文件行数守在阈值内', () => {
         assert.ok(lineCount(engine) <= 2000, `annotation-engine.js ${lineCount(engine)} 行`);
         assert.ok(lineCount(inkColor) <= 1000, `overlay-ink-color.js ${lineCount(inkColor)} 行`);
+        assert.ok(lineCount(inkEstimate) <= 1000, `overlay-ink-estimate.js ${lineCount(inkEstimate)} 行`);
+        assert.ok(lineCount(inkPlateau) <= 250, `overlay-ink-plateau.js ${lineCount(inkPlateau)} 行`);
+        assert.ok(lineCount(inkPixels) <= 200, `overlay-ink-pixels.js ${lineCount(inkPixels)} 行`);
         assert.ok(lineCount(render) <= 600, `overlay-render.js ${lineCount(render)} 行`);
+    });
+});
+
+describe('词框分组接线（0.29.5：无字符框的 OCR 路径按词估计字色）', () => {
+    test('toOverlayLines → setOverlay → drawOverlay 一路把词框传到字色采样', () => {
+        assert.match(engine, /if \(line\.charRects\) continue;\s*if \(!line\.wordRects\) line\.wordRects = \[\];/,
+            '有字符框的行不用词框');
+        assert.match(engine, /wordRects: Array\.isArray\(l\.wordRects\) \? l\.wordRects : null,/,
+            'setOverlay 须把词框带进图层');
+        assert.match(render, /sampleOriginalInkColorsFromPixels\(\s*src\.imageData, r, bg, line\.charRects, line\.wordRects, line\.srcText\)/,
+            '绘制时须把词框与行原文交给字色采样');
+    });
+
+    test('把行交给嵌图的窗口保留 toOverlayLines 给出的全部字段', () => {
+        assert.match(ssOcr, /lines: lines\.map\(\(l\) => \(\{\.\.\.l, dstText: null, bgColor: null, inkColor: null\}\)\)/,
+            '「翻译并 pin」的 jobOverlay 以展开携带 charRects / wordRects');
+        assert.match(pinHtml, /lines\.map\(\(ln, i\) => \(\{\s*\.\.\.ln,\s*dstText: translations\[i\] \|\| null,/);
+        assert.match(ssOcr, /annot\.setOverlay\(\{\s*lines: jobOverlay\.lines\.map\(\(l\) => \(\{\.\.\.l\}\)\),/);
     });
 });

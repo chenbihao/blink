@@ -112,6 +112,8 @@ let magnifierZoom = 1.3;
  *         blurBase: string | null,     // 模糊底的垫底色
  *         blurTone: object | null,     // 模糊底合成后的明暗分布（0.29.4，中性字色档用）
  *         neutralTone: object | null,  // 中性字色档的字色与 scrim（0.29.4）
+ *         charRects: object[] | null,  // 逐字符框（OCR char_boxes，字色采样按字符分组）
+ *         wordRects: object[] | null,  // 词框（无字符框的行按词分组，0.29.5）
  *       },
  *     ],
  *     bgStrategy: 'average' | 'blur' | 'solid',  // (§2.8) 背景策略
@@ -1240,6 +1242,7 @@ export function setOverlay(config = {}) {
             blurTone: styleChanged ? null : (l.blurTone || null),
             neutralTone: styleChanged ? null : (l.neutralTone || null),
             charRects: Array.isArray(l.charRects) ? l.charRects : null,
+            wordRects: Array.isArray(l.wordRects) ? l.wordRects : null,
         })),
         bgStrategy: newBgStrategy,
         inkMode: newInkMode,
@@ -1371,10 +1374,15 @@ export function toFontH(ln) {
  * 内部、几何排除行内非文字干扰（下划线/图标/底纹）。
  * 注意 char_boxes.line_index 对应 result.lines 的**原始下标**；行过滤后
  * 下标会前移，需按原始下标建映射后再归位。
+ *
+ * 没有字符框的行（WinRT 等不产生 char_boxes 的路径）退而把该行的 `words` 框
+ * 聚合为 `wordRects`：字色估计按词分组。整行一个框时逐通道估计会把多色行拼成
+ * 假色，按词分组后各词独立估计。有字符框的行不用词框。
  */
 export function toOverlayLines(result) {
     const rawLines = (result && Array.isArray(result.lines)) ? result.lines : [];
     const charBoxes = (result && Array.isArray(result.char_boxes)) ? result.char_boxes : [];
+    const words = (result && Array.isArray(result.words)) ? result.words : [];
     const out = [];
     const origToOverlay = new Map();
     rawLines.forEach((ln, origIdx) => {
@@ -1394,6 +1402,16 @@ export function toOverlayLines(result) {
         const line = out[overlayIdx];
         if (!line.charRects) line.charRects = [];
         line.charRects.push({x: cb.rect.x, y: cb.rect.y, w: cb.rect.w, h: cb.rect.h});
+    }
+    for (const w of words) {
+        const overlayIdx = (w && Number.isInteger(w.line_index))
+            ? origToOverlay.get(w.line_index) : undefined;
+        if (overlayIdx === undefined) continue;
+        if (!(w.rect && w.rect.w > 0 && w.rect.h > 0)) continue;
+        const line = out[overlayIdx];
+        if (line.charRects) continue;
+        if (!line.wordRects) line.wordRects = [];
+        line.wordRects.push({x: w.rect.x, y: w.rect.y, w: w.rect.w, h: w.rect.h});
     }
     return out;
 }

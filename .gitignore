@@ -94,6 +94,19 @@ testdata/stt/corpus/
 # manifest.json 可提交（只含标注，不含音频），但 corpus 根目录整体排除
 # 如需提交 manifest，显式 git add -f corpus/manifest.json
 
+# OCR 字色估计评测语料（0.29.5）——上面的 corpus/ 规则把它整个排除了，这里只放行入库的部分：
+# 程序化生成的语料、它的 OCR 字符框、生成脚本、评测脚本与说明。
+# 顶层的 8 张是本机真实截图（含私人内容与第三方素材），连同历史诊断脚本及其产物只留本地
+!testdata/ocr/corpus/
+testdata/ocr/corpus/*
+!testdata/ocr/corpus/generated/
+!testdata/ocr/corpus/results/
+testdata/ocr/corpus/results/*
+!testdata/ocr/corpus/results/generated/
+!testdata/ocr/corpus/generate_corpus.ps1
+!testdata/ocr/corpus/eval_ink_color.mjs
+!testdata/ocr/corpus/README.md
+
 # updater 签名密钥（0.25.10）——真源在 CI secret 与本地 ~/.tauri/，绝不入 Git
 # 私钥泄露 = 更新链路可被伪造签名；丢失 = 存量用户无法验签升级
 *.key

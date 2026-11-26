@@ -27,7 +27,8 @@ import {
 //        chooseNeutralInk);不足时先给底加一层最小强度的提亮/压暗。
 // - 字色（inkMode='sampled',算法增强档与原文嵌图）:优先采样 rect 内原图像素的真实字色
 //        (蓝链接/红警告/灰提示等,见 sampleOriginalInkColors),有 charRects 时收紧到字形
-//        内部并采出逐字符色;原文可按 buildInkSegments 分段着色,译文只采用高置信整行主色;
+//        内部并采出逐字符色(无字符框的行按 wordRects 词框分组,只有行级色);原文可按
+//        buildInkSegments 分段着色,译文只采用高置信整行主色;
 //        采不到或对比度不足时回退背景对比色(深底→浅字/浅底→深字)。
 // - 字号:OCR 参考高度 × OVERLAY_FONT_HEIGHT_FACTOR × fontScale 为起始上限；参考高度分组后
 //        逐行测实际宽高、独立缩小，最低字号仍放不下才按字素省略。
@@ -174,7 +175,8 @@ export function drawOverlay(targetCtx, layer, src, {skipSpinner = false} = {}) {
                 || sampleAverageBackgroundColorFromPixels(src.imageData, r)
                 || 'rgba(255, 255, 255, 0.95)');
             if (!sampled && !sourceInk) {
-                sampled = sampleOriginalInkColorsFromPixels(src.imageData, r, bg, line.charRects);
+                sampled = sampleOriginalInkColorsFromPixels(
+                    src.imageData, r, bg, line.charRects, line.wordRects, line.srcText);
                 if (sampled) line.inkSampled = sampled;
             }
             if (!sourceInk) {

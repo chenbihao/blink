@@ -1,11 +1,20 @@
-//! OCR/翻译嵌图配色（0.29.4 自 annotation-engine.js 抽出）：背景色与字色的像素采样、
-//! 译文选色策略，以及「模糊背景」档的中性字色选择。
+//! OCR/翻译嵌图配色（0.29.4 自 annotation-engine.js 抽出）：背景色的像素采样、字色
+//! 采样的对比度兜底、译文选色策略，以及「模糊背景」档的中性字色选择。
 //!
 //! 全部是纯函数：只吃 `{data, width, height}` 像素与几何矩形，不触碰 DOM / canvas /
-//! 模块状态，可在 Node 里裸导入做单测（见 ss-ink-color.test.mjs）。绘制留在
-//! annotation-engine.js（drawOverlay / drawBlurredBackground）。
+//! 模块状态，可在 Node 里裸导入做单测（见 ss-ink-color.test.mjs）。字色的像素统计
+//! （背景模型与估计器）在 overlay-ink-estimate.js；绘制在 overlay-render.js。
 //!
 //! 坐标均为裁剪区物理像素，与 OcrLine.rect 同坐标系。
+
+import {
+    estimateLineInk, luminance, relativeLuminance, wcagContrastRatio,
+    INK_DIST_THRESHOLD, INK_MIN_CONTRAST, PALETTE_NEAR_TIE_RATIO,
+} from './overlay-ink-estimate.js';
+
+// 颜色数学(luminance / relativeLuminance / wcagContrastRatio)随估计器迁出(0.29.5,
+// 背景模型与行级字色裁决要用),这里保留同名导出维持本模块的契约。
+export {luminance, relativeLuminance, wcagContrastRatio};
 
 // ── 背景采样(0.11.10-h §2.8)─────────────────────────
 
@@ -63,14 +72,6 @@ export function sampleAverageBackgroundColorFromPixels(imageData, rect) {
 
 // ── 亮度与背景对比色(0.11.10-h §2.9)────────────────
 
-/**
- * 计算 sRGB 相对亮度(0-255 范围,近似 ITU-R BT.709)。
- * 用于:1) 背景采样时判断"字色暗像素"  2) 决定字色深浅。
- */
-export function luminance(r, g, b) {
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
 /** 从 CSS rgb/rgba/#rgb/#rrggbb 颜色字符串抽 rgb；不支持的格式返回 null。 */
 export function parseRgb(css) {
     const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(css);
@@ -93,28 +94,6 @@ export function pickInkColorByBg(bgCss) {
     return luminance(rgb.r, rgb.g, rgb.b) > 128 ? '#111' : '#f5f5f5';
 }
 
-// ── 原文字色采样(0.23.x)─────────────────────────────
-
-/** 与背景基准的 RGB 距离(欧氏,0-441)超过此值视为文字像素。 */
-const INK_DIST_THRESHOLD = 60;
-/** 文字候选中 RGB 距离最远的前 30% 视为字形核心(滤掉抗锯齿半混色边缘)。 */
-const INK_CORE_RATIO = 0.3;
-/** 亮度中位数簇半径:与中位数亮度差 ≤ 20 的像素视为背景。 */
-const INK_BG_CLUSTER_LUM = 20;
-/** 候选占比下限对应的最小绝对像素数(避免大 rect 下阈值过严)。 */
-const INK_MIN_CANDIDATES = 4;
-/** 候选占比下限:低于视为"没采到文字"(纯色块/噪声)。 */
-const INK_MIN_CANDIDATE_RATIO = 0.02;
-/** 候选占比上限:过高说明背景基准翻转或区域杂乱,采样不可信。 */
-const INK_MAX_CANDIDATE_RATIO = 0.7;
-/** 接受采样字色的最低 WCAG 对比度(对实际绘制背景)。
- *  取 2.5 而非 3.0:浅灰次要文字(#999 对白底 ≈ 2.85)是合法原色,应保留。 */
-const INK_MIN_CONTRAST = 2.5;
-/** 框外背景像素低于此数时退回整行中位数簇单基准(字符框几乎铺满整行的极端密度)。 */
-const INK_BG_PIXEL_MIN = 30;
-/** 背景色簇上限:行内同时存在的背景色(徽章内底+外围底等)通常 ≤ 2-3 种。 */
-const INK_BG_CLUSTER_MAX = 4;
-
 // ── 译文模式代码行分段着色(0.23.x)─────────────────────────────
 
 /** charInks 覆盖率下限：低于此视为非文字密集行(图标/壁纸行的 charInks 大量为 null)。 */
@@ -123,296 +102,93 @@ const INK_CODE_COVERAGE_MIN = 0.7;
 const INK_CODE_CLUSTER_RATIO_MIN = 0.15;
 /** 结构簇数下限：少于 2 无分段意义(整行同色走 fillText 快路径)。 */
 const INK_CODE_CLUSTERS_MIN = 2;
-/** 结构簇数上限：更多簇是图标彩边/照片纹理的杂色，分段会涂成花斑。 */
-const INK_CODE_CLUSTERS_MAX = 3;
-/** 结构簇亮度上限：更亮的簇是白色文字主体/浅彩抗锯齿边，不是结构色；
+/** 结构簇数上限：更多簇是图标/照片纹理的杂色，分段会涂成花斑。去彩边估计（0.29.5）之后
+ *  逐字符色是干净的调色板色，真代码行常见 4–5 种语法色（关键字/函数/字符串/类型/参数），
+ *  不再靠颜色糊在一起才落进上限——上限相应从 3 放宽到 5。 */
+const INK_CODE_CLUSTERS_MAX = 5;
+/** 结构簇亮度上限：更亮的簇是白色文字主体，不是结构色；
  *  真语法色(蓝 #5ba2f3 / 紫 #b476ae / 橙 #c07349 / 黄绿 #b97c53)亮度均 < 170。 */
 const INK_CODE_CLUSTER_LUM_MAX = 205;
 /** 碎片段占比上限：低于此的段视为采样噪声段，并入相邻长段。 */
 const INK_FRAGMENT_RATIO_MAX = 0.08;
 /** 碎片段并入邻段的最大 RGB 色距：超出视为真语法色保留。 */
 const INK_FRAGMENT_MERGE_DIST = 120;
+/** 逐字符色的归并容差（RGB 欧氏，0.29.5）。去彩边估计的逐字符色来自行调色板——
+ *  同一颜色在各字符上是同一个值，不同颜色至少相隔一个聚簇半径（22）；容差只需吃掉
+ *  残留的近似色与行内独有字符的自身估计。不再用旧版的 60：旧版要容忍逐字符噪声
+ *  变体（间距可达 ≈ 98），而 60 会把同一主题里相邻的语法色并成一色（灰底提示文字与
+ *  字符串绿 ≈ 55、蓝与青 ≈ 47）。 */
+const INK_CHAR_MERGE_DIST = 36;
 
-/**
- * WCAG 相对亮度(0.0-1.0)。与 luminance() 的区别:luminance() 是 0-255 线性
- * BT.709 近似(用于阈值判断),此处按 WCAG 公式做 gamma 展开,用于字色可读性校验。
- */
-export function relativeLuminance(c) {
-    const f = (v) => {
-        v /= 255;
-        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-    };
-    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
-}
-
-/**
- * WCAG 相对亮度对比度(1.0-21.0)。
- */
-export function wcagContrastRatio(rgbA, rgbB) {
-    const l1 = relativeLuminance(rgbA);
-    const l2 = relativeLuminance(rgbB);
-    const [hi, lo] = l1 > l2 ? [l1, l2] : [l2, l1];
-    return (hi + 0.05) / (lo + 0.05);
-}
+// ── 原文字色采样(0.23.x;估计器 0.29.5 迁至 overlay-ink-estimate.js)──────
 
 /**
  * 从行 rect 内原图像素采样真实字色(嵌字时匹配原文字色)。
  *
  * 背景:pickInkColorByBg 只按背景亮度切黑白,彩色原文(蓝链接/红警告/灰提示)
- * 嵌字后会失真。本函数从像素估计真实字色:
- *
- * 1. 背景基准 = rect 内亮度中位数簇(±INK_BG_CLUSTER_LUM)均值——文字像素
- *    占行框比例低,中位数天然落在背景上;
- * 2. 文字候选 = 与基准 RGB 距离 > INK_DIST_THRESHOLD 的像素;
- * 3. 候选字色 = 候选中距离最远的前 INK_CORE_RATIO(字形核心)均值,
- *    避免抗锯齿半混色边缘把颜色洗淡;
- * 4. 兜底:候选过少/过多,或与实际绘制背景对比度 < INK_MIN_CONTRAST → null,
- *    调用方回退黑白字色。
+ * 嵌字后会失真。本函数从像素估计真实字色:估计本身(背景模型、去彩边、行调色板)
+ * 见 overlay-ink-estimate.js,这里只做对比度兜底与 CSS 化。
  *
  * 字色识别只依赖原图像素(自估背景),不信任 drawnBgCss——solid 策略的白色
  * 会把深色底整片误判成"字"。drawnBgCss 仅用于对比度校验(字实际画在什么上);
  * blur 策略无绘制背景色,传 null,此时用背景基准代替。
  *
  * charRects(逐字符框,PP-OCR char_boxes 聚合)把文字候选池收紧到字形内部:
- * 背景基准仍取整行 rect(行框内背景占多数,中位数稳),但候选像素只从字符框
- * 里找——行内非文字干扰(下划线/图标/底纹)被几何排除。字符框全部越界时
- * 回退整行采样。WinRT 等无 char_boxes 的路径不传,维持整行行为。
+ * 行内非文字干扰(下划线/图标/底纹)被几何排除,并采出逐字符色。无字符框时用
+ * wordRects(WinRT 词框)分组,只有行级字色;两者都没有则维持整行采样。
+ * srcText(行原文)与字符框一一对应时传进来:空白字符的框里只可能是相邻字符渗进来的
+ * 彩边,不参与估计。
  *
  * @param {{data: Uint8ClampedArray, width: number, height: number}|null} imageData - 裁剪区像素
  * @param {{x: number, y: number, w: number, h: number}} rect - 行包围盒(物理像素)
  * @param {string|null} drawnBgCss - 实际绘制在字下的背景色
- * @param {Array<{x: number, y: number, w: number, h: number}>|null} [charRects] - 逐字符框并集
+ * @param {Array<{x: number, y: number, w: number, h: number}>|null} [charRects] - 逐字符框
+ * @param {Array<{x: number, y: number, w: number, h: number}>|null} [wordRects] - 词框
+ * @param {string} [srcText] - 行原文
  * @returns {string|null} 'rgb(r, g, b)';null = 采不到/不可信
  */
-export function sampleOriginalInkColorFromPixels(imageData, rect, drawnBgCss, charRects) {
-    const s = sampleOriginalInkColorsFromPixels(imageData, rect, drawnBgCss, charRects);
+export function sampleOriginalInkColorFromPixels(imageData, rect, drawnBgCss, charRects, wordRects, srcText) {
+    const s = sampleOriginalInkColorsFromPixels(imageData, rect, drawnBgCss, charRects, wordRects, srcText);
     return s ? s.ink : null;
-}
-
-/**
- * 逐字符颜色采样下限:字符框内文字候选像素少于此数(细窄字符/标点)不单独立色,
- * 继承整行字色。
- */
-const INK_CHAR_MIN_CANDIDATES = 3;
-
-/** 单背景基准:亮度中位数簇(±INK_BG_CLUSTER_LUM)均值(无字符框几何时的原有逻辑)。 */
-function medianClusterBg(pixels) {
-    const lums = pixels.map((p) => p.l);
-    lums.sort((a, b) => a - b);
-    const medLum = lums[Math.floor(lums.length / 2)];
-    let r = 0, g = 0, b = 0, n = 0;
-    for (const p of pixels) {
-        if (Math.abs(p.l - medLum) <= INK_BG_CLUSTER_LUM) {
-            r += p.r;
-            g += p.g;
-            b += p.b;
-            n++;
-        }
-    }
-    return n === 0 ? null : {r: r / n, g: g / n, b: b / n};
-}
-
-/** 贪心颜色聚类:像素并入距离 ≤ tol 的最近簇(增量均值),返回原始簇(未按大小排序)。 */
-function greedyColorClusters(pixels, tol) {
-    const tol2 = tol * tol;
-    const clusters = [];
-    for (const p of pixels) {
-        let best = null;
-        for (const cl of clusters) {
-            const d2 = (p.r - cl.sr / cl.n) ** 2 + (p.g - cl.sg / cl.n) ** 2 + (p.b - cl.sb / cl.n) ** 2;
-            if (d2 <= tol2 && (!best || d2 < best.d2)) best = {cl, d2};
-        }
-        if (best) {
-            best.cl.sr += p.r;
-            best.cl.sg += p.g;
-            best.cl.sb += p.b;
-            best.cl.n++;
-        } else {
-            clusters.push({sr: p.r, sg: p.g, sb: p.b, n: 1});
-        }
-    }
-    return clusters;
-}
-
-/** 背景多色聚类:贪心聚类后按像素数取前 maxK 簇(带 n 供"框内外占比"判别)。 */
-function clusterBgColors(pixels, tol, maxK) {
-    return greedyColorClusters(pixels, tol)
-        .sort((a, b) => b.n - a.n)
-        .slice(0, maxK)
-        .map((cl) => ({r: cl.sr / cl.n, g: cl.sg / cl.n, b: cl.sb / cl.n, n: cl.n}));
 }
 
 /**
  * 行级 + 逐字符字色采样(sampleOriginalInkColorFromPixels 的完整版)。
  *
- * 算法同上,额外地:charRects 收紧路径下,文字候选按所属字符框分桶,
- * 每桶独立求均值与对比度校验 → charInks[i](null = 该字符无足够候选,
- * 继承整行字色)。charInks 与 charRects/srcText 字符一一对应,
- * 供混合色行(如"红色警告:普通文本")分段着色。
+ * charInks 与 charRects(有效框)/srcText 字符一一对应,null = 该字符没有足够候选,
+ * 继承整行字色;供混合色行(如"红色警告:普通文本")分段着色。
  *
- * @returns {{ink: string|null, charInks: Array<string|null>|null, inkConfidence: number}|null}
- *   charInks 为 null 表示非字符框收紧路径(整行采样,无逐字符信息)；
- *   inkConfidence 是字形核心最大颜色簇占比(0-1)。
+ * @returns {{ink: string, charInks: Array<string|null>|null, inkConfidence: number,
+ *            palette?: Array<{rgb: string, neutral: boolean, n: number}>}|null}
+ *   charInks 为 null 表示没有逐字符信息(词框分组 / 整行采样);
+ *   inkConfidence:去彩边路径是行级字色占调色板归属字符数的比例,整行路径是字形核心
+ *   最大颜色簇占比(0-1);
+ *   palette:去彩边路径的行调色板(n = 归属字符数),译文选色用;整行路径没有。
  */
-export function sampleOriginalInkColorsFromPixels(imageData, rect, drawnBgCss, charRects) {
-    if (!imageData || !imageData.data) return null;
-    const {data, width: iw, height: ih} = imageData;
-
-    const clampRect = (r) => ({
-        x0: Math.max(0, Math.floor(r.x)),
-        y0: Math.max(0, Math.floor(r.y)),
-        x1: Math.min(iw - 1, Math.ceil(r.x + r.w) - 1),
-        y1: Math.min(ih - 1, Math.ceil(r.y + r.h) - 1),
-    });
-    const collect = (b) => {
-        const pxs = [];
-        for (let py = b.y0; py <= b.y1; py++) {
-            const rowBase = py * iw;
-            for (let px = b.x0; px <= b.x1; px++) {
-                const idx = (rowBase + px) * 4;
-                const p = {r: data[idx], g: data[idx + 1], b: data[idx + 2]};
-                p.l = luminance(p.r, p.g, p.b);
-                p.key = rowBase + px;
-                pxs.push(p);
-            }
-        }
-        return pxs;
-    };
-
-    // Pass 1:行内全部像素(背景基准) + 字符框内像素(文字候选池,带所属字符索引)
-    const lineBox = clampRect(rect);
-    if (lineBox.x1 < lineBox.x0 || lineBox.y1 < lineBox.y0) return null;
-    const linePixels = collect(lineBox);
-    if (linePixels.length === 0) return null;
-
-    const clampedChars = [];
-    if (Array.isArray(charRects)) {
-        for (const cr of charRects) {
-            if (!cr || !(cr.w > 0) || !(cr.h > 0)) continue;
-            const b = clampRect(cr);
-            if (b.x1 < b.x0 || b.y1 < b.y0) continue;
-            clampedChars.push(b);
-        }
-    }
-    let inkPixels = linePixels;
-    if (clampedChars.length > 0) {
-        inkPixels = [];
-        clampedChars.forEach((b, ci) => {
-            for (const p of collect(b)) {
-                p.ci = ci;
-                inkPixels.push(p);
-            }
-        });
-        // 字符框全部越界/无效 → 回退整行采样
-        if (inkPixels.length === 0) inkPixels = linePixels;
-    }
-    const charConstrained = inkPixels !== linePixels;
-
-    // Pass 2 背景基准:字符框收紧时,用"框外像素"(字间隙/行内空白,保证是背景)
-    // 聚出最多 INK_BG_CLUSTER_MAX 个背景色——行内可能同时有两种背景(如徽章内
-    // 绿底 + 外围黄底,亮度接近),单一中位数基准会偏向占比大的一方,把少数背景
-    // 误判成文字(绿底黑字嵌在黄底上 → 字色采成绿黑混合)。文字候选须与所有
-    // 背景簇都足够远。框外像素过少(字符框铺满整行)退回整行中位数簇单基准。
-    const thr2 = INK_DIST_THRESHOLD * INK_DIST_THRESHOLD;
-    let refBgs = null;
-    let refBg = null;
-    if (charConstrained) {
-        const boxKeys = new Set(inkPixels.map((p) => p.key));
-        const bgPixels = linePixels.filter((p) => !boxKeys.has(p.key));
-        if (bgPixels.length >= INK_BG_PIXEL_MIN) {
-            const clusters = clusterBgColors(bgPixels, INK_DIST_THRESHOLD, INK_BG_CLUSTER_MAX);
-            // 最大簇无条件保留为主背景:字符框铺满行时,主背景在框内(字间隙)
-            // 天然多于框外,不能用内外占比否决——否则主背景被踢出背景模型,
-            // 整行字色会采成背景色(画在原底上=隐形)。
-            // 次要簇:框内出现多于框外 → 是文字色(同色装饰/火花) → 不作背景。
-            refBgs = clusters.filter((c, i) => {
-                if (i === 0) return true;
-                let inCount = 0;
-                for (const p of inkPixels) {
-                    if ((p.r - c.r) ** 2 + (p.g - c.g) ** 2 + (p.b - c.b) ** 2 <= thr2) inCount++;
-                }
-                return inCount < c.n;
-            });
-            if (refBgs.length === 0) refBgs = null;
-        }
-    }
-    if (!refBgs) {
-        refBg = medianClusterBg(linePixels);
-    }
-    if (!refBg && !refBgs) return null;
-
-    // Pass 2 文字候选:只从候选池里找,与(所有)背景基准距离超阈值
-    const candidates = [];
-    for (const p of inkPixels) {
-        let d2;
-        if (refBgs) {
-            d2 = Infinity;
-            for (const c of refBgs) {
-                const d = (p.r - c.r) ** 2 + (p.g - c.g) ** 2 + (p.b - c.b) ** 2;
-                if (d < d2) d2 = d;
-            }
-        } else {
-            d2 = (p.r - refBg.r) ** 2 + (p.g - refBg.g) ** 2 + (p.b - refBg.b) ** 2;
-        }
-        if (d2 > thr2) candidates.push({r: p.r, g: p.g, b: p.b, d2, ci: p.ci});
-    }
-    if (candidates.length < Math.max(INK_MIN_CANDIDATES, inkPixels.length * INK_MIN_CANDIDATE_RATIO)) {
-        return null;
-    }
-    // 占比上限只约束"候选池=整行"的路径——字符框内墨水占比天然偏高,不适用
-    if (!charConstrained && candidates.length > linePixels.length * INK_MAX_CANDIDATE_RATIO) {
-        return null;
-    }
-
-    // 字形核心:距离最远的前 N%。核心内部再按颜色聚类，使用最大簇均值作为
-    // 行级字色，并记录最大簇占比作为可信度。真实字形通常在核心区高度同色；
-    // 壁纸/图标噪声往往会分散到多个颜色簇。
-    candidates.sort((a, b) => b.d2 - a.d2);
-    const coreN = Math.max(1, Math.ceil(candidates.length * INK_CORE_RATIO));
-    const coreClusters = greedyColorClusters(candidates.slice(0, coreN), INK_DIST_THRESHOLD)
-        .sort((a, b) => b.n - a.n);
-    const dominantCore = coreClusters[0];
-    const inkConfidence = dominantCore.n / coreN;
-    const ink = {
-        r: Math.round(dominantCore.sr / dominantCore.n),
-        g: Math.round(dominantCore.sg / dominantCore.n),
-        b: Math.round(dominantCore.sb / dominantCore.n),
-    };
+export function sampleOriginalInkColorsFromPixels(imageData, rect, drawnBgCss, charRects, wordRects, srcText) {
+    const est = estimateLineInk(imageData, rect, charRects, wordRects, srcText);
+    if (!est) return null;
 
     // 对比度兜底:对实际绘制背景(无则对背景基准)校验可读性
-    const checkBg = parseRgb(drawnBgCss || '') || refBg || (refBgs && refBgs[0]) || null;
-    if (!checkBg || wcagContrastRatio(ink, checkBg) < INK_MIN_CONTRAST) {
-        return null;
-    }
-    const inkCss = `rgb(${ink.r}, ${ink.g}, ${ink.b})`;
-
-    // 逐字符分桶:字符框内候选独立求均值,可读则单独立色
-    let charInks = null;
-    if (charConstrained) {
-        charInks = clampedChars.map(() => null);
-        const buckets = clampedChars.map(() => []);
-        for (const c of candidates) {
-            if (c.ci !== undefined && c.ci < buckets.length) buckets[c.ci].push(c);
-        }
-        buckets.forEach((bucket, i) => {
-            if (bucket.length < INK_CHAR_MIN_CANDIDATES) return;
-            // 桶内可能混入穿过字形的装饰线像素,取最大颜色簇的均值而非全桶均值,
-            // 避免两色混合出中间色(橙字+绿线 → 橄榄绿)
-            const top = greedyColorClusters(bucket, INK_DIST_THRESHOLD)
-                .sort((a, b) => b.n - a.n)[0];
-            const col = {
-                r: Math.round(top.sr / top.n),
-                g: Math.round(top.sg / top.n),
-                b: Math.round(top.sb / top.n),
-            };
-            if (wcagContrastRatio(col, checkBg) < INK_MIN_CONTRAST) return;
-            charInks[i] = `rgb(${col.r}, ${col.g}, ${col.b})`;
-        });
-        // 归一化:相近色聚到同一簇均值,消除逐字采样噪声的同色微差波动
-        charInks = quantizeInkColors(charInks, INK_DIST_THRESHOLD);
-    }
-
-    return {ink: inkCss, charInks, inkConfidence};
+    const checkBg = parseRgb(drawnBgCss || '') || est.bg;
+    if (!checkBg || wcagContrastRatio(est.ink, checkBg) < INK_MIN_CONTRAST) return null;
+    const css = (c) => `rgb(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)})`;
+    const readable = (c) => wcagContrastRatio(c, checkBg) >= INK_MIN_CONTRAST;
+    const base = {
+        ink: css(est.ink),
+        // 逐字符色同样要可读;不可读的置 null,继承整行字色
+        charInks: est.charLevel
+            ? est.charInks.map((c) => (c && readable(c) ? css(c) : null))
+            : null,
+        inkConfidence: est.inkConfidence,
+    };
+    if (!est.palette) return base;
+    return {
+        ...base,
+        palette: est.palette.map((k) => ({
+            rgb: css(k.rgb), neutral: isNeutralRgb(k.rgb), n: k.n,
+        })),
+    };
 }
 
 /** RGB 欧氏距离平方;任一端解析失败返回 Infinity(视为不同色)。 */
@@ -454,13 +230,17 @@ export function quantizeInkColors(charInks, tol = 60) {
  * 黑底蓝字等明显彩色文字；更低对比度仍回退背景对比色。
  */
 const TRANSLATED_INK_MIN_CONTRAST = 2.5;
-/** 彩色主色比中性色更容易来自壁纸噪声，因此要求更高的一致性与覆盖率。 */
+/** 以下四个常量只用于没有行调色板的采样结果（整行采样路径）的共识判定。 */
 const TRANSLATED_COLOR_DOMINANCE = 0.75;
 const TRANSLATED_COLOR_COVERAGE = 0.6;
 const TRANSLATED_NEUTRAL_DOMINANCE = 0.6;
 const TRANSLATED_NEUTRAL_COVERAGE = 0.45;
-/** 无逐字符框时，整行核心颜色簇至少达到此占比才接受彩色。 */
 const TRANSLATED_LINE_COLOR_CONFIDENCE = 0.8;
+/** 有行调色板（去彩边路径）：彩色主体色的最低字符占比。输入已是去彩边后的干净色，
+ *  不再需要"彩色须 75% 共识"的防噪门槛，但彩色仍须占明显多数。 */
+const TRANSLATED_PALETTE_COLOR_SHARE = 0.45;
+/** 有行调色板：多色行里的中性色达到这个字符占比即取它作正文色，不取占少数的彩色。 */
+const TRANSLATED_PALETTE_NEUTRAL_SHARE = 0.2;
 
 export function isNeutralRgb(rgb) {
     return !!rgb && Math.max(rgb.r, rgb.g, rgb.b) - Math.min(rgb.r, rgb.g, rgb.b) <= 24;
@@ -469,7 +249,7 @@ export function isNeutralRgb(rgb) {
 /**
  * 从原文字色采样结果中选择译文整行色。
  *
- * 规则：
+ * 有行调色板（去彩边路径）时按 choosePaletteInk 选；否则沿用逐字符共识判定：
  * - 不把逐字符色段按长度映射到译文；只选一个有足够字符共识的主色。
  * - 黑/白/灰中性色允许较宽松的共识；彩色需覆盖至少 60% 字符且占有效
  *   采样的 75%，避免桌面壁纸、图标和抗锯齿噪声被放大。
@@ -479,6 +259,9 @@ export function isNeutralRgb(rgb) {
 export function chooseStableTranslatedInk(sampled, fallbackColor, drawnBgCss = null) {
     const fallback = fallbackColor || '#111';
     if (!sampled || !sampled.ink) return fallback;
+    if (Array.isArray(sampled.palette) && sampled.palette.length > 0) {
+        return choosePaletteInk(sampled.palette, fallback, drawnBgCss);
+    }
 
     const bgRgb = parseRgb(drawnBgCss || '');
     const readable = (css) => {
@@ -532,6 +315,43 @@ export function chooseStableTranslatedInk(sampled, fallbackColor, drawnBgCss = n
     return isNeutralRgb(sampledRgb) && readable(sampled.ink) ? sampled.ink : fallback;
 }
 
+/**
+ * 有行调色板时的译文整行色：按归属字符数从调色板里选一个，多色行只选一个。
+ *
+ * ① 主体色（归属字符最多；数量相近的几个里取对绘制背景最突出的，与估计器裁决行级
+ *    字色同一规则）是中性色 → 直接采用，不要求过半——中性灰/白/黑永远是安全的正文色；
+ * ② 主体色是彩色且占归属字符的 45% 以上 → 采用；
+ * ③ 否则若有占 20% 以上的中性色，取其中最多的那个（正文色），不取占少数的彩色；
+ * ④ 否则回退背景对比色。
+ * 对绘制背景不可读（对比度 < 2.5）的调色板色不参与。
+ *
+ * @param {Array<{rgb: string, neutral: boolean, n: number}>} palette 行调色板
+ * @param {string} fallback 背景对比色
+ * @param {string|null} drawnBgCss 实际绘制在字下的背景色
+ * @returns {string}
+ */
+function choosePaletteInk(palette, fallback, drawnBgCss) {
+    const bgRgb = parseRgb(drawnBgCss || '');
+    const entries = palette
+        .filter((k) => k.n > 0)
+        .map((k) => ({...k, parsed: parseRgb(k.rgb)}))
+        .filter((k) => k.parsed
+            && (!bgRgb || wcagContrastRatio(k.parsed, bgRgb) >= TRANSLATED_INK_MIN_CONTRAST));
+    if (entries.length === 0) return fallback;
+    const total = entries.reduce((s, k) => s + k.n, 0);
+    const top = Math.max(...entries.map((k) => k.n));
+    const contrast = (k) => (bgRgb ? wcagContrastRatio(k.parsed, bgRgb) : 0);
+    const dominant = entries
+        .filter((k) => k.n >= top * PALETTE_NEAR_TIE_RATIO)
+        .reduce((best, k) => (contrast(k) > contrast(best) ? k : best));
+    const share = (k) => k.n / total;
+    if (dominant.neutral || share(dominant) >= TRANSLATED_PALETTE_COLOR_SHARE) return dominant.rgb;
+    const neutral = entries
+        .filter((k) => k.neutral && share(k) >= TRANSLATED_PALETTE_NEUTRAL_SHARE)
+        .sort((a, b) => b.n - a.n)[0];
+    return neutral ? neutral.rgb : fallback;
+}
+
 // ── 译文模式代码行分段着色(0.23.x)─────────────────────────────
 
 /**
@@ -539,9 +359,8 @@ export function chooseStableTranslatedInk(sampled, fallbackColor, drawnBgCss = n
  *
  * 对归并后的颜色簇做三道过滤：占比 ≥ INK_CODE_CLUSTER_RATIO_MIN（碎片簇
  * 不计）、对背景 WCAG ≥ INK_MIN_CONTRAST（不可读色不计）、亮度 <
- * INK_CODE_CLUSTER_LUM_MAX（白色文字主体/浅彩抗锯齿边不是结构色——
- * corpus 实测真语法色蓝/紫/橙/黄绿的亮度均 < 170，而误判行的扎实簇全是
- * 近白/浅彩：白字主体 #e0e2e3、图标浅彩边 #99e3fe）。
+ * INK_CODE_CLUSTER_LUM_MAX（白色文字主体不是结构色——真语法色蓝/紫/橙/黄绿的
+ * 亮度均 < 170，而图标行的"扎实簇"全是近白/浅彩：白字主体 #e0e2e3、图标浅彩边 #99e3fe）。
  *
  * @param {Array<string|null>} charInks 逐字符颜色（null 不计入占比分母）
  * @param {{r: number, g: number, b: number}} bgRgb 实际绘制背景
@@ -551,7 +370,7 @@ export function countSolidInkClusters(charInks, bgRgb) {
     if (!Array.isArray(charInks) || charInks.length === 0 || !bgRgb) return [];
     const validTotal = charInks.filter(Boolean).length;
     if (validTotal === 0) return [];
-    const normalized = quantizeInkColors(charInks, INK_DIST_THRESHOLD);
+    const normalized = quantizeInkColors(charInks, INK_CHAR_MERGE_DIST);
     const counts = new Map();
     for (const css of normalized) {
         if (!css) continue;
@@ -639,19 +458,17 @@ export function mergeTranslatedInkFragments(segments) {
 }
 
 /**
- * 译文模式分段着色的组合入口：null 填充 → 色系归并 → 比例映射 → 碎片合并。
+ * 译文模式分段着色的组合入口：null 填充 → 词对齐 → 色系归并 → 比例映射 → 碎片合并。
  *
- * null 位必须先填充：采样失败字符回退的行级色与相邻实采色"相近但不相等"，
- * run 合并的 30 容差合不掉，是分段碎片化的主要来源。归并容差沿用
- * INK_DIST_THRESHOLD 不放大——90 会把黄绿关键字和灰青标识符错误合并
- * （两者距离 ≈ 110，与噪声变体距离 ≈ 98 重叠）。
+ * null 位必须先填充：继承整行色的字符若留到归并之后，"相近但不相等"的颜色过不了
+ * run 合并的 30 容差，是分段碎片化的主要来源。
  */
 export function buildTranslatedInkSegments(line, displayText, fallbackColor) {
     const sampled = line.inkSampled;
     if (!sampled || !Array.isArray(sampled.charInks) || sampled.charInks.length === 0) return null;
     const filled = sampled.charInks.map((c) => c || sampled.ink);
     const wordAligned = alignInkColorsToWords(line.srcText || '', filled);
-    const premerged = quantizeInkColors(wordAligned, INK_DIST_THRESHOLD);
+    const premerged = quantizeInkColors(wordAligned, INK_CHAR_MERGE_DIST);
     const raw = buildInkSegments((line.srcText || '').length, displayText, premerged, fallbackColor);
     return raw ? mergeTranslatedInkFragments(raw) : null;
 }
@@ -662,9 +479,9 @@ export function buildTranslatedInkSegments(line, displayText, fallbackColor) {
  * 词单元切分（正则级，无语义分词）：连续字母/数字/下划线为一个词
  * （camelCase / snake_case 不拆——一个词一个色正是目标观感）；单个非空白
  * 字符（标点/符号）自成单元；CJK 逐字成单元（相邻同色由 run 合并收拢）。
- * 词内主色 = 词内非 null 颜色量化（INK_DIST_THRESHOLD）后的最大簇均值。
+ * 词内主色 = 词内非 null 颜色量化（INK_CHAR_MERGE_DIST）后的最大簇均值。
  *
- * 动机：逐字符采样噪声让同一词内出现颜色抖动（"chatPrompt" 中段发灰、
+ * 动机：个别字符的采样偏差让同一词内出现颜色抖动（"chatPrompt" 中段发灰、
  * 译文分段在词中间断开），以词为染色单位后 run 边界天然落在词边界。
  *
  * @param {string} srcText 原文（切词基准）
@@ -694,7 +511,7 @@ export function alignInkColorsToWords(srcText, charInks) {
             if (out[k]) colors.push(out[k]);
         }
         if (colors.length > 0) {
-            const quantized = quantizeInkColors(colors, INK_DIST_THRESHOLD);
+            const quantized = quantizeInkColors(colors, INK_CHAR_MERGE_DIST);
             const counts = new Map();
             for (const css of quantized) {
                 counts.set(css, (counts.get(css) || 0) + 1);

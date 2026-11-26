@@ -8,6 +8,10 @@
 //! 4. solid 白底策略 + 深底白字 → null（防白底画白字）
 //! 5. rect 越界钳制 / 空输入 → 不崩、正确返回
 //! 6. 0.29.4：「模糊背景」档中性字色按底选并保证 4.5:1；配置值 → 图层样式换算
+//! 7. 0.29.5：有行调色板时的译文选色策略；逐字符色归并容差；去彩边路径的译文分段
+//!
+//! 去彩边估计器本身（overlay-ink-estimate.js）的定向用例见 overlay-ink-estimate.test.mjs，
+//! 合成次像素基准见 overlay-ink-synthetic.test.mjs。
 
 import {describe, test} from 'node:test';
 import assert from 'node:assert';
@@ -16,9 +20,9 @@ const {sampleOriginalInkColorFromPixels, sampleOriginalInkColorsFromPixels,
     sampleAverageBackgroundColorFromPixels, chooseStableTranslatedInk,
     buildInkSegments, quantizeInkColors, wcagContrastRatio,
     countSolidInkClusters, isCodeLikeInkLayout,
-    mergeTranslatedInkFragments, alignInkColorsToWords,
+    mergeTranslatedInkFragments, alignInkColorsToWords, buildTranslatedInkSegments,
     chooseNeutralInk, measurePatchTone, patchToneFromColor, relativeLuminance, parseRgb,
-    normalizeTranslateOverlayStyle, resolveOverlayStyle, NEUTRAL_INK_MIN_CONTRAST,
+    normalizeTranslateOverlayStyle, resolveOverlayStyle, NEUTRAL_INK_MIN_CONTRAST, isNeutralRgb,
 } = await import('./overlay-ink-color.js');
 
 /** 构造 ImageData 样例。fill(x, y) → [r, g, b]。 */
@@ -435,6 +439,96 @@ describe('chooseStableTranslatedInk — 译文整行主色', () => {
     });
 });
 
+describe('chooseStableTranslatedInk — 行调色板策略（0.29.5 去彩边路径）', () => {
+    const DARK_BG = 'rgba(25, 26, 28, 0.95)';
+    const FALLBACK_LIGHT = '#f5f5f5';
+    /** 调色板项 → 采样结果形状；neutral 按采样入口的同一判定（通道极差 ≤ 24）。 */
+    const sampled = (...entries) => ({
+        ink: entries[0][0],
+        charInks: null,
+        inkConfidence: 1,
+        palette: entries.map(([rgb, n]) => ({rgb, neutral: isNeutralRgb(parseRgb(rgb)), n})),
+    });
+    const PURPLE = 'rgb(199, 125, 187)', GRAY = 'rgb(190, 190, 190)', ORANGE = 'rgb(207, 142, 109)';
+    const GREEN = 'rgb(106, 171, 115)', BLUE = 'rgb(86, 168, 245)', HINT = 'rgb(133, 138, 148)';
+
+    test('① 主体色是中性色 → 直接采用，不要求过半', () => {
+        // 橙 5、灰 3：数量相近，对深底更突出的浅灰胜出；中性色即正文色
+        const picked = chooseStableTranslatedInk(sampled([ORANGE, 5], [GRAY, 3]), FALLBACK_LIGHT, DARK_BG);
+        assert.strictEqual(picked, GRAY);
+    });
+
+    test('② 彩色主体色占归属字符的 45% 以上 → 采用', () => {
+        const picked = chooseStableTranslatedInk(sampled([PURPLE, 24], [GRAY, 9], [ORANGE, 4]), FALLBACK_LIGHT, DARK_BG);
+        assert.strictEqual(picked, PURPLE);
+    });
+
+    test('③ 彩色不足 45%、但有占 20% 以上的中性色 → 取中性正文色', () => {
+        // return invoke(cmd: "chat_prompt", args:{ —— 绿 13 / 灰 9 / 橙 6 / 蓝 6 / 浅灰 3
+        const picked = chooseStableTranslatedInk(
+            sampled([GREEN, 13], [HINT, 9], [ORANGE, 6], [BLUE, 6], [GRAY, 3]), FALLBACK_LIGHT, DARK_BG);
+        assert.strictEqual(picked, HINT);
+    });
+
+    test('④ 既无占多数的彩色、也无足够的中性色 → 回退背景对比色', () => {
+        const picked = chooseStableTranslatedInk(
+            sampled(['rgb(200, 40, 40)', 3], [BLUE, 3], [GREEN, 2]), FALLBACK_LIGHT, DARK_BG);
+        assert.strictEqual(picked, FALLBACK_LIGHT);
+    });
+
+    test('对绘制背景不可读的调色板色不参与', () => {
+        // 照片底上的标题：暗色块字符最多，但对底不可读；在两个浅色里取更突出的
+        const picked = chooseStableTranslatedInk(sampled(
+            ['rgb(16, 6, 8)', 6], ['rgb(205, 197, 199)', 5], ['rgb(237, 228, 225)', 4]),
+        FALLBACK_LIGHT, 'rgba(52, 30, 34, 0.95)');
+        assert.strictEqual(picked, 'rgb(237, 228, 225)');
+    });
+
+    test('没有调色板（整行采样路径）→ 沿用逐字符共识判定；空调色板同理', () => {
+        const legacy = {ink: BLUE, charInks: [BLUE, BLUE, BLUE, BLUE]};
+        assert.strictEqual(chooseStableTranslatedInk(legacy, '#111', 'rgba(255, 255, 255, 0.95)'), BLUE);
+        assert.strictEqual(chooseStableTranslatedInk({...legacy, palette: []}, '#111',
+            'rgba(255, 255, 255, 0.95)'), BLUE);
+    });
+});
+
+describe('逐字符色归并容差与译文分段（0.29.5）', () => {
+    const DARK_BG = {r: 25, g: 26, b: 28};
+
+    test('相距约 55 的两种语法色（灰底提示文字与字符串绿）不再被并成一色', () => {
+        const inks = Array.from({length: 8}, () => 'rgb(133, 138, 148)')
+            .concat(Array.from({length: 8}, () => 'rgb(106, 171, 115)'));
+        assert.strictEqual(countSolidInkClusters(inks, DARK_BG).length, 2);
+    });
+
+    test('36 以内的近似色仍归并为一色', () => {
+        const inks = ['rgb(200, 120, 60)', 'rgb(205, 125, 58)', 'rgb(203, 118, 62)', 'rgb(198, 123, 61)'];
+        assert.strictEqual(new Set(quantizeInkColors(inks, 36)).size, 1);
+        const mixed = inks.concat(Array.from({length: 4}, () => 'rgb(106, 171, 115)'));
+        assert.strictEqual(countSolidInkClusters(mixed, DARK_BG).length, 2);
+    });
+
+    test('调色板逐字符色 → 译文按词分段：各词取本词的颜色，分段覆盖全文', () => {
+        // groupId: opts.groupId ?? null, —— 属性名紫 / 标点与 opts. 浅灰 / 关键字 null 橙
+        const src = 'groupId: opts.groupId ?? null,';
+        const colorOf = (ch, i) => (/^[a-zA-Z]/.test(ch)
+            ? (i < 7 || (i >= 13 && i < 20) ? 'rgb(199, 125, 187)'
+                : (i >= 25 ? 'rgb(207, 142, 109)' : 'rgb(190, 190, 190)'))
+            : 'rgb(190, 190, 190)');
+        const charInks = Array.from(src).map(colorOf);
+        const line = {srcText: src, inkSampled: {ink: 'rgb(199, 125, 187)', charInks, inkConfidence: 0.5}};
+        assert.strictEqual(isCodeLikeInkLayout(line.inkSampled, 'rgba(25, 26, 28, 0.95)'), true);
+        const segs = buildTranslatedInkSegments(line, src, 'rgb(199, 125, 187)');
+        assert.deepStrictEqual(segs, [
+            {text: 'groupId', color: 'rgb(199, 125, 187)'},
+            {text: ': opts.', color: 'rgb(190, 190, 190)'},
+            {text: 'groupId ', color: 'rgb(199, 125, 187)'},
+            {text: '?? ', color: 'rgb(190, 190, 190)'},
+            {text: 'null,', color: 'rgb(207, 142, 109)'},
+        ]);
+    });
+});
+
 describe('buildInkSegments — 译文分段着色', () => {
     const BLUE = 'rgb(30, 90, 200)';
     const RED = 'rgb(200, 40, 40)';
@@ -548,12 +642,26 @@ describe('isCodeLikeInkLayout — 代码特征行判定', () => {
         assert.strictEqual(isCodeLikeInkLayout(sampled, DARK_BG_CSS), false);
     });
 
-    test('结构簇超过 3 → false（杂色花斑风险）', () => {
+    test('五种语法色的真代码行 → true（0.29.5：逐字符色已是干净的调色板色，不再靠糊在一起落进上限）', () => {
+        const inks = [
+            'rgb(207, 142, 109)',   // 关键字 橙
+            'rgb(86, 168, 245)',    // 函数 蓝
+            'rgb(106, 171, 115)',   // 字符串 绿
+            'rgb(133, 138, 148)',   // 参数 灰
+            'rgb(189, 120, 170)',   // 属性名 粉
+        ];
+        const sampled = makeSampled(inks.flatMap((c) => [c, c, c]));
+        assert.strictEqual(isCodeLikeInkLayout(sampled, DARK_BG_CSS), true, '五种语法色各占 20% 应判为代码行');
+    });
+
+    test('结构簇超过 5 → false（杂色花斑风险）', () => {
         const sampled = makeSampled([
-            'rgb(60, 120, 220)', 'rgb(60, 120, 220)',          // 蓝
-            'rgb(170, 100, 190)', 'rgb(170, 100, 190)',        // 紫
-            'rgb(200, 120, 60)', 'rgb(200, 120, 60)',          // 橙
-            'rgb(80, 180, 90)', 'rgb(80, 180, 90)',            // 绿
+            'rgb(60, 120, 220)', 'rgb(60, 120, 220)',            // 蓝
+            'rgb(170, 100, 190)', 'rgb(170, 100, 190)',          // 紫
+            'rgb(200, 120, 60)', 'rgb(200, 120, 60)',            // 橙
+            'rgb(80, 180, 90)', 'rgb(80, 180, 90)',              // 绿
+            'rgb(40, 170, 170)', 'rgb(40, 170, 170)',            // 青
+            'rgb(170, 170, 60)', 'rgb(170, 170, 60)',            // 黄绿
         ]);
         assert.strictEqual(isCodeLikeInkLayout(sampled, DARK_BG_CSS), false);
     });
