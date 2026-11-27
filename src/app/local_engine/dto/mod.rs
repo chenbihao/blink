@@ -628,7 +628,8 @@ pub struct OrphanStopResultDto {
 ///
 /// 只包含闭合字段，不暴露 executable/argv/env/path/url/runtime kind。
 /// 字段按引擎支持情况填充：funasr 有 compute_preference + auto_start，
-/// paddleocr 有 compute_preference + ocr_backend + lifecycle。
+/// paddleocr 有 compute_preference + ocr_backend + lifecycle + 两个置信度下限
+/// （`min_confidence` / `min_single_char_confidence`，0.29.6）。
 ///
 ///
 /// 0.22.6 H4：对应 Tauri command `get_local_engine_preferences` 已注册到 invoke_handler。
@@ -650,11 +651,18 @@ pub struct EnginePreferencesDto {
     /// 保存偏好后是否需要重建环境（profile 变化时为 true）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_rebuild: Option<bool>,
+    /// 低置信度区域过滤下限，多字符区域（仅 PaddleOCR 支持，0.29.6）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f32>,
+    /// 低置信度区域过滤下限，单字符区域（仅 PaddleOCR 支持，0.29.6）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_single_char_confidence: Option<f32>,
 }
 
 /// 引擎偏好 patch DTO——`set_local_engine_preferences` 接收。
 ///
-/// **闭合字段**：只接受 `compute_preference`、`auto_start`、`ocr_backend`、`lifecycle`。
+/// **闭合字段**：只接受 `compute_preference`、`auto_start`、`ocr_backend`、`lifecycle`、
+/// `min_confidence`、`min_single_char_confidence`。
 /// 禁止包含 executable/argv/env/path/url/runtime kind 或任意 engine_config。
 /// 未知字段在反序列化时被拒绝（`#[serde(deny_unknown_fields)]`）。
 ///
@@ -675,6 +683,12 @@ pub struct EnginePreferencesPatchDto {
     /// 生命周期策略（可选；仅 PaddleOCR / descriptor 允许的引擎支持；不提供则不修改）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
+    /// 低置信度区域过滤下限，多字符区域（可选；仅 PaddleOCR 支持；0–1；不提供则不修改）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f32>,
+    /// 低置信度区域过滤下限，单字符区域（可选；仅 PaddleOCR 支持；0–1；不提供则不修改）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_single_char_confidence: Option<f32>,
 }
 
 // ── 诊断 DTO ─────────────────────────────────────────────────────────────────

@@ -307,7 +307,8 @@ fn parse_level(level: &str) -> String {
     // table_structure_decode / layout_utils 的 tensor 细节。batch 数随文本行数线性增长，
     // 一次大选区 OCR 就能连打几十行，把 blink 自身日志挤出视野。
     // blink 侧已有等价摘要（`onnx_ocr/pipeline.rs` 的
-    // `map_oarocr_to_ocr_result 完成`:regions/lines/words/char_boxes/text_chars），
+    // `map_oarocr_to_ocr_result 完成`:regions/lines/words/char_boxes/text_chars，
+    // 0.29.6 起附 dropped_blank/dropped_low_confidence；被丢弃区域的逐条明细只在 TRACE），
     // 日常排查 OCR 是否"识别到东西"够用；WARN/ERROR（下载失败、resize 尺寸非法、
     // 字符数不一致、解码失败）不受影响。
     //

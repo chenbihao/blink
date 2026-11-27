@@ -800,6 +800,107 @@ await test("PaddleOCR 配置：OCR 后端/运行策略 select + 计算设备静�
     assert.deepEqual(preferenceCalls[0].patch, {ocr_backend: "paddleocr"});
 });
 
+// ── 7.1 置信度过滤下限（0.29.6）──────────────────────────────────────────────
+
+await test("PaddleOCR 配置：置信度过滤下限整组 data-developer-only，改一项只提交这一项", async () => {
+    const container = makeContainer();
+    const entry = makeEntry("paddleocr", {
+        status: READY_STOPPED,
+        preferences: makePreferences({
+            engine_id: "paddleocr",
+            compute_preference: "cpu",
+            ocr_backend: "auto",
+            lifecycle: "on_demand",
+            min_confidence: 0.5,
+            // 与后端实际下发的形态一致：Tauri 返回值经 serde_json::to_value，f32 加宽成 f64
+            min_single_char_confidence: 0.800000011920929,
+        }),
+    });
+    renderEngineCard(container, entry, controllerStub, undefined);
+    const config = container.querySelector(".le-card-config");
+    const group = config.querySelector(".le-config-group-confidence");
+    assert.ok(group, "应渲染置信度过滤组");
+    // 显隐只靠 data-developer-only + 全局 CSS 规则，普通模式下整组不占位
+    assert.ok(group.hasAttribute("data-developer-only"), "整组带 data-developer-only");
+
+    const inputs = queryAll(group, "input");
+    assert.equal(inputs.length, 2, "多字符行 + 单字符行 两个下限");
+    assert.deepEqual(inputs.map((i) => i.dataset.field), ["min_confidence", "min_single_char_confidence"]);
+    // 初值取后端偏好，前端不写死缺省；后端 f32 经 IPC 加宽成 0.800000011920929，展示按两位小数
+    assert.deepEqual(inputs.map((i) => i.value), ["0.5", "0.8"], "初值格式化为两位小数");
+    assert.ok(inputs.every((i) => i.type === "number" && i.min === "0" && i.max === "1"));
+
+    // 改单字符下限 → 只提交这一项
+    preferenceCalls.length = 0;
+    inputs[1].value = "0.6";
+    inputs[1]._fire("change", {target: inputs[1]});
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(preferenceCalls.length, 1, "恰好保存一次");
+    assert.equal(preferenceCalls[0].engineId, "paddleocr");
+    assert.deepEqual(preferenceCalls[0].patch, {min_single_char_confidence: 0.6});
+    assert.equal(inputs[1].dataset.savedValue, "0.6");
+
+    // 越界 / 空值：不提交，回到已保存值
+    for (const bad of ["1.5", "-0.1", ""]) {
+        preferenceCalls.length = 0;
+        inputs[0].value = bad;
+        inputs[0]._fire("change", {target: inputs[0]});
+        await Promise.resolve();
+        assert.equal(preferenceCalls.length, 0, `非法值 ${JSON.stringify(bad)} 不应提交`);
+        assert.equal(inputs[0].value, "0.5", `非法值 ${JSON.stringify(bad)} 应回到已保存值`);
+    }
+
+    // 后端拒绝（越界以外的校验在配置层）→ 回滚到已保存值
+    const originalSave = controllerStub.savePreferences;
+    const originalError = console.error;
+    // 钩子会 console.error 记录保存失败——这里是预期分支，静音以免测试输出里像报错
+    console.error = () => {
+    };
+    controllerStub.savePreferences = async () => {
+        throw new Error("validation_failed");
+    };
+    try {
+        inputs[0].value = "0.7";
+        inputs[0]._fire("change", {target: inputs[0]});
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(inputs[0].value, "0.5", "保存失败应回滚");
+        assert.equal(inputs[0].dataset.savedValue, "0.5");
+        assert.equal(inputs[0].disabled, false, "保存结束恢复可编辑");
+    } finally {
+        controllerStub.savePreferences = originalSave;
+        console.error = originalError;
+    }
+
+    // 偏好变化原位同步：不替换 input 节点
+    renderEngineCard(container, makeEntry("paddleocr", {
+        status: READY_STOPPED,
+        preferences: makePreferences({
+            engine_id: "paddleocr",
+            compute_preference: "cpu",
+            ocr_backend: "auto",
+            lifecycle: "on_demand",
+            min_confidence: 0.30000001192092896,
+            min_single_char_confidence: 0.8999999761581421,
+        }),
+    }), controllerStub, undefined);
+    const inputsAfter = queryAll(config, "input");
+    assert.equal(inputsAfter[0], inputs[0], "偏好变化不得替换 input 节点");
+    assert.deepEqual(inputsAfter.map((i) => i.value), ["0.3", "0.9"], "原位同步后端真值（两位小数）");
+});
+
+await test("FunASR 卡不渲染置信度过滤组", () => {
+    const container = makeContainer();
+    renderEngineCard(container, makeEntry("funasr", {
+        status: READY_STOPPED,
+        preferences: makePreferences(),
+    }), controllerStub, undefined);
+    assert.equal(container.querySelector(".le-config-group-confidence"), null);
+    assert.equal(queryAll(container, ".le-config-number").length, 0);
+});
+
 // ── 8. 状态更新幂等：同 entry 重复渲染不炸 ─────────────────────────────────
 
 await test("重复渲染幂等：不重复创建卡片", () => {

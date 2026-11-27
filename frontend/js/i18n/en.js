@@ -2395,6 +2395,12 @@ export const en = {
     "local_engine.ocr_backend.paddleocr": "PaddleOCR (local)",
     "local_engine.ocr_backend.auto": "Automatic",
 
+    // ── PaddleOCR low-confidence filtering (0.29.6, developer mode only) ──
+    "local_engine.config.confidence_filter": "Confidence filter",
+    "local_engine.config.confidence_filter_hint": "Regions recognized below this confidence are dropped as misread icons and kept out of the recognized text and translation overlay. Range 0–1; 0 disables. Applies to the next screenshot recognition after saving.",
+    "local_engine.config.min_confidence": "Multi-char lines",
+    "local_engine.config.min_single_char_confidence": "Single-char lines",
+
     // ── Engine card: configured vs active model (0.22.6) ──
     "local_engine.model.configured": "Configured model",
     "local_engine.model.active": "Active model",

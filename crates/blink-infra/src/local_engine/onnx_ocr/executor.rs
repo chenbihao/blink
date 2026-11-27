@@ -54,7 +54,9 @@ use tokio_util::sync::CancellationToken;
 use crate::platform::ocr::types::OcrResult;
 use crate::platform::ocr::error::StructuredOcrError;
 
-use super::pipeline::{OcrPipeline, OrtocrPipeline, PipelineConfig, PipelineError};
+use super::pipeline::{
+    ConfidenceFilter, OcrPipeline, OrtocrPipeline, PipelineConfig, PipelineError,
+};
 use super::state::{ExecutorState, StateChannel};
 
 /// 有界队列容量——最多 4 个 pending 请求。
@@ -82,6 +84,8 @@ const SHUTDOWN_JOIN_TIMEOUT_SECS: u64 = 10;
 struct WorkerRequest {
     /// PNG 图片 bytes。
     png_data: Vec<u8>,
+    /// 低置信度区域过滤阈值（每次识别前下发给 pipeline）。
+    confidence_filter: ConfidenceFilter,
     /// 结果回传通道。
     result_tx: oneshot::Sender<Result<OcrResult, PipelineError>>,
 }
@@ -161,6 +165,8 @@ pub struct RecognizeRequest {
     pub cancellation: CancellationToken,
     /// 请求 deadline（单调时钟）。
     pub deadline: Option<tokio::time::Instant>,
+    /// 低置信度区域过滤阈值（0.29.6）。随请求下发，调用方改了配置后下一次识别即生效。
+    pub confidence_filter: ConfidenceFilter,
 }
 
 /// OCR Executor trait——可替换为 fake 实现（测试用）。
@@ -606,6 +612,7 @@ impl OnnxOcrExecutor {
                 loop {
                     match receiver.recv() {
                         Ok(req) => {
+                            pipeline.set_confidence_filter(req.confidence_filter);
                             let result = pipeline.recognize(&req.png_data);
                             let _ = req.result_tx.send(result);
                         }
@@ -861,6 +868,7 @@ impl OcrExecutor for OnnxOcrExecutor {
             sender
                 .send(WorkerRequest {
                     png_data: request.png_data.to_vec(),
+                    confidence_filter: request.confidence_filter,
                     result_tx,
                 })
                 .map_err(|_| OcrExecutorError::Shutdown)?;

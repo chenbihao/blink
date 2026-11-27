@@ -321,6 +321,8 @@ fn preferences_dto_funasr_shape() {
         ocr_backend: None,
         lifecycle: None,
         requires_rebuild: None,
+        min_confidence: None,
+        min_single_char_confidence: None,
     };
     let json = serde_json::to_value(&dto).unwrap();
     assert_eq!(json["engine_id"], "funasr");
@@ -329,6 +331,9 @@ fn preferences_dto_funasr_shape() {
     // lifecycle 和 requires_rebuild 被 skip_serializing_if 跳过
     assert!(json.get("lifecycle").is_none() || json["lifecycle"].is_null());
     assert!(json.get("requires_rebuild").is_none() || json["requires_rebuild"].is_null());
+    // 0.29.6：置信度下限是 PaddleOCR 专属字段，FunASR 不下发
+    assert!(json.get("min_confidence").is_none());
+    assert!(json.get("min_single_char_confidence").is_none());
 }
 
 #[test]
@@ -340,6 +345,8 @@ fn preferences_dto_paddleocr_shape() {
         ocr_backend: Some("paddleocr".to_string()),
         lifecycle: Some("on_demand".to_string()),
         requires_rebuild: Some(true),
+        min_confidence: Some(0.5),
+        min_single_char_confidence: Some(0.8),
     };
     let json = serde_json::to_value(&dto).unwrap();
     assert_eq!(json["engine_id"], "paddleocr");
@@ -349,6 +356,14 @@ fn preferences_dto_paddleocr_shape() {
     assert_eq!(json["ocr_backend"], "paddleocr");
     assert_eq!(json["lifecycle"], "on_demand");
     assert_eq!(json["requires_rebuild"], true);
+    // 0.29.6：低置信度区域过滤下限随偏好返回（PaddleOCR 专属）。
+    // 配置是 f32，经 serde_json::to_value（Tauri IPC 返回值的序列化路径）会加宽成 f64：
+    // 0.8 → 0.800000011920929。前端展示必须自己按两位小数格式化。
+    assert_eq!(json["min_confidence"].as_f64(), Some(0.5_f32 as f64));
+    assert_eq!(
+        json["min_single_char_confidence"].as_f64(),
+        Some(0.8_f32 as f64)
+    );
 }
 
 #[test]
@@ -360,6 +375,8 @@ fn preferences_dto_does_not_expose_internals() {
         ocr_backend: None,
         lifecycle: None,
         requires_rebuild: None,
+        min_confidence: None,
+        min_single_char_confidence: None,
     };
     let json = serde_json::to_value(&dto).unwrap();
     // 不包含 executable / argv / env / path / url / token

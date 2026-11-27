@@ -8,7 +8,8 @@
  * ## 受限边界
  *
  * - FunASR compute preference / auto_start 映射现有受限 preferences command。
- * - PaddleOCR compute preference / ocr_backend / lifecycle 映射同一 command。
+ * - PaddleOCR compute preference / ocr_backend / lifecycle / 置信度过滤下限
+ *   （仅开发者模式可见，0.29.6）映射同一 command。
  * - 单一可用 compute profile 渲染静态文本，不显示虚假可选下拉。
  * - 当前模型为只读展示（selected/active 三身份不混淆）——模型切换归
  *   语音页/引擎页模型列表的受限选择路径，本区不复制第二套真源。
@@ -229,6 +230,91 @@ function appendComputeGroup(container, entry, engineId, controller) {
     });
     group.appendChild(select);
     container.appendChild(group);
+}
+
+/**
+ * 低置信度区域过滤的两个下限（0.29.6）：[patch 字段, 文案 key]。
+ *
+ * OCR 把界面图标误识成 0–1 个字符时，置信度通常明显低于真实文字；低于下限的区域
+ * 不进入识别文本与翻译图层。缺省值只在后端（`ConfidenceFilter::default()`），前端不复制。
+ */
+const CONFIDENCE_FIELDS = [
+    ["min_confidence", "local_engine.config.min_confidence"],
+    ["min_single_char_confidence", "local_engine.config.min_single_char_confidence"],
+];
+
+/**
+ * 阈值展示为两位小数。配置是 f32，经 IPC 到前端是 `0.800000011920929` 这样的值
+ * （Tauri 返回值走 `serde_json::to_value`，f32 加宽成 f64），不能直接 `String(value)`。
+ */
+function formatThreshold(value) {
+    return String(Math.round(value * 100) / 100);
+}
+
+/**
+ * 渲染置信度过滤下限组（PaddleOCR 卡）。保存走受限 command，失败回滚。
+ *
+ * 整组带 `data-developer-only`——设置页的调试参数，随开发者模式显隐
+ * （`developer-mode.js` 写 `<html data-developer-mode>`，`settings.css` 统一隐藏）。
+ */
+function appendConfidenceGroup(container, entry, controller) {
+    const group = makeGroup(t("local_engine.config.confidence_filter"));
+    group.className += " le-config-group-confidence";
+    group.dataset.developerOnly = "";
+    group.title = t("local_engine.config.confidence_filter_hint");
+
+    for (const [field, labelKey] of CONFIDENCE_FIELDS) {
+        const label = document.createElement("span");
+        label.className = "le-config-label";
+        label.textContent = t(labelKey);
+
+        const input = document.createElement("input");
+        input.type = "number";
+        input.className = "le-config-number";
+        input.dataset.field = field;
+        input.min = "0";
+        input.max = "1";
+        input.step = "0.05";
+        input.setAttribute("aria-label", t(labelKey));
+        const current = entry.preferences?.[field];
+        input.value = current == null ? "" : formatThreshold(current);
+        input.dataset.savedValue = input.value;
+        input.addEventListener("change", async (event) => {
+            const prev = input.dataset.savedValue;
+            const value = Number(event.target.value);
+            // 空值 / 非数 / 越界：不提交，回到已保存的值（后端保存前还会再校验一次）
+            if (event.target.value === "" || !Number.isFinite(value) || value < 0 || value > 1) {
+                input.value = prev;
+                return;
+            }
+            input.disabled = true;
+            try {
+                const saved = await controller.savePreferences("paddleocr", {[field]: value});
+                const accepted = formatThreshold(saved?.[field] ?? value);
+                input.dataset.savedValue = accepted;
+                input.value = accepted;
+            } catch (err) {
+                console.error("[paddleocr-hook] save confidence threshold failed:", err);
+                input.value = prev;
+            } finally {
+                input.disabled = false;
+            }
+        });
+        group.appendChild(label);
+        group.appendChild(input);
+    }
+    container.appendChild(group);
+}
+
+/** 原位同步置信度过滤下限（不替换正在交互的 input）。 */
+function syncConfidenceGroup(container, entry) {
+    for (const input of container.querySelectorAll(".le-config-number")) {
+        const next = entry.preferences?.[input.dataset.field];
+        if (next == null) continue;
+        const text = formatThreshold(next);
+        if (input.value !== text) input.value = text;
+        input.dataset.savedValue = text;
+    }
 }
 
 // ── FunASR hook ───────────────────────────────────────────────────────────────
@@ -565,6 +651,9 @@ function registerPaddleOcrHook() {
             lifecycleGroup.appendChild(lifecycleSelect);
             container.appendChild(lifecycleGroup);
 
+            // 0.29.6: 低置信度区域过滤下限（仅开发者模式可见）
+            appendConfidenceGroup(container, entry, controller);
+
             appendRebuildHint(container, prefs);
         },
         syncConfig(container, entry) {
@@ -654,6 +743,8 @@ function registerPaddleOcrHook() {
                 if (lifecycle.value !== nextLifecycle) lifecycle.value = nextLifecycle;
                 lifecycle.dataset.savedValue = nextLifecycle;
             }
+
+            syncConfidenceGroup(container, entry);
         },
     });
 }

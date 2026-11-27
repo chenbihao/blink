@@ -37,6 +37,8 @@ pub use executor::{
     OcrExecutor, OcrExecutorConfig, OcrExecutorError, OnnxOcrExecutor, RecognizeRequest,
 };
 #[allow(unused_imports)]
+pub use pipeline::ConfidenceFilter;
+#[allow(unused_imports)]
 pub use state::ExecutorState;
 
 #[cfg(test)]

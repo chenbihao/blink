@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::executor::{
     OcrExecutor, OcrExecutorConfig, OcrExecutorError, OnnxOcrExecutor, RecognizeRequest,
 };
-use super::pipeline::{OcrPipeline, PipelineConfig, PipelineError};
+use super::pipeline::{ConfidenceFilter, OcrPipeline, PipelineConfig, PipelineError};
 use super::state::ExecutorState;
 
 use crate::platform::ocr::types::{OcrLine, OcrResult};
@@ -359,10 +359,12 @@ async fn executor_recognize_request_construction() {
         png_data: Bytes::from_static(b"fake-png"),
         cancellation: cancellation.clone(),
         deadline: None,
+        confidence_filter: ConfidenceFilter::default(),
     };
 
     assert_eq!(request.png_data.len(), 8);
     assert!(!request.cancellation.is_cancelled());
+    assert_eq!(request.confidence_filter, ConfidenceFilter::default());
 
     cancellation.cancel();
     assert!(request.cancellation.is_cancelled());
@@ -454,7 +456,8 @@ fn text_is_region_text_verbatim_no_spaces() {
     // 核心回归测试：Latin 文本不得被拆开插入空格
     let text = "PP-OCRv6";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 文本必须原样保留
     assert_eq!(mapped.text, "PP-OCRv6");
@@ -464,7 +467,8 @@ fn text_is_region_text_verbatim_no_spaces() {
 fn text_is_cjk_verbatim_no_spaces() {
     let text = "你好世界";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert_eq!(mapped.text, "你好世界");
 }
@@ -474,7 +478,8 @@ fn text_is_mixed_cjk_latin_verbatim() {
     // 中英混排不应被改写
     let text = "温度25度";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert_eq!(mapped.text, "温度25度");
 }
@@ -482,7 +487,8 @@ fn text_is_mixed_cjk_latin_verbatim() {
 #[test]
 fn text_multi_line_uses_newline_separator() {
     let result = make_multi_line_result(&[("你好", 0.0, 40.0), ("世界", 30.0, 40.0)]);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert_eq!(mapped.text, "你好\n世界");
     assert_eq!(mapped.lines.len(), 2);
@@ -495,7 +501,8 @@ fn words_one_per_region_not_per_char() {
     // 每个 region 产生一个 OcrWord，不是每个字符一个
     let text = "PP-OCRv6";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 一个 region → 一个 word
     assert_eq!(
@@ -511,7 +518,8 @@ fn words_one_per_region_not_per_char() {
 fn words_cjk_one_per_region() {
     let text = "你好世界";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert_eq!(mapped.words.len(), 1, "CJK 应只有 1 个 word（region 级）");
     assert_eq!(mapped.words[0].text, "你好世界");
@@ -521,7 +529,8 @@ fn words_cjk_one_per_region() {
 fn char_ranges_match_text_slice() {
     // 每个 word 的 char_range 切片应等于该 word 的 text
     let result = make_multi_line_result(&[("hello", 0.0, 100.0), ("你好", 30.0, 40.0)]);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     let text_chars: Vec<char> = mapped.text.chars().collect();
     for (i, w) in mapped.words.iter().enumerate() {
@@ -535,7 +544,8 @@ fn char_ranges_match_text_slice() {
 fn char_ranges_multi_line_offset_correct() {
     // 多行时 char_ranges 的全局偏移必须正确
     let result = make_multi_line_result(&[("hello", 0.0, 100.0), ("world", 30.0, 100.0)]);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // hello: chars 0..5
     assert_eq!(mapped.char_ranges[0], (0, 5));
@@ -549,7 +559,8 @@ fn char_ranges_multi_line_offset_correct() {
 fn char_boxes_cjk_per_char_alignment() {
     let text = "你好世界";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 应产生 4 个 char_box（每个字符一个）
     assert_eq!(mapped.char_boxes.len(), 4);
@@ -570,7 +581,8 @@ fn char_boxes_cjk_per_char_alignment() {
 fn char_boxes_latin_per_char_alignment() {
     let text = "PP-OCRv6";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 应产生 8 个 char_box
     assert_eq!(mapped.char_boxes.len(), 8);
@@ -586,7 +598,8 @@ fn char_boxes_latin_per_char_alignment() {
 fn char_boxes_mixed_cjk_latin_alignment() {
     let text = "abc你好";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert_eq!(mapped.char_boxes.len(), 5);
     assert_eq!(mapped.char_boxes[0].text, "a");
@@ -599,7 +612,8 @@ fn char_boxes_char_ranges_correct() {
     // char_box 的 char_start/char_end 必须正确指向 full_text
     let text = "你好世界";
     let result = make_char_per_box_result(text);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     let full_chars: Vec<char> = mapped.text.chars().collect();
 
@@ -613,7 +627,8 @@ fn char_boxes_char_ranges_correct() {
 fn char_boxes_multi_line_global_offset() {
     // 多行时 char_boxes 的全局 char_start 必须考虑换行符
     let result = make_multi_line_result(&[("你好", 0.0, 40.0), ("世界", 30.0, 40.0)]);
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert_eq!(mapped.text, "你好\n世界");
 
@@ -649,7 +664,8 @@ fn no_word_boxes_no_char_boxes() {
         rectified_img: None,
     };
 
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 文本仍保留
     assert_eq!(mapped.text, "测试文本");
@@ -682,7 +698,8 @@ fn mismatched_count_no_char_boxes() {
         rectified_img: None,
     };
 
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 文本仍保留
     assert_eq!(mapped.text, "你好世");
@@ -704,7 +721,8 @@ fn empty_regions_produce_empty_result() {
         rectified_img: None,
     };
 
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     assert!(mapped.text.is_empty());
     assert!(mapped.lines.is_empty());
@@ -736,13 +754,203 @@ fn region_without_text_skipped() {
         rectified_img: None,
     };
 
-    let mapped = super::pipeline::map_oarocr_to_ocr_result(result).expect("映射成功");
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
 
     // 只有 region1 贡献内容
     assert_eq!(mapped.text, "你好");
     assert_eq!(mapped.lines.len(), 1);
     assert_eq!(mapped.words.len(), 1);
     assert_eq!(mapped.char_boxes.len(), 2);
+}
+
+// ── 低置信度区域过滤（0.29.6） ──────────────────────────────────────────────
+//
+// 图标被误识成 0–1 个字符时，行级置信度通常明显低于真实文字。映射前按
+// `ConfidenceFilter` 丢弃这类区域：不占行号、不留空行，全文字符偏移仍然连续。
+
+#[test]
+fn confidence_filter_drops_by_length_tier() {
+    let f = ConfidenceFilter::default();
+    // 多字符行：阈值 0.5
+    assert!(!f.drops("ab", Some(0.50)));
+    assert!(f.drops("ab", Some(0.49)));
+    // 单字符行：阈值 0.8
+    assert!(!f.drops("口", Some(0.80)));
+    assert!(f.drops("口", Some(0.79)));
+    // 空白不计入字符数——图标被读成"空格 + 一个字符"的行仍按单字符算
+    assert!(f.drops(" 口 ", Some(0.70)));
+    // 置信度缺失 / 空白文本不按置信度丢弃
+    assert!(!f.drops("口", None));
+    assert!(!f.drops("   ", Some(0.0)));
+}
+
+#[test]
+fn confidence_filter_disabled_keeps_every_scored_region() {
+    let f = ConfidenceFilter::DISABLED;
+    assert!(!f.drops("口", Some(0.01)));
+    assert!(!f.drops("ab", Some(0.0)));
+}
+
+/// 断言：被丢弃的区域不占行号、不留空行，行 / 词 / 字符框的全局偏移仍指向正确的字符。
+fn assert_offsets_consistent(mapped: &OcrResult) {
+    for (i, line) in mapped.lines.iter().enumerate() {
+        assert_eq!(line.word_indices, vec![i]);
+        assert_eq!(mapped.words[i].text, line.text);
+        assert_eq!(mapped.words[i].line_index, i);
+        let (start, end) = mapped.char_ranges[i];
+        let sliced: String = mapped.text.chars().skip(start).take(end - start).collect();
+        assert_eq!(sliced, line.text, "char_ranges[{i}] 应切出该行原文");
+    }
+    for cb in &mapped.char_boxes {
+        assert_eq!(
+            mapped.text.chars().skip(cb.char_start).next(),
+            Some(cb.text.chars().next().unwrap()),
+        );
+        assert_eq!(cb.line_index, mapped.words[cb.line_index].line_index);
+    }
+}
+
+#[test]
+fn low_confidence_region_dropped_without_breaking_offsets() {
+    // 三行：中间一行是被误识成单字符的图标（0.3），首尾是真实文字
+    let mut result = make_multi_line_result(&[
+        ("你好", 0.0, 40.0),
+        ("口", 30.0, 20.0),
+        ("世界", 60.0, 40.0),
+    ]);
+    result.text_regions[1].confidence = Some(0.3);
+
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
+
+    assert_eq!(mapped.text, "你好\n世界");
+    assert_eq!(mapped.lines.len(), 2);
+    assert_eq!(mapped.words.len(), 2);
+    assert_eq!(mapped.char_ranges, vec![(0, 2), (3, 5)]);
+    assert_eq!(mapped.char_boxes.len(), 4);
+    assert_offsets_consistent(&mapped);
+}
+
+#[test]
+fn single_char_region_needs_higher_confidence_than_multi_char() {
+    // 同样 0.6 的置信度：单字符行丢弃，多字符行保留
+    let mut result = make_multi_line_result(&[("器", 0.0, 20.0), ("Cargo.toml", 30.0, 200.0)]);
+    result.text_regions[0].confidence = Some(0.6);
+    result.text_regions[1].confidence = Some(0.6);
+
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
+
+    assert_eq!(mapped.text, "Cargo.toml");
+    assert_eq!(mapped.lines.len(), 1);
+    assert_offsets_consistent(&mapped);
+}
+
+#[test]
+fn blank_text_region_skipped() {
+    // 识别不出任何字符的图标：text 为空白、置信度 0，不应产出空行
+    let mut result = make_multi_line_result(&[
+        ("第一行", 0.0, 60.0),
+        ("   ", 30.0, 20.0),
+        ("第三行", 60.0, 60.0),
+    ]);
+    result.text_regions[1].confidence = Some(0.0);
+    // 末尾再放一个空文本区域：此前会让最后一行多算一个换行偏移
+    let mut trailing = TextRegion::new(BoundingBox::from_coords(0.0, 90.0, 20.0, 110.0));
+    trailing.text = Some(Arc::from(""));
+    trailing.confidence = Some(0.0);
+    result.text_regions.push(trailing);
+
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
+
+    assert_eq!(mapped.text, "第一行\n第三行");
+    assert_eq!(mapped.lines.len(), 2);
+    assert_eq!(mapped.words.len(), 2);
+    assert_offsets_consistent(&mapped);
+}
+
+#[test]
+fn region_without_confidence_kept() {
+    // 置信度缺失（None）一律保留，哪怕是单字符
+    let mut result = make_char_per_box_result("口");
+    result.text_regions[0].confidence = None;
+
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::default())
+        .expect("映射成功");
+
+    assert_eq!(mapped.text, "口");
+    assert_eq!(mapped.lines.len(), 1);
+}
+
+#[test]
+fn disabled_filter_keeps_low_confidence_regions() {
+    let mut result = make_multi_line_result(&[("器", 0.0, 20.0), ("ab", 30.0, 40.0)]);
+    result.text_regions[0].confidence = Some(0.1);
+    result.text_regions[1].confidence = Some(0.1);
+
+    let mapped = super::pipeline::map_oarocr_to_ocr_result(result, &ConfidenceFilter::DISABLED)
+        .expect("映射成功");
+
+    assert_eq!(mapped.text, "器\nab");
+    assert_eq!(mapped.lines.len(), 2);
+}
+
+/// 记录每次识别前收到的过滤阈值的 pipeline。
+struct FilterRecordingPipeline {
+    inner: FakePipeline,
+    seen: Arc<std::sync::Mutex<Vec<ConfidenceFilter>>>,
+}
+
+impl OcrPipeline for FilterRecordingPipeline {
+    fn recognize(&mut self, png_data: &[u8]) -> Result<OcrResult, PipelineError> {
+        self.inner.recognize(png_data)
+    }
+
+    fn set_confidence_filter(&mut self, filter: ConfidenceFilter) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(filter);
+    }
+}
+
+/// 过滤阈值随请求下发到工作线程：每次识别前先 set 再 recognize，改了配置下一次请求即生效。
+#[tokio::test]
+async fn executor_passes_confidence_filter_to_pipeline_per_request() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_for_build = seen.clone();
+    let build_fn: BuildFn = Arc::new(move |_config: &PipelineConfig| {
+        let (inner, _) = FakePipeline::new("ok", 0);
+        Ok(Box::new(FilterRecordingPipeline {
+            inner,
+            seen: seen_for_build.clone(),
+        }) as Box<dyn OcrPipeline>)
+    });
+    let executor = OnnxOcrExecutor::with_build_fn(OcrExecutorConfig::default(), build_fn);
+
+    let first = ConfidenceFilter {
+        min_confidence: 0.1,
+        min_single_char_confidence: 0.2,
+    };
+    let second = ConfidenceFilter {
+        min_confidence: 0.3,
+        min_single_char_confidence: 0.4,
+    };
+    for filter in [first, second] {
+        let request = RecognizeRequest {
+            png_data: Bytes::from_static(b"fake-png"),
+            cancellation: CancellationToken::new(),
+            deadline: None,
+            confidence_filter: filter,
+        };
+        executor.recognize(request).await.expect("识别成功");
+    }
+
+    assert_eq!(*seen.lock().unwrap(), vec![first, second]);
+
+    executor.shutdown().await;
 }
 
 // ── 0.22.18 Worker 生命周期确定性测试 ──────────────────────────────────

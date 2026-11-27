@@ -1,6 +1,7 @@
 //! 受限偏好域：`get/set_local_engine_preferences` 与 OCR lifecycle/backend 解析。
 //!
-//! patch 只接受闭合字段（compute_preference / auto_start / ocr_backend / lifecycle），
+//! patch 只接受闭合字段（compute_preference / auto_start / ocr_backend / lifecycle /
+//! min_confidence / min_single_char_confidence），
 //! compute preference 的解析与 descriptor 声明项验证复用 `lifecycle` 域。
 
 use crate::app::command_error::CommandError;
@@ -16,7 +17,8 @@ use tauri::{Emitter, Manager};
 /// 获取引擎受限偏好（0.22.5 H2）。
 ///
 /// 返回闭合字段：`compute_preference`、`auto_start`（仅 FunASR）、
-/// `ocr_backend` / `lifecycle`（仅 PaddleOCR）、`requires_rebuild`。
+/// `ocr_backend` / `lifecycle` / `min_confidence` / `min_single_char_confidence`
+/// （仅 PaddleOCR）、`requires_rebuild`。
 ///
 /// **只读查询，不启动服务、不安装环境。**
 #[tauri::command]
@@ -40,6 +42,8 @@ pub async fn get_local_engine_preferences(
                 ocr_backend: None,
                 lifecycle: None,
                 requires_rebuild: None,
+                min_confidence: None,
+                min_single_char_confidence: None,
             }
         }
         paddleocr::PADDLEOCR_ENGINE_ID => {
@@ -51,6 +55,8 @@ pub async fn get_local_engine_preferences(
                 ocr_backend: Some(ocr_config.backend.to_string()),
                 lifecycle: Some(ocr_config.lifecycle.to_string()),
                 requires_rebuild: None,
+                min_confidence: Some(ocr_config.min_confidence),
+                min_single_char_confidence: Some(ocr_config.min_single_char_confidence),
             }
         }
         other => {
@@ -83,13 +89,17 @@ pub async fn get_local_engine_preferences(
 /// 保存引擎受限偏好（0.22.5 H2）。
 ///
 /// patch 只接受闭合字段：`compute_preference`、`auto_start`（仅 FunASR）、
-/// `ocr_backend` / `lifecycle`（仅 PaddleOCR）。
+/// `ocr_backend` / `lifecycle` / `min_confidence` / `min_single_char_confidence`
+/// （仅 PaddleOCR）。
 ///
 /// **禁止包含** executable/argv/env/path/url/runtime kind 或任意 engine_config。
 /// 未知字段在反序列化时被拒绝（`#[serde(deny_unknown_fields)]`）。
 ///
 /// 后端按 engine_id 从配置真源读取完整配置，只修改 patch 指定的字段，
 /// 再通过现有持久化与 cache 热更新路径保存。
+///
+/// 置信度下限（0.29.6）不在执行器构建期固化：协调器每次识别从配置缓存取值随请求下发，
+/// 所以保存后下一次识别即生效，不需要重启。
 ///
 /// 如果 compute profile 变化导致与 current generation 不一致，
 /// 将环境投影为 `NeedsRebuild`，并返回 `requires_rebuild=true`。
@@ -199,6 +209,14 @@ pub async fn set_local_engine_preferences(
                 }
             }
 
+            // 应用低置信度区域过滤下限 patch（仅 PaddleOCR，0.29.6）；范围校验走 validate
+            if let Some(value) = patch.min_confidence {
+                ocr_config.min_confidence = value;
+            }
+            if let Some(value) = patch.min_single_char_confidence {
+                ocr_config.min_single_char_confidence = value;
+            }
+
             // 校验配置
             ocr_config.validate().map_err(|e| {
                 CommandError::new("validation_failed", format!("OCR 配置校验失败: {e}"), false)
@@ -217,6 +235,8 @@ pub async fn set_local_engine_preferences(
                 ocr_backend = %ocr_config.backend,
                 compute_preference = ?ocr_config.compute_preference,
                 lifecycle = %ocr_config.lifecycle,
+                min_confidence = ocr_config.min_confidence,
+                min_single_char_confidence = ocr_config.min_single_char_confidence,
                 "PaddleOCR 偏好已保存"
             );
 
@@ -260,6 +280,8 @@ pub async fn set_local_engine_preferences(
                 ocr_backend: None,
                 lifecycle: None,
                 requires_rebuild: if requires_rebuild { Some(true) } else { None },
+                min_confidence: None,
+                min_single_char_confidence: None,
             }
         }
         paddleocr::PADDLEOCR_ENGINE_ID => {
@@ -271,6 +293,8 @@ pub async fn set_local_engine_preferences(
                 ocr_backend: Some(ocr_config.backend.to_string()),
                 lifecycle: Some(ocr_config.lifecycle.to_string()),
                 requires_rebuild: if requires_rebuild { Some(true) } else { None },
+                min_confidence: Some(ocr_config.min_confidence),
+                min_single_char_confidence: Some(ocr_config.min_single_char_confidence),
             }
         }
         _ => unreachable!(),
@@ -424,6 +448,8 @@ mod tests {
             ocr_backend: None,
             lifecycle: None,
             requires_rebuild: None,
+            min_confidence: None,
+            min_single_char_confidence: None,
         };
 
         // 从 get DTO 构造 patch DTO（只修改需要变更的字段）
@@ -432,6 +458,8 @@ mod tests {
             auto_start: get_dto.auto_start,
             ocr_backend: None,
             lifecycle: None,
+            min_confidence: None,
+            min_single_char_confidence: None,
         };
 
         // 验证 patch 序列化/反序列化 round-trip
@@ -451,6 +479,8 @@ mod tests {
             ocr_backend: Some("paddleocr".to_string()),
             lifecycle: Some("on_demand".to_string()),
             requires_rebuild: None,
+            min_confidence: Some(0.5),
+            min_single_char_confidence: Some(0.8),
         };
 
         let patch = EnginePreferencesPatchDto {
@@ -458,6 +488,9 @@ mod tests {
             auto_start: None,
             ocr_backend: get_dto.ocr_backend.clone(),
             lifecycle: get_dto.lifecycle.clone(),
+            // 0.29.6：可以只改一个下限，另一个不传表示不动
+            min_confidence: Some(0.6),
+            min_single_char_confidence: None,
         };
 
         let patch_json = serde_json::to_string(&patch).unwrap();
@@ -465,6 +498,22 @@ mod tests {
         assert_eq!(patch_restored.compute_preference, patch.compute_preference);
         assert_eq!(patch_restored.ocr_backend, patch.ocr_backend);
         assert_eq!(patch_restored.lifecycle, patch.lifecycle);
+        assert_eq!(patch_restored.min_confidence, patch.min_confidence);
+        assert_eq!(patch_restored.min_single_char_confidence, None);
+    }
+
+    /// 0.29.6：置信度下限 patch 的 JSON 形态——不传不动，传了必须是 0–1 的数。
+    #[test]
+    fn paddleocr_confidence_threshold_patch_deserializes() {
+        let patch: EnginePreferencesPatchDto =
+            serde_json::from_str(r#"{"min_confidence":0.4}"#).unwrap();
+        assert_eq!(patch.min_confidence, Some(0.4));
+        assert_eq!(patch.min_single_char_confidence, None);
+
+        let both: Result<EnginePreferencesPatchDto, _> =
+            serde_json::from_str(r#"{"minConfidence":0.4}"#);
+        // patch DTO 字段名是 snake_case，camelCase 落入 deny_unknown_fields
+        assert!(both.is_err());
     }
 
     #[test]
@@ -475,6 +524,8 @@ mod tests {
             auto_start: None,
             ocr_backend: None,
             lifecycle: None,
+            min_confidence: None,
+            min_single_char_confidence: None,
         };
         let json = serde_json::to_value(&patch).unwrap();
         // 所有字段都被 skip_serializing_if 跳过
@@ -482,6 +533,11 @@ mod tests {
         assert!(json.get("auto_start").is_none() || json["auto_start"].is_null());
         assert!(json.get("ocr_backend").is_none() || json["ocr_backend"].is_null());
         assert!(json.get("lifecycle").is_none() || json["lifecycle"].is_null());
+        assert!(json.get("min_confidence").is_none() || json["min_confidence"].is_null());
+        assert!(
+            json.get("min_single_char_confidence").is_none()
+                || json["min_single_char_confidence"].is_null()
+        );
     }
 
     // ── FunASR preferences 字段约束 ──
@@ -496,6 +552,8 @@ mod tests {
             ocr_backend: None,
             lifecycle: None,
             requires_rebuild: None,
+            min_confidence: None,
+            min_single_char_confidence: None,
         };
         assert!(dto.auto_start.is_some(), "FunASR 应有 auto_start");
         assert!(dto.lifecycle.is_none(), "FunASR 不应有 lifecycle");
@@ -511,9 +569,15 @@ mod tests {
             ocr_backend: Some("auto".to_string()),
             lifecycle: Some("keep_running".to_string()),
             requires_rebuild: None,
+            min_confidence: Some(0.5),
+            min_single_char_confidence: Some(0.8),
         };
         assert!(dto.auto_start.is_none(), "PaddleOCR 不应有 auto_start");
         assert!(dto.ocr_backend.is_some(), "PaddleOCR 应有 ocr_backend");
         assert!(dto.lifecycle.is_some(), "PaddleOCR 应有 lifecycle");
+        assert!(
+            dto.min_confidence.is_some(),
+            "PaddleOCR 应有 min_confidence"
+        );
     }
 }

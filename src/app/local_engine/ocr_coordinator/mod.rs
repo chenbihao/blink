@@ -307,10 +307,12 @@ impl OcrCoordinator {
         };
 
         // 0.22.8-D: 构造 RecognizeRequest，通过 executor.recognize() 执行推理
+        // 0.29.6：低置信度区域过滤阈值从配置缓存现取——设置页保存后下一次识别即生效
         let request = RecognizeRequest {
             png_data: png_data.clone(),
             cancellation: ctx.cancellation.clone(),
             deadline: ctx.deadline.map(tokio::time::Instant::from_std),
+            confidence_filter: get_ocr_config().confidence_filter(),
         };
 
         // 执行识别——取消覆盖在 executor 内部通过 CancellationToken 处理

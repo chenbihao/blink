@@ -33,14 +33,80 @@
 //! 2. 每个 region → 一个 `OcrWord`（语义级 region token）+ 一个 `OcrLine`
 //! 3. `region.word_boxes` → `OcrCharBox`（字符级定位框，含全局 char range）
 //! 4. `char_ranges` 在 word 级生成，指向 `OcrResult.text` 中的 Rust char 范围
+//!
+//! ## 低置信度区域过滤（0.29.6）
+//!
+//! 映射前先按 [`ConfidenceFilter`] 丢弃低置信度区域——界面截图里的图标（按钮、徽标、
+//! 行首的文件/状态图标）被误识成文字的主要形态。被丢弃的区域不占行号、不留空行。
+//! 阈值随每次请求下发（[`OcrPipeline::set_confidence_filter`]），不在构建期固化。
 
 use std::path::{Path, PathBuf};
 
+use oar_ocr::oarocr::result::TextRegion;
 use oar_ocr::processors::BoundingBox;
 
 use crate::platform::ocr::types::{
     OcrCharBox, OcrLine, OcrRect, OcrResult, OcrWord,
 };
+
+/// 低置信度区域过滤阈值。
+///
+/// oar-ocr 的 `TextRegion.confidence` 是 CTC 解码后逐字符 argmax 概率的均值。
+/// 图标被误识成 0–1 个字符时这个均值通常明显低于真实文字：10 张真实截图里
+/// 19 个非空的纯图标区域按缺省阈值丢弃 15 个，107 行真实文字无一命中。
+///
+/// - `min_confidence`：多字符区域的下限。0.5 取 PaddleOCR 上游默认的 `drop_score`。
+/// - `min_single_char_confidence`：恰好一个非空白字符的区域单独抬高。单字符区域的
+///   均值就是该字符自身的概率，没有同行文字来稀释；图标单独成框时几乎都是这种形态。
+///   0.8 到 0.94 之间语料里没有图标，再高会误伤真实文字（代码行号 `1` 是 0.82）。
+///
+/// 两个阈值都设为 0.0 即关闭过滤（见 [`ConfidenceFilter::DISABLED`]）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfidenceFilter {
+    /// 多字符区域的置信度下限。
+    pub min_confidence: f32,
+    /// 恰好一个非空白字符的区域置信度下限。
+    pub min_single_char_confidence: f32,
+}
+
+impl Default for ConfidenceFilter {
+    /// 生产缺省值——`OcrConfig` 两个阈值字段的 serde 缺省也跟随这里，不要另写一份。
+    fn default() -> Self {
+        Self {
+            min_confidence: 0.5,
+            min_single_char_confidence: 0.8,
+        }
+    }
+}
+
+impl ConfidenceFilter {
+    /// 关闭过滤。
+    pub const DISABLED: Self = Self {
+        min_confidence: 0.0,
+        min_single_char_confidence: 0.0,
+    };
+
+    /// 该区域是否因置信度不足而应丢弃。
+    ///
+    /// 没有非空白字符的区域与置信度缺失（`None`）的区域恒返回 `false`：前者由映射层
+    /// 按空文本单独跳过，后者宁可保留也不误删。
+    pub fn drops(&self, text: &str, confidence: Option<f32>) -> bool {
+        let mut chars = text.chars().filter(|c| !c.is_whitespace());
+        if chars.next().is_none() {
+            return false;
+        }
+        let single = chars.next().is_none();
+        let Some(confidence) = confidence else {
+            return false;
+        };
+        let threshold = if single {
+            self.min_single_char_confidence
+        } else {
+            self.min_confidence
+        };
+        confidence < threshold
+    }
+}
 
 /// OCR pipeline trait——可替换为 fake 实现（测试用）。
 pub trait OcrPipeline: Send + 'static {
@@ -49,6 +115,9 @@ pub trait OcrPipeline: Send + 'static {
     /// 输入：PNG bytes（来自截图/capability）。
     /// 输出：`OcrResult`（与 WinRT/PaddleOCR 后端格式一致）。
     fn recognize(&mut self, png_data: &[u8]) -> Result<OcrResult, PipelineError>;
+
+    /// 设置低置信度区域过滤阈值（0.29.6）。每次识别前按请求下发，默认空实现。
+    fn set_confidence_filter(&mut self, _filter: ConfidenceFilter) {}
 }
 
 /// pipeline 错误。
@@ -66,6 +135,8 @@ pub enum PipelineError {
 pub struct OrtocrPipeline {
     /// OAROCR pipeline（持有 det + rec Session）。
     ocr: oar_ocr::oarocr::OAROCR,
+    /// 低置信度区域过滤阈值；构建后为缺省值，每次识别前可按请求更新。
+    filter: ConfidenceFilter,
 }
 
 impl OrtocrPipeline {
@@ -127,7 +198,10 @@ impl OrtocrPipeline {
 
         tracing::info!("OrtocrPipeline 构建成功");
 
-        Ok(Self { ocr })
+        Ok(Self {
+            ocr,
+            filter: ConfidenceFilter::default(),
+        })
     }
 }
 
@@ -158,7 +232,11 @@ impl OcrPipeline for OrtocrPipeline {
                     rectified_img: None,
                 });
 
-        map_oarocr_to_ocr_result(result)
+        map_oarocr_to_ocr_result(result, &self.filter)
+    }
+
+    fn set_confidence_filter(&mut self, filter: ConfidenceFilter) {
+        self.filter = filter;
     }
 }
 
@@ -168,7 +246,7 @@ impl OcrPipeline for OrtocrPipeline {
 ///
 /// ### 1. 文本真源：`region.text`
 ///
-/// `OcrResult.text` = 所有 region 的 `text` 用 `\n` 拼接。
+/// `OcrResult.text` = 所有保留下来的 region 的 `text` 用 `\n` 拼接（筛选见文末）。
 /// **原文不可改写**——不执行 `split_whitespace`、不插入空格、不重排字符。
 /// 这修复了旧映射将字符框当词框导致 `PP-OCRv6` 变成 `P P - O C R v 6` 的缺陷。
 ///
@@ -186,8 +264,15 @@ impl OcrPipeline for OrtocrPipeline {
 ///
 /// **降级**：当字符数 ≠ `word_boxes` 数量时，不生成 `char_boxes`，
 /// 退化为纯 region 级映射（前端回退到 `words` hit-test）。
+///
+/// ## 区域筛选（0.29.6）
+///
+/// 进映射前先筛一遍：无文本 / 空白文本的区域跳过，置信度不足的区域按
+/// [`ConfidenceFilter`] 丢弃。行号、词索引、全文字符偏移都按筛选后的顺序编，
+/// 被丢弃的区域不占行号、不留空行。保留下来的区域文本仍是原文，不改写。
 pub(super) fn map_oarocr_to_ocr_result(
     result: oar_ocr::oarocr::result::OAROCRResult,
+    filter: &ConfidenceFilter,
 ) -> Result<OcrResult, PipelineError> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut lines: Vec<OcrLine> = Vec::new();
@@ -195,79 +280,100 @@ pub(super) fn map_oarocr_to_ocr_result(
     let mut char_boxes: Vec<OcrCharBox> = Vec::new();
     let mut char_ranges: Vec<(usize, usize)> = Vec::new();
 
+    let mut kept: Vec<(&TextRegion, &str)> = Vec::new();
+    let mut dropped_blank = 0usize;
+    let mut dropped_low_confidence = 0usize;
+    for region in &result.text_regions {
+        // region.text = None → 识别失败/无文本，跳过
+        let Some(text) = region.text.as_deref() else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            dropped_blank += 1;
+            continue;
+        }
+        if filter.drops(text, region.confidence) {
+            dropped_low_confidence += 1;
+            // 截图内容属用户数据，只在 TRACE 档记（与下方"OCR 识别正文"同口径）
+            tracing::trace!(
+                confidence = ?region.confidence,
+                text = %text,
+                "OCR 区域置信度不足，已丢弃"
+            );
+            continue;
+        }
+        kept.push((region, text));
+    }
+
     // 全局 char offset（Rust 字符索引，追踪在 full_text 中的位置）
     let mut global_offset = 0usize;
 
-    for (line_idx, region) in result.text_regions.iter().enumerate() {
-        if let Some(ref text) = region.text {
-            let line_text = text.to_string();
-            let line_char_count = line_text.chars().count();
+    for (line_idx, (region, text)) in kept.iter().enumerate() {
+        let line_text = text.to_string();
+        let line_char_count = line_text.chars().count();
 
-            text_parts.push(line_text.clone());
+        text_parts.push(line_text.clone());
 
-            // ── 语义层：一个 region → 一个 OcrWord + 一个 OcrLine ──
-            let word_start = global_offset;
-            let word_end = global_offset + line_char_count;
-            let word_idx = words.len();
+        // ── 语义层：一个 region → 一个 OcrWord + 一个 OcrLine ──
+        let word_start = global_offset;
+        let word_end = global_offset + line_char_count;
+        let word_idx = words.len();
 
-            let line_rect = bbox_to_ocr_rect(&region.bounding_box);
+        let line_rect = bbox_to_ocr_rect(&region.bounding_box);
 
-            words.push(OcrWord {
-                text: line_text.clone(),
-                bounding_rect: line_rect,
-                line_index: line_idx,
-            });
+        words.push(OcrWord {
+            text: line_text.clone(),
+            bounding_rect: line_rect,
+            line_index: line_idx,
+        });
 
-            char_ranges.push((word_start, word_end));
+        char_ranges.push((word_start, word_end));
 
-            lines.push(OcrLine {
-                text: line_text,
-                bounding_rect: line_rect,
-                word_indices: vec![word_idx],
-                // 字号折减由 coordinator mapping 层统一补（det unclip 语义）
-                font_height: None,
-            });
+        lines.push(OcrLine {
+            text: line_text,
+            bounding_rect: line_rect,
+            word_indices: vec![word_idx],
+            // 字号折减由 coordinator mapping 层统一补（det unclip 语义）
+            font_height: None,
+        });
 
-            // ── 字符层：word_boxes → OcrCharBox（逐字符对齐）──
-            //
-            // oar_ocr 的 word_boxes 语义：CJK 和 Latin 均为逐字符框。
-            // 当字符数 == word_boxes 数量时，逐字符对齐生成 char_boxes。
-            // 数量不一致时不生成 char_boxes（降级为纯 word 级）。
-            if let Some(ref word_boxes) = region.word_boxes {
-                let line_chars: Vec<char> = text.chars().collect();
+        // ── 字符层：word_boxes → OcrCharBox（逐字符对齐）──
+        //
+        // oar_ocr 的 word_boxes 语义：CJK 和 Latin 均为逐字符框。
+        // 当字符数 == word_boxes 数量时，逐字符对齐生成 char_boxes。
+        // 数量不一致时不生成 char_boxes（降级为纯 word 级）。
+        if let Some(ref word_boxes) = region.word_boxes {
+            let line_chars: Vec<char> = text.chars().collect();
 
-                if line_chars.len() == word_boxes.len() {
-                    // 逐字符对齐
-                    for (char_index, (ch, wb)) in
-                        line_chars.iter().zip(word_boxes.iter()).enumerate()
-                    {
-                        let char_len = ch.len_utf8();
-                        let _ = char_len; // UTF-8 byte len not needed; we use char count
-                        let char_start = global_offset + char_index;
-                        char_boxes.push(OcrCharBox {
-                            text: ch.to_string(),
-                            bounding_rect: bbox_to_ocr_rect(wb),
-                            line_index: line_idx,
-                            char_start,
-                            char_end: char_start + 1,
-                        });
-                    }
-                } else {
-                    // 数量不一致——记日志，不生成 char_boxes
-                    tracing::warn!(
-                        line_index = line_idx,
-                        char_count = line_chars.len(),
-                        word_box_count = word_boxes.len(),
-                        "字符数与 word_boxes 数量不一致，跳过 char_boxes 生成"
-                    );
+            if line_chars.len() == word_boxes.len() {
+                // 逐字符对齐
+                for (char_index, (ch, wb)) in line_chars.iter().zip(word_boxes.iter()).enumerate() {
+                    let char_len = ch.len_utf8();
+                    let _ = char_len; // UTF-8 byte len not needed; we use char count
+                    let char_start = global_offset + char_index;
+                    char_boxes.push(OcrCharBox {
+                        text: ch.to_string(),
+                        bounding_rect: bbox_to_ocr_rect(wb),
+                        line_index: line_idx,
+                        char_start,
+                        char_end: char_start + 1,
+                    });
                 }
+            } else {
+                // 数量不一致——记日志，不生成 char_boxes
+                tracing::warn!(
+                    line_index = line_idx,
+                    char_count = line_chars.len(),
+                    word_box_count = word_boxes.len(),
+                    "字符数与 word_boxes 数量不一致，跳过 char_boxes 生成"
+                );
             }
+        }
 
-            // 推进全局 offset：行文本 + 换行符
-            global_offset += line_char_count;
-            if line_idx < result.text_regions.len() - 1 {
-                global_offset += 1; // \n
-            }
+        // 推进全局 offset：行文本 + 行间换行（最后一行后面没有换行）
+        global_offset += line_char_count;
+        if line_idx + 1 < kept.len() {
+            global_offset += 1; // \n
         }
     }
 
@@ -280,6 +386,8 @@ pub(super) fn map_oarocr_to_ocr_result(
         words = words.len(),
         char_boxes = char_boxes.len(),
         text_chars = full_text.chars().count(),
+        dropped_blank,
+        dropped_low_confidence,
         "map_oarocr_to_ocr_result 完成"
     );
 

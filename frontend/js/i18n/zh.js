@@ -2389,6 +2389,12 @@ export const zh = {
     "local_engine.ocr_backend.paddleocr": "PaddleOCR（本地）",
     "local_engine.ocr_backend.auto": "自动选择",
 
+    // ── PaddleOCR 低置信度区域过滤下限（0.29.6，仅开发者模式可见）──
+    "local_engine.config.confidence_filter": "置信度过滤",
+    "local_engine.config.confidence_filter_hint": "识别置信度低于下限的区域按图标误识丢弃，不进入识别文本与翻译图层。取值 0–1，0 为关闭；保存后下一次截图识别生效。",
+    "local_engine.config.min_confidence": "多字符行",
+    "local_engine.config.min_single_char_confidence": "单字符行",
+
     // ── 引擎卡片：配置模型 vs 实际加载模型（0.22.6）──
     "local_engine.model.configured": "配置模型",
     "local_engine.model.active": "实际加载",

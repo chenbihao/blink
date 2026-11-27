@@ -13,6 +13,7 @@
 //! `OcrRuntimeSnapshot` 是每次 recognize 开始时的不可变快照，
 //! 中途修改配置不改变在途请求。
 
+use blink_infra::local_engine::onnx_ocr::ConfidenceFilter;
 use serde::{Deserialize, Serialize};
 
 use super::store::ConfigKey;
@@ -54,6 +55,20 @@ pub struct OcrConfig {
     /// 未验证的 cuda/vulkan/directml 不得开放。
     #[serde(default = "default_compute_preference")]
     pub compute_preference: ComputePreference,
+
+    /// 低置信度区域的置信度下限，多字符区域用（0.29.6）。
+    ///
+    /// PaddleOCR 给每个识别区域一个 0–1 的置信度；低于下限的区域按图标误识丢弃，
+    /// 不进入识别文本与翻译图层。`0` 表示关闭。缺省跟随 [`ConfidenceFilter::default`]。
+    /// 仅 PaddleOCR 后端生效（WinRT 不提供置信度）。
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: f32,
+
+    /// 恰好一个非空白字符的区域单独使用的下限（0.29.6）。
+    ///
+    /// 图标单独成框时几乎都被读成 0–1 个字符，所以这一档比 [`Self::min_confidence`] 严。
+    #[serde(default = "default_min_single_char_confidence")]
+    pub min_single_char_confidence: f32,
 }
 
 fn default_backend() -> OcrBackendKind {
@@ -66,6 +81,14 @@ fn default_idle_ttl() -> u32 {
 
 fn default_compute_preference() -> ComputePreference {
     ComputePreference::Auto
+}
+
+fn default_min_confidence() -> f32 {
+    ConfidenceFilter::default().min_confidence
+}
+
+fn default_min_single_char_confidence() -> f32 {
+    ConfidenceFilter::default().min_single_char_confidence
 }
 
 /// 自定义 deserializer：未知字符串回落到 `Auto`（0.22.10 起默认）。
@@ -96,8 +119,15 @@ impl Default for OcrConfig {
             lifecycle: OcrLifecycle::default(),
             idle_ttl_seconds: default_idle_ttl(),
             compute_preference: default_compute_preference(),
+            min_confidence: default_min_confidence(),
+            min_single_char_confidence: default_min_single_char_confidence(),
         }
     }
+}
+
+/// 是否为有限的 0–1 区间内的数。
+fn is_unit_interval(value: f32) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
 impl OcrConfig {
@@ -115,6 +145,19 @@ impl OcrConfig {
             return Err(format!(
                 "compute_preference {:?} 未开放，首版只允许 auto 或 cpu",
                 self.compute_preference
+            ));
+        }
+
+        if !is_unit_interval(self.min_confidence) {
+            return Err(format!(
+                "min_confidence {} 必须在 0–1 之间",
+                self.min_confidence
+            ));
+        }
+        if !is_unit_interval(self.min_single_char_confidence) {
+            return Err(format!(
+                "min_single_char_confidence {} 必须在 0–1 之间",
+                self.min_single_char_confidence
             ));
         }
 
@@ -150,6 +193,16 @@ impl OcrConfig {
             lifecycle: self.lifecycle,
             idle_ttl_seconds: self.idle_ttl_seconds,
             compute_preference: self.compute_preference,
+        }
+    }
+
+    /// 投影为 PaddleOCR 管线的低置信度区域过滤阈值（0.29.6）。
+    ///
+    /// 每次 recognize 构造请求时调用——设置页改了下限，下一次识别即生效。
+    pub fn confidence_filter(&self) -> ConfidenceFilter {
+        ConfidenceFilter {
+            min_confidence: self.min_confidence,
+            min_single_char_confidence: self.min_single_char_confidence,
         }
     }
 }
@@ -276,6 +329,8 @@ mod tests {
         assert_eq!(cfg.lifecycle, OcrLifecycle::OnDemand);
         assert_eq!(cfg.idle_ttl_seconds, 300);
         assert_eq!(cfg.compute_preference, ComputePreference::Auto);
+        // 0.29.6：阈值缺省只有管线过滤器一处真源
+        assert_eq!(cfg.confidence_filter(), ConfidenceFilter::default());
     }
 
     #[test]
@@ -286,6 +341,8 @@ mod tests {
             lifecycle: OcrLifecycle::OnDemand,
             idle_ttl_seconds: 600,
             compute_preference: ComputePreference::Cpu,
+            min_confidence: 0.42,
+            min_single_char_confidence: 0.91,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: OcrConfig = serde_json::from_str(&json).unwrap();
@@ -293,6 +350,7 @@ mod tests {
         assert_eq!(cfg.paddle_model, back.paddle_model);
         assert_eq!(cfg.idle_ttl_seconds, back.idle_ttl_seconds);
         assert_eq!(cfg.compute_preference, back.compute_preference);
+        assert_eq!(cfg.confidence_filter(), back.confidence_filter());
     }
 
     #[test]
@@ -309,6 +367,60 @@ mod tests {
         assert_eq!(cfg.backend, OcrBackendKind::Auto);
         assert_eq!(cfg.paddle_model, PaddleModel::Tiny);
         assert_eq!(cfg.idle_ttl_seconds, 300);
+        assert_eq!(cfg.confidence_filter(), ConfidenceFilter::default());
+    }
+
+    #[test]
+    fn serde_confidence_thresholds_use_camel_case_keys() {
+        // 设置页 / 偏好命令走 camelCase；缺字段的旧配置回落到管线缺省
+        let json = r#"{"minConfidence":0.25,"minSingleCharConfidence":0.6}"#;
+        let cfg: OcrConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.confidence_filter(),
+            ConfidenceFilter {
+                min_confidence: 0.25,
+                min_single_char_confidence: 0.6,
+            }
+        );
+
+        let old = r#"{"backend":"windows","idleTtlSeconds":120}"#;
+        let cfg: OcrConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.confidence_filter(), ConfidenceFilter::default());
+    }
+
+    #[test]
+    fn validate_rejects_confidence_thresholds_outside_unit_interval() {
+        for bad in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(
+                OcrConfig {
+                    min_confidence: bad,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "min_confidence={bad} 应被拒绝"
+            );
+            assert!(
+                OcrConfig {
+                    min_single_char_confidence: bad,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "min_single_char_confidence={bad} 应被拒绝"
+            );
+        }
+
+        // 0（关闭过滤）与 1 都是合法端点
+        assert!(
+            OcrConfig {
+                min_confidence: 0.0,
+                min_single_char_confidence: 1.0,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     #[test]
@@ -452,6 +564,8 @@ mod tests {
             lifecycle: OcrLifecycle::KeepRunning,
             idle_ttl_seconds: 600,
             compute_preference: ComputePreference::Cpu,
+            min_confidence: 0.3,
+            min_single_char_confidence: 0.7,
         };
 
         // 写入
@@ -464,6 +578,7 @@ mod tests {
         assert_eq!(loaded.lifecycle, config.lifecycle);
         assert_eq!(loaded.idle_ttl_seconds, config.idle_ttl_seconds);
         assert_eq!(loaded.compute_preference, config.compute_preference);
+        assert_eq!(loaded.confidence_filter(), config.confidence_filter());
     }
 
     /// Task 15: 验证 load_and_init_cache 全链路——
@@ -496,6 +611,7 @@ mod tests {
             lifecycle: OcrLifecycle::KeepRunning,
             idle_ttl_seconds: 600,
             compute_preference: ComputePreference::Cpu,
+            ..Default::default()
         };
         ConfigStore::set(&pool, &config).await.expect("写入失败");
 

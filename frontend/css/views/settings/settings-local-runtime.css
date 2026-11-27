@@ -410,19 +410,38 @@
     transition: border-color var(--transition-fast, 0.1s);
 }
 
-:is(#engines, #managed-engines) .le-config-select:hover {
+:is(#engines, #managed-engines) :is(.le-config-select, .le-config-number):hover {
     border-color: var(--text-faint);
 }
 
-:is(#engines, #managed-engines) .le-config-select:focus {
+:is(#engines, #managed-engines) :is(.le-config-select, .le-config-number):focus {
     outline: none;
     border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent-bg);
 }
 
-:is(#engines, #managed-engines) .le-config-select:disabled {
+:is(#engines, #managed-engines) :is(.le-config-select, .le-config-number):disabled {
     opacity: var(--opacity-dim, 0.5);
     cursor: not-allowed;
+}
+
+/* 0.29.6：置信度过滤下限（OCR 卡，仅开发者模式可见）——独占一行，两组下限并排 */
+:is(#engines, #managed-engines) .le-config-group-confidence {
+    flex: 1 0 100%;
+    gap: 0.375rem;
+}
+
+:is(#engines, #managed-engines) .le-config-number {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--surface-2);
+    border-radius: var(--radius-sm, 4px);
+    padding: 0.1875rem 0.375rem;
+    font-size: var(--text-sm);
+    height: 28px;
+    width: 4.5rem;
+    font-style: normal;
+    transition: border-color var(--transition-fast, 0.1s);
 }
 
 /* 只读静态值（单一 compute profile / 当前模型名） */
