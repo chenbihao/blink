@@ -83,6 +83,7 @@ export async function startGifRecordingFromPrep() {
     if (!annotationsMigratable()) return;
     const epoch=state.epoch;
     const fps=Number(document.getElementById('gif-prep-fps').value)||15;
+    const cursorMode=document.getElementById('gif-prep-cursor')?.value||'show';
     const audio=audioOptions();
     const meta=window.__blinkScreenMeta || {vx:0,vy:0};
     const origin=cssPointToScreen(ss.selCss.x,ss.selCss.y,meta),bmp=cssRectToBitmap(ss.selCss,meta);
@@ -93,7 +94,7 @@ export async function startGifRecordingFromPrep() {
         await waitForRecordingPreparation();
         await stopAudioMonitor();
         if(!state.owns(epoch,null)) return;
-        const info=await invoke('gif_start_recording',{x:origin.x,y:origin.y,w:bmp.w,h:bmp.h,fps,showCursor:true,audio});
+        const info=await invoke('gif_start_recording',{x:origin.x,y:origin.y,w:bmp.w,h:bmp.h,fps,showCursor:cursorMode!=='hide',cursorClickEffect:cursorMode==='click',audio});
         sessionId=info.sessionId;
         if(!state.owns(epoch,null)) {await invoke('gif_cancel_recording',{sessionId});return;}
         await enterGifRecordOverlay({x:origin.x,y:origin.y,w:bmp.w,h:bmp.h},sessionId);
@@ -122,5 +123,15 @@ export function bindGifPrepBar() {
     document.getElementById('gif-record-toggle')?.addEventListener('click',()=>{if(state.preparing) void startGifRecordingFromPrep();});
     document.getElementById('gif-record-exit')?.addEventListener('click',()=>{if(state.preparing) exitGifRecordMode();});
     document.getElementById('gif-recording-recent')?.addEventListener('click',()=>{void openRecentRecordings();});
+    // 鼠标显示：准备态只存值（启动时随 gif_start_recording 下发）；录制中热更新即时生效
+    document.getElementById('gif-prep-cursor')?.addEventListener('change',()=>{
+        if(!state.active||!state.sessionId) return;
+        const mode=document.getElementById('gif-prep-cursor').value;
+        invoke('gif_cursor_control',{sessionId:state.sessionId,showCursor:mode!=='hide',cursorClickEffect:mode==='click'})
+            .catch(e=>{
+                console.warn('[recording] cursor control failed',e);
+                showTransientHint(t('gif.rec.cursorFail',{message:normalizeError(e).message}),{isError:true,duration:3000});
+            });
+    });
     renderRecordingUi();
 }

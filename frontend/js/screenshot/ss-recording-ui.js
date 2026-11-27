@@ -326,6 +326,11 @@ export function bindRecordingControls() {
     }
     const localize = () => {
         setRecordingSelectOptions('gif-prep-fps', [10, 15, 24, 30, 60].map(n => ({value: String(n), label: `${n} fps`})));
+        setRecordingSelectOptions('gif-prep-cursor', [
+            {value: 'hide', label: t('gif.rec.cursor.hide')},
+            {value: 'show', label: t('gif.rec.cursor.show')},
+            {value: 'click', label: t('gif.rec.cursor.click')},
+        ]);
         setRecordingSelectOptions('gif-audio-mode', [
             {value: 'silent', label: t('gif.rec.silent')}, {value: 'microphone', label: t('gif.audio.microphone')},
             {value: 'system', label: t('gif.audio.system')}, {value: 'both', label: t('gif.rec.both')},
@@ -340,6 +345,11 @@ export function bindRecordingControls() {
         fps.trigger.setAttribute('aria-label', t('gif.rec.fps'));
         fps.panel.setAttribute('aria-label', t('gif.rec.fps'));
         syncRecordingSelect('gif-prep-fps');
+        const cursor = selects.get('gif-prep-cursor');
+        cursor.trigger.closest('.recording-split')?.setAttribute('aria-label', t('gif.rec.cursor'));
+        cursor.trigger.setAttribute('aria-label', t('gif.rec.cursor'));
+        cursor.panel.setAttribute('aria-label', t('gif.rec.cursor'));
+        syncRecordingSelect('gif-prep-cursor');
         selects.get('gif-audio-mode')?.panel.setAttribute('aria-label', t('gif.rec.sound'));
         for (const node of document.querySelectorAll('[data-recording-text]')) node.textContent = t(node.dataset.recordingText);
     };

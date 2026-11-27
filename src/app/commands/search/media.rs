@@ -894,18 +894,20 @@ pub fn pin_work_area(app: tauri::AppHandle, label: String) -> Option<serde_json:
 
 /// 将 pin 窗口图片复制到剪贴板。
 ///
-/// 0.25.27：改 `HistoryRepost`（回贴语义）——pin 的图多来自历史/截图（已在库），
-/// 同图 sha256 删旧留新顶置即可；用 User 会把原条目的来源标签覆盖成 Blink，
-/// 丢失"从哪个应用截的图"信息（HistoryRepost 的设计初衷，见枚举注释）。
+/// 0.29.7：改回贴分流（`write_png_repost_or_new`）——同内容已在库时保留原
+/// 条目真实来源并顶置；不在库（截图钉住、标注后的新内容等）以入库语义写回，
+/// 剪贴板管理器可收录。旧版（0.25.27）无条件 `HistoryRepost` skip，钉住的
+/// 新图永远进不了剪贴板历史（实测漏记）。
 #[tauri::command]
-pub async fn pin_save_clipboard(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+pub async fn pin_save_clipboard(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
     let png_data = extract_png_from_request(&request)?;
-    crate::domain::clipboard::write_png(
-        png_data,
-        crate::domain::clipboard::ClipboardWriteSource::HistoryRepost,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let pools = app.state::<crate::infra::data::DbPools>();
+    crate::domain::clipboard::write_png_repost_or_new(&pools.cache, png_data)
+        .await
+        .map_err(|e| e.to_string())?;
     tracing::info!("pin 图已复制到剪贴板");
     Ok(())
 }
@@ -913,6 +915,7 @@ pub async fn pin_save_clipboard(request: tauri::ipc::Request<'_>) -> Result<(), 
 /// 将 pin 窗口图片另存为文件，同时复制到剪贴板方便流转。
 ///
 /// `path=None` 弹出保存对话框；用户取消时返回 Err。
+/// 写剪贴板走 0.29.7 回贴分流（同 `pin_save_clipboard`）。
 #[tauri::command]
 pub async fn pin_save_as(
     app: tauri::AppHandle,
@@ -920,14 +923,14 @@ pub async fn pin_save_as(
 ) -> Result<String, String> {
     let png_data = extract_png_from_request(&request)?;
     let path = header_opt_string(request.headers(), "path");
-    // 先写剪贴板（方便流转）；0.25.27：HistoryRepost 回贴语义（同 pin_save_clipboard）
+    // 先写剪贴板（方便流转）；0.29.7：回贴分流（已在库 skip 顶置 / 不在库入库）
     let png_clone = png_data.clone();
-    crate::domain::clipboard::write_png(
-        png_clone,
-        crate::domain::clipboard::ClipboardWriteSource::HistoryRepost,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    {
+        let pools = app.state::<crate::infra::data::DbPools>();
+        crate::domain::clipboard::write_png_repost_or_new(&pools.cache, png_clone)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     // 再保存文件
     let file_path = save_editor_png(&app, &png_data, path, "钉图")?;
     tracing::info!(path = %file_path, "pin 图已另存为文件并复制到剪贴板");

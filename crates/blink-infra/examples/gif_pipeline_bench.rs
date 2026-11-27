@@ -160,6 +160,7 @@ fn bench_pipeline(full: bool) {
         region: infra_gif::CaptureRegion { x: 0, y: 0, w: 1280, h: 720 },
         fps: 15,
         show_cursor: false,
+        cursor_click_effect: false,
         created_at: 0,
         state: "recording".into(),
         ts_ms: Vec::new(),

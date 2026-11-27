@@ -26,7 +26,12 @@ pub enum ClipboardWriteSource {
     /// 截图输出；新截图应进入剪贴板历史。
     Screenshot,
     /// 历史图片回贴；避免同一图片删旧留新后覆盖原始来源。
+    /// 0.29.7 贴图保存的"已在库"分支也用它（见 [`write_png_repost_or_new`] 分流）。
     HistoryRepost,
+    /// 贴图交付（0.29.7）：pin 右键保存且图不在库时的入库写回——监听器按
+    /// 新内容采集入库；在库时改走 [`HistoryRepost`] 保护原条目
+    /// （分流见 [`write_png_repost_or_new`]）。
+    PinSave,
     /// 编辑器会话结果回写（0.23.2）；结果项由 EditorSessionService 显式
     /// 创建/更新（同一项不堆积），监听器跳过持久化防止重复采集。
     EditorResult,
@@ -43,6 +48,7 @@ impl ClipboardWriteSource {
             Self::Capability => (SELF_LABEL_BLINK, false),
             Self::Screenshot => (SELF_LABEL_SCREENSHOT, false),
             Self::HistoryRepost => (SELF_LABEL_REPOST, true),
+            Self::PinSave => (SELF_LABEL_REPOST, false),
             Self::EditorResult => (SELF_LABEL_EDITOR, true),
         }
     }
@@ -114,6 +120,65 @@ pub async fn write_png(png: Vec<u8>, source: ClipboardWriteSource) -> Result<(),
     .await
     .map_err(task_error)?
     .map_err(platform_error)
+}
+
+/// 写 PNG 到系统剪贴板（回贴分流语义，0.29.7 贴图保存）。
+///
+/// pin 保存等"图可能在库也可能不在库"的场景：先按像素指纹查库分流——指纹用
+/// **入库同款编码器**对解码像素重编码后的 sha256（infra `png_pixel_fingerprint`），
+/// 前端 canvas 重编码过的 PNG 也能跨字节命中库中记录。
+///
+/// - 已在库：以 [`ClipboardWriteSource::HistoryRepost`]（skip）写回并
+///   `promote_image` 顶置——保留原条目真实来源，避免"删旧留新"覆盖，
+///   剪贴板管理器中立即可见顶置条目；
+/// - 不在库：以 [`ClipboardWriteSource::PinSave`]（入库）写回，监听器按
+///   新内容采集入库（sha256 删旧留新防堆积）。
+///
+/// 查库失败降级为"不在库"（宁可多入库一条，不让内容从管理器消失）。
+/// 已知边界：半透明图经前端 canvas 重编码可能像素 ±1 漂移导致指纹 miss，
+/// 退化为"新入库一条等价内容"，不比旧版无条件 skip（永不入库）差。
+pub async fn write_png_repost_or_new(
+    cache_pool: &SqlitePool,
+    png: Vec<u8>,
+) -> Result<(), ClipboardError> {
+    let fingerprint = tokio::task::spawn_blocking(move || {
+        blink_infra::platform::clipboard::png_pixel_fingerprint(&png)
+    })
+    .await
+    .map_err(task_error)?
+    .ok_or_else(|| ClipboardError::Platform {
+        detail: "PNG 解码失败".to_string(),
+    })?;
+    let (bgra, width, height, sha256) = fingerprint;
+
+    let existing = blink_infra::data::clipboard_images::find_id_by_sha256(cache_pool, &sha256)
+        .await
+        .inspect_err(|e| tracing::debug!(error = %e, "回贴分流查库失败，按不在库处理"))
+        .unwrap_or(None);
+
+    let source = if existing.is_some() {
+        ClipboardWriteSource::HistoryRepost
+    } else {
+        ClipboardWriteSource::PinSave
+    };
+    let (label, skip_persist) = source.marker();
+    tokio::task::spawn_blocking(move || {
+        blink_infra::platform::clipboard::write_bgra_to_clipboard(
+            &bgra, width, height, label, skip_persist,
+        )
+    })
+    .await
+    .map_err(task_error)?
+    .map_err(platform_error)?;
+
+    if let Some(id) = existing {
+        blink_infra::data::clipboard_images::promote_image(cache_pool, &id)
+            .await
+            .map_err(|e| ClipboardError::Platform {
+                detail: format!("图片已复制，但历史置顶失败: {e}"),
+            })?;
+    }
+    Ok(())
 }
 
 /// 写 RGBA 像素到系统剪贴板（P7：消除 PNG 编解码往返）。

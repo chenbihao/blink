@@ -755,6 +755,7 @@ mod tests {
             region: CaptureRegion { x: 0, y: 0, w, h },
             fps: 10,
             show_cursor: false,
+            cursor_click_effect: false,
             created_at: 0,
             state: "recording".into(),
             ts_ms: Vec::new(),

@@ -27,7 +27,9 @@ function fixture() {
     }
     const fps=node('fps'), arrow=node('fps-menu'), group=node('fps-group','recording-split');
     fps.dataset.recordingSelect='gif-prep-fps';fps.append(node('fps-label','recording-select-label'));group.append(fps,arrow);
-    node('gif-prep-fps').value='15';node('gif-audio-mode').value='silent';
+    const cursor=node('cursor-trigger'), cursorMenu=node('cursor-menu'), cursorGroup=node('cursor-group','recording-split');
+    cursor.dataset.recordingSelect='gif-prep-cursor';cursor.append(node('cursor-label','recording-select-label'));cursorGroup.append(cursor,cursorMenu);
+    node('gif-prep-fps').value='15';node('gif-prep-cursor').value='show';node('gif-audio-mode').value='silent';
     const sound=node('gif-audio-open'), soundMenu=node('gif-audio-menu');
     node('sound-group','recording-split').append(sound,soundMenu);
     const panel=node('gif-audio-settings','hidden');
@@ -41,8 +43,8 @@ function fixture() {
         bindRecordingHoverMenu:options=>bindRecordingHoverMenu({...options,
             setTimer:fn=>{timers.set(++timerId,fn);return timerId;},clearTimer:id=>timers.delete(id)}),
         document:{body:node(),documentElement:node(),getElementById:id=>nodes.get(id),createElement:()=>node(),addEventListener(){},
-            querySelector:selector=>selector.includes('data-recording-menu')?arrow:null,
-            querySelectorAll:selector=>selector==='[data-recording-select]'?[fps]:selector==='[data-audio-mode]'?modes:[]},
+            querySelector:selector=>selector.includes('data-recording-menu')?(selector.includes('gif-prep-cursor')?cursorMenu:arrow):null,
+            querySelectorAll:selector=>selector==='[data-recording-select]'?[fps,cursor]:selector==='[data-audio-mode]'?modes:[]},
         window:{addEventListener(){}},positionToolbar(){},applyFloatingUiScale:()=>1,
         findDisplayCssAt:()=>({x:0,y:0,w:800,h:600}),
         requestAnimationFrame(fn){frames.set(++frameId,fn);return frameId;},
@@ -58,7 +60,7 @@ function fixture() {
     context.ui.bindRecordingControls();context.bindAudio();
     const layout=()=>{const batch=[...frames.values()];frames.clear();for(const fn of batch)fn();};
     const fireTimers=()=>{const batch=[...timers.values()];timers.clear();for(const fn of batch)fn();};
-    return {state,nodes,fps,arrow,sound,soundMenu,panel,modes,ui:context.ui,layout,observers,stop,finishPanel,focusRequests,fireTimers};
+    return {state,nodes,fps,arrow,cursor,cursorMenu,sound,soundMenu,panel,modes,ui:context.ui,layout,observers,stop,finishPanel,focusRequests,fireTimers};
 }
 
 test('main buttons cycle values; separate arrows only open menus; live recording protects source and fps',()=>{
@@ -79,6 +81,14 @@ test('main buttons cycle values; separate arrows only open menus; live recording
     assert.equal(f.sound.disabled,true);assert.equal(f.soundMenu.disabled,false);
     f.sound.events.click();f.fps.events.click();
     assert.equal(f.nodes.get('gif-audio-mode').value,'silent');assert.equal(f.nodes.get('gif-prep-fps').disabled,true);
+});
+
+test('cursor options list hide, show and click highlight with show selected by default',()=>{
+    const f=fixture();
+    f.cursorMenu.events.click();f.layout();
+    const options=f.nodes.get('gif-prep-cursor-options').children;
+    assert.deepEqual(options.map(option=>option.textContent), ['隐藏鼠标', '显示鼠标', '点击高亮']);
+    assert.deepEqual(options.map(option=>option.getAttribute('aria-selected')), ['false', 'true', 'false']);
 });
 
 test('an opened audio panel reanchors when sources grow or shrink and device discovery changes height',()=>{

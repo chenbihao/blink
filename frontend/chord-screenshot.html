@@ -167,6 +167,12 @@
             <button type="button" class="tool-btn recording-menu-toggle" data-recording-menu="gif-prep-fps" aria-haspopup="listbox" aria-expanded="false" aria-label="展开帧率选项"><svg aria-hidden="true" class="icon"><use href="#icon-chevron-down"/></svg></button>
         </div>
         <span class="toolbar-divider"></span>
+        <input type="hidden" id="gif-prep-cursor" value="show"/>
+        <div class="recording-split recording-cursor-select" role="group" aria-label="录制鼠标显示">
+            <button type="button" class="tool-btn recording-select" data-recording-select="gif-prep-cursor" aria-label="切换鼠标显示模式"><span class="recording-select-label">显示鼠标</span></button>
+            <button type="button" class="tool-btn recording-menu-toggle" data-recording-menu="gif-prep-cursor" aria-haspopup="listbox" aria-expanded="false" aria-label="展开鼠标显示选项"><svg aria-hidden="true" class="icon"><use href="#icon-chevron-down"/></svg></button>
+        </div>
+        <span class="toolbar-divider"></span>
         <div class="recording-split recording-sound" role="group" aria-label="录制声音来源">
             <button type="button" class="tool-btn recording-sound-main" id="gif-audio-open" aria-label="切换声音来源"><span id="gif-audio-label">无声</span><span class="gif-audio-meters" id="gif-audio-meters"><span class="audio-source audio-inactive" data-source="0"><span class="audio-level" aria-hidden="true"><i class="audio-level-fill"></i><i class="audio-level-peak"></i></span></span><span class="audio-source audio-inactive" data-source="1"><span class="audio-level" aria-hidden="true"><i class="audio-level-fill"></i><i class="audio-level-peak"></i></span></span></span></button>
             <button type="button" class="tool-btn recording-menu-toggle" id="gif-audio-menu" aria-haspopup="dialog" aria-controls="gif-audio-settings" aria-expanded="false" aria-label="展开声音来源设置"><svg aria-hidden="true" class="icon"><use href="#icon-chevron-down"/></svg></button>

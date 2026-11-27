@@ -171,6 +171,7 @@ pub async fn gif_start_recording(
     h: u32,
     fps: Option<u32>,
     show_cursor: Option<bool>,
+    cursor_click_effect: Option<bool>,
     audio: Option<blink_infra::gif::audio::AudioOptions>,
 ) -> Result<GifStartInfo, CommandError> {
     let session_id = tauri::async_runtime::spawn_blocking(move || {
@@ -182,6 +183,7 @@ pub async fn gif_start_recording(
             h,
             fps.unwrap_or(15),
             show_cursor.unwrap_or(true),
+            cursor_click_effect.unwrap_or(false),
             audio.unwrap_or_default(),
         )
     })
@@ -211,6 +213,29 @@ pub fn gif_resume_recording(
 pub fn gif_stop_recording(app: AppHandle, session_id: Option<String>) -> Result<(), CommandError> {
     gif_service::command_recording(&app, CaptureCommand::Stop, false, session_id.as_deref())
         .map_err(err)
+}
+
+/// 录制中热更新鼠标显示（录制栏"鼠标"下拉 change 即时生效；会话结束后报错）。
+/// 参数缺省 = 保持当前值。
+#[tauri::command]
+pub fn gif_cursor_control(
+    app: AppHandle,
+    session_id: String,
+    show_cursor: Option<bool>,
+    cursor_click_effect: Option<bool>,
+) -> Result<(), CommandError> {
+    let service = app.state::<Arc<GifService>>();
+    let rec = service.recording.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rec
+        .as_ref()
+        .filter(|r| r.session_id == session_id)
+        .ok_or_else(|| CommandError::new("invalid_state", "录制会话已结束", false))?;
+    let (cur_show, cur_effect) = r.cursor_flags.get();
+    let show = show_cursor.unwrap_or(cur_show);
+    let effect = cursor_click_effect.unwrap_or(cur_effect);
+    r.cursor_flags.set(show, effect);
+    tracing::debug!(show_cursor = show, click_effect = effect, "录制鼠标显示已热更新");
+    Ok(())
 }
 
 /// 取消并丢弃素材。
@@ -1153,6 +1178,7 @@ mod tests {
                 },
                 fps: 10,
                 show_cursor: false,
+                cursor_click_effect: false,
                 created_at: 42,
                 state: "recording".into(),
                 ts_ms: vec![],
@@ -1282,6 +1308,7 @@ mod tests {
             },
             fps: 10,
             show_cursor: false,
+            cursor_click_effect: false,
             created_at: 42,
             state: "recording".into(),
             ts_ms: vec![],
@@ -1321,6 +1348,7 @@ mod tests {
             },
             fps: 10,
             show_cursor: false,
+            cursor_click_effect: false,
             created_at: 42,
             state: "recording".into(),
             ts_ms: Vec::new(),

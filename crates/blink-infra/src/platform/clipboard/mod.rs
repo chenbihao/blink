@@ -376,16 +376,13 @@ pub(super) fn notify_change(text: &str) {
 /// 再走 `write_bgra_to_clipboard_raw` 写入 CF_DIB。相比直接传 BGRA 多一次解码 + swap
 /// 开销，但避免了前端传 BGRA 的 IPC 大 payload（PNG 压缩后小 5-10x）。
 ///
-/// 解码完成后再打自写标记并调用 raw，避免大图解码耗尽标记 TTL；
-/// 不经过 `write_bgra_to_clipboard` 外壳，避免重复打标。
+/// 解码 PNG 为 top-down BGRA（与 `write_bgra_to_clipboard` 输入契约一致）。
+///
+/// 各颜色类型统一转 BGRA：Rgba 原地 swap R↔B；Rgb/Grayscale 补不透明 alpha。
+/// 不支持的类型返回 Err。
 #[cfg(target_os = "windows")]
-pub fn write_png_to_clipboard(
-    png_data: &[u8],
-    label: &str,
-    skip_persist: bool,
-) -> Result<(), String> {
+fn decode_png_to_bgra(png_data: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     use png::ColorType;
-    tracing::debug!(bytes = png_data.len(), "write_png_to_clipboard: 开始解码");
 
     let decoder = png::Decoder::new(std::io::Cursor::new(png_data));
     let mut reader = decoder
@@ -393,7 +390,7 @@ pub fn write_png_to_clipboard(
         .map_err(|e| format!("PNG 读取失败: {e}"))?;
     let (w, h) = (reader.info().width, reader.info().height);
     let color_type = reader.info().color_type;
-    tracing::debug!(w, h, ?color_type, "write_png_to_clipboard: PNG header");
+    tracing::debug!(w, h, ?color_type, "PNG header");
 
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader
@@ -404,12 +401,6 @@ pub fn write_png_to_clipboard(
     let bgra = match info.color_type {
         ColorType::Rgba => {
             crate::platform::screenshot::swap_rgba_bgra_in_place(&mut buf);
-            tracing::info!(
-                w,
-                h,
-                png_bytes = png_data.len(),
-                "write_png_to_clipboard: RGBA→BGRA→CF_DIB"
-            );
             buf
         }
         ColorType::Rgb => buf
@@ -430,10 +421,49 @@ pub fn write_png_to_clipboard(
             ));
         }
     };
+    Ok((bgra, w, h))
+}
 
+/// 解码完成后再打自写标记并调用 raw，避免大图解码耗尽标记 TTL；
+/// 不经过 `write_bgra_to_clipboard` 外壳，避免重复打标。
+#[cfg(target_os = "windows")]
+pub fn write_png_to_clipboard(
+    png_data: &[u8],
+    label: &str,
+    skip_persist: bool,
+) -> Result<(), String> {
+    tracing::debug!(bytes = png_data.len(), "write_png_to_clipboard: 开始解码");
+    let (bgra, w, h) = decode_png_to_bgra(png_data)?;
+    tracing::info!(
+        w,
+        h,
+        png_bytes = png_data.len(),
+        "write_png_to_clipboard: RGBA→BGRA→CF_DIB"
+    );
     with_self_write_mark(label, skip_persist, || {
         windows::write_bgra_to_clipboard_raw(&bgra, w, h)
     })
+}
+
+/// 计算 PNG 的像素指纹（0.29.7 贴图保存入库分流）。
+///
+/// 解码为像素后用**入库同款编码器**（`windows::bgra_to_png`，png crate 确定性
+/// 编码）重编码再取 sha256——同一像素内容无论 PNG 字节如何重编码（前端 canvas
+/// 重编码等），指纹都与监听器入库路径（`decode_dib → bgra_to_png →
+/// compute_sha256`）产生的哈希一致，可跨编码命中库中记录。
+/// 返回 `(bgra, width, height, sha256)`，bgra 供调用方直接写剪贴板免二次解码；
+/// 解码/编码失败返回 `None`。
+#[cfg(target_os = "windows")]
+pub fn png_pixel_fingerprint(png_data: &[u8]) -> Option<(Vec<u8>, u32, u32, String)> {
+    let (bgra, w, h) = match decode_png_to_bgra(png_data) {
+        Ok(decoded) => decoded,
+        Err(e) => {
+            tracing::debug!(error = %e, "png_pixel_fingerprint: PNG 解码失败");
+            return None;
+        }
+    };
+    let png = windows::bgra_to_png(&bgra, w, h).ok()?;
+    Some((bgra, w, h, windows::compute_sha256(&png)))
 }
 
 /// 读当前剪贴板文本（0.9.7 read_clipboard Capability）。
@@ -589,5 +619,43 @@ mod tests {
         // 容量覆盖监听事件突发
         assert_eq!(SELF_FINGERPRINT_TTL, Duration::from_millis(2000));
         assert!(MAX_SELF_FINGERPRINTS >= 8);
+    }
+
+    // ── 0.29.7 像素指纹 ─────────────────────────────────────────────────
+    // 锚定核心契约：指纹与监听器入库路径（decode_dib → bgra_to_png →
+    // compute_sha256）对同一像素产出同一哈希，前端重编码的 PNG 才能跨字节命中。
+
+    #[test]
+    fn pixel_fingerprint_matches_ingest_pipeline() {
+        let (w, h) = (4u32, 2u32);
+        let mut bgra = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(&[(x * 7) as u8, (y * 11) as u8, (x * 3 + y) as u8, 255]);
+            }
+        }
+        let png = windows::bgra_to_png(&bgra, w, h).unwrap();
+
+        let (decoded_bgra, dw, dh, sha) = png_pixel_fingerprint(&png).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded_bgra, bgra, "解码应还原原像素");
+        // 与入库路径同源：对还原像素走同款编码器 + 哈希，指纹必须一致
+        let reencoded = windows::bgra_to_png(&decoded_bgra, w, h).unwrap();
+        assert_eq!(windows::compute_sha256(&reencoded), sha);
+
+        // 同一 PNG 重复计算指纹稳定（确定性编码）
+        assert_eq!(png_pixel_fingerprint(&png).unwrap().3, sha);
+
+        // 不同像素 → 不同指纹
+        let mut other = bgra.clone();
+        other[0] ^= 0xff;
+        let other_png = windows::bgra_to_png(&other, w, h).unwrap();
+        assert_ne!(png_pixel_fingerprint(&other_png).unwrap().3, sha);
+    }
+
+    #[test]
+    fn pixel_fingerprint_rejects_invalid_png() {
+        assert!(png_pixel_fingerprint(&[0u8; 16]).is_none());
+        assert!(png_pixel_fingerprint(&[]).is_none());
     }
 }

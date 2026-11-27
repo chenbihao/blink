@@ -129,3 +129,23 @@ test('a late startup result cancels only its original backend session after the 
     assert.equal(calls[1].command,'gif_cancel_recording');
     assert.equal(calls[1].args.sessionId,'old');
 });
+
+test('cursor mode maps to showCursor/cursorClickEffect start args', async () => {
+    for (const [mode, showCursor, clickEffect] of [['show', true, false], ['hide', false, false], ['click', true, true]]) {
+        const h=harness(),calls=[];
+        h.nodes.set('gif-prep-cursor', {value: mode});
+        Object.assign(h.context,{
+            annotationsMigratable:()=>true,
+            cssRectToBitmap:r=>r,
+            cssPointToScreen:(x,y)=>({x,y}),
+            audioOptions:()=>({mode:'silent'}),
+            invoke:async(command,args)=>{calls.push({command,args});return {sessionId:'s'};},
+            enterGifRecordOverlay(){},
+        });
+        await h.context.startGifRecordingFromPrep();
+        const start=calls.find(c=>c.command==='gif_start_recording');
+        assert.ok(start, mode);
+        assert.equal(start.args.showCursor, showCursor, mode);
+        assert.equal(start.args.cursorClickEffect, clickEffect, mode);
+    }
+});

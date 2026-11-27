@@ -66,6 +66,9 @@ pub struct SessionMeta {
     pub region: CaptureRegion,
     pub fps: u32,
     pub show_cursor: bool,
+    /// 点击光效（增强模式）；旧 spool 缺省 = 关。
+    #[serde(default)]
+    pub cursor_click_effect: bool,
     /// 创建时间（unix ms）。
     pub created_at: u64,
     /// recording / stopped。
@@ -807,6 +810,7 @@ mod tests {
             region: CaptureRegion { x: 0, y: 0, w, h },
             fps: 10,
             show_cursor: true,
+            cursor_click_effect: false,
             created_at: 0,
             state: "recording".into(),
             ts_ms: Vec::new(),

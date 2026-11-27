@@ -491,6 +491,7 @@ async fn real_mp4_pipeline_smoke() {
         },
         fps: 30,
         show_cursor: false,
+        cursor_click_effect: false,
         created_at: 0,
         state: "recording".into(),
         ts_ms: Vec::new(),

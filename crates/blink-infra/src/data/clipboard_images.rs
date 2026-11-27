@@ -195,6 +195,17 @@ pub async fn promote_image(pool: &SqlitePool, id: &str) -> Result<bool, String> 
     Ok(result.rows_affected() > 0)
 }
 
+/// 按 sha256 查在库图片 id（0.29.7 贴图保存入库分流）。
+///
+/// 同 sha256 经“删旧留新”至多一条；无记录返回 `Ok(None)`。
+pub async fn find_id_by_sha256(pool: &SqlitePool, sha256: &str) -> Result<Option<String>, String> {
+    sqlx::query_scalar("SELECT id FROM clipboard_images WHERE sha256 = ?1 LIMIT 1")
+        .bind(sha256)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// 查询最近的剪贴板图片条目（不含 BLOB，只元数据 + 缩略图）。
 ///
 /// 0.19.15：生产路径已改用 `query_recent_image_list`（不含 thumb_blob），
@@ -721,6 +732,41 @@ mod tests {
         assert_eq!(items.len(), 1, "同 sha256 应只保留最新一条");
         assert_eq!(items[0].width, 20, "应保留新记录");
         assert_eq!(items[0].created_at, 2000);
+    }
+
+    /// 0.29.7：回贴分流按 sha256 查在库 id——命中返回删旧留新后的最新 id。
+    #[tokio::test]
+    async fn find_id_by_sha256_hits_latest_after_dedup() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        init_db(&pool).await.unwrap();
+        assert_eq!(find_id_by_sha256(&pool, "missing").await.unwrap(), None);
+
+        let mk = |id: &str, sha: &str| ClipboardImage {
+            id: id.to_string(),
+            png_blob: vec![1],
+            thumb_blob: vec![2],
+            width: 10,
+            height: 10,
+            sha256: sha.to_string(),
+            created_at: 1000,
+            source_app: None,
+            source_path: None,
+            pinned_until: 0,
+        };
+        save_image(&pool, &mk("id_a", "fp_sha")).await.unwrap();
+        assert_eq!(
+            find_id_by_sha256(&pool, "fp_sha").await.unwrap().as_deref(),
+            Some("id_a")
+        );
+
+        // 同 sha 删旧留新后，指纹命中新的 id（至多一条）
+        let mut newer = mk("id_b", "fp_sha");
+        newer.created_at = 2000;
+        save_image(&pool, &newer).await.unwrap();
+        assert_eq!(
+            find_id_by_sha256(&pool, "fp_sha").await.unwrap().as_deref(),
+            Some("id_b")
+        );
     }
 
     #[tokio::test]

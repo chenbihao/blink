@@ -25,7 +25,7 @@ pub mod space;
 pub mod spool;
 pub mod timing;
 #[cfg(target_os = "windows")]
-pub use capture_windows::{GdiFrameSource, SharedRegionPos};
+pub use capture_windows::{GdiFrameSource, SharedCursorFlags, SharedRegionPos};
 
 pub use capture::{CaptureCommand, CaptureCtl, CaptureOutcome, FrameSource, spawn_pipeline};
 pub use encode::{

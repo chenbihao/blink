@@ -669,7 +669,8 @@ fn decode_dib(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// BGRA 像素 → PNG 字节。输入为 top-down BGRA。
-fn bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+/// `pub(super)`：`png_pixel_fingerprint` 用它做入库同款重编码（0.29.7）。
+pub(super) fn bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use png::ColorType;
 
     let mut buf = Vec::new();
@@ -744,7 +745,8 @@ fn make_thumbnail_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, S
 }
 
 /// 计算 SHA-256 哈希（十六进制字符串）。
-fn compute_sha256(data: &[u8]) -> String {
+/// `pub(super)`：`png_pixel_fingerprint` 复用同一哈希实现（0.29.7）。
+pub(super) fn compute_sha256(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(data);

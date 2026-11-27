@@ -2237,6 +2237,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::gif_audio_monitor,
         app::commands::gif_audio_monitor_status,
         app::commands::gif_audio_control,
+        app::commands::gif_cursor_control,
         app::commands::gif_pause_recording,
         app::commands::gif_resume_recording,
         app::commands::gif_stop_recording,

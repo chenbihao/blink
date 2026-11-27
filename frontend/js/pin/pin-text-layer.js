@@ -6,6 +6,9 @@
 //! - 真空白（到最近文字框超过 BLANK_RELEASE_THRESHOLD_CSS 视觉距离）按下
 //!   = 完全不吞事件，放行给 pin 现有的 document pointerdown → startDragging
 //!   原生窗口拖动；阈值内（行间空隙、行尾）仍按最近行兜底进入划词
+//! - 静止单击收起选中（0.29.x 对齐截图 ss-reading 0.29.2）：文字上单击或真
+//!   空白处静止单击（未跨拖动阈值）收起已有划词选中；按下只记候选起点，
+//!   真实拖动后才形成/更新选区；真空白拖动仍走窗口拖动且不收起
 //! - 文字上双击 = 选整行；空白双击放行（保留 mini 缩小切换）
 //! - 右键不吞（保留 pin 右键菜单，菜单内动态提供"复制选中文字"）
 //!
@@ -100,12 +103,21 @@ const state = {
     selStart: null,
     selEnd: null,
     dragStart: null,
+    // 候选拖动起点（0.29.x 对齐截图 ss-reading）：文字上按下只记录不高亮，
+    // 跨过 CLICK_DRAG_THRESHOLD_PX 才确认为划词拖动
+    dragOrigin: null,
+    // 真空白处按下记录（不吞事件，放行窗口拖动）；document pointerup 时
+    // 未跨阈值 = 静止单击，收起选中
+    blankPress: null,
     hover: null,
     eventsBound: false,
     canvas: null,
     ctx: null,
     getGeometry: null,
 };
+
+/** 静止单击判定阈值（CSS px）：与截图 ss-reading 划词层同一语义。 */
+const CLICK_DRAG_THRESHOLD_PX = 3;
 
 /** 当前选中文字；无选择返回 null。 */
 export function getPinTextLayerSelection() {
@@ -159,6 +171,8 @@ export function enterPinTextLayer({items, fullText = '', kind = 'source', getGeo
     state.selStart = null;
     state.selEnd = null;
     state.dragStart = null;
+    state.dragOrigin = null;
+    state.blankPress = null;
     state.hover = null;
     state.getGeometry = getGeometry;
     state.canvas.classList.remove('hidden');
@@ -173,6 +187,8 @@ export function exitPinTextLayer() {
     state.selStart = null;
     state.selEnd = null;
     state.dragStart = null;
+    state.dragOrigin = null;
+    state.blankPress = null;
     state.hover = null;
     if (state.canvas) {
         state.canvas.classList.add('hidden');
@@ -261,21 +277,6 @@ function redraw() {
     }
 }
 
-function beginDrag(e, idx) {
-    e.stopPropagation();
-    e.preventDefault();
-    state.dragStart = idx;
-    state.selStart = idx;
-    state.selEnd = idx;
-    redraw();
-    if (typeof state.canvas.setPointerCapture === 'function') {
-        try {
-            state.canvas.setPointerCapture(e.pointerId);
-        } catch (_) {
-        }
-    }
-}
-
 function bindLayerEvents() {
     if (state.eventsBound) return;
     state.eventsBound = true;
@@ -287,23 +288,47 @@ function bindLayerEvents() {
         let idx = hitTestItems(state.items, p.x, p.y);
         if (idx < 0) {
             if (isBlankForRelease(e.offsetX, e.offsetY)) {
-                // 真空白：不吞事件，冒泡给 document 的拖动处理器 → startDragging
+                // 真空白：不吞事件，冒泡给 document 的拖动处理器 → startDragging；
+                // 记录候选按下，document pointerup 未跨阈值 = 静止单击收起选中
+                // （原生窗口拖动进行中 pointerup 不可达，由距离判定自然跳过）
+                state.blankPress = {pointerId: e.pointerId, x: e.clientX, y: e.clientY};
                 return;
             }
             idx = nearestItemByLine(state.items, p.x, p.y);
         }
         if (idx < 0) return;
-        beginDrag(e, idx);
+        e.stopPropagation();
+        e.preventDefault();
+        // 按下只记录候选起点，不高亮（0.29.x 对齐截图 ss-reading 0.29.2）：
+        // 真实拖动后才形成/更新选区，静止单击在 pointerup 收起已有选中
+        state.dragOrigin = {index: idx, x: e.clientX, y: e.clientY, pointerId: e.pointerId};
+        if (typeof cv.setPointerCapture === 'function') {
+            try {
+                cv.setPointerCapture(e.pointerId);
+            } catch (_) {
+            }
+        }
     });
 
     cv.addEventListener('pointermove', (e) => {
         if (!state.active) return;
         const p = cssToImage(e.offsetX, e.offsetY);
         const idx = hitTestItems(state.items, p.x, p.y);
-        cv.style.cursor = (idx < 0 && state.dragStart === null && isBlankForRelease(e.offsetX, e.offsetY))
+        cv.style.cursor = (idx < 0 && state.dragOrigin === null && state.blankPress === null
+            && isBlankForRelease(e.offsetX, e.offsetY))
             ? 'move'
             : 'text';
-        if (state.dragStart !== null) {
+        if (state.dragOrigin) {
+            if (state.dragOrigin.pointerId !== e.pointerId) return;
+            if (state.dragStart === null) {
+                const moved = Math.hypot(e.clientX - state.dragOrigin.x, e.clientY - state.dragOrigin.y);
+                if (moved < CLICK_DRAG_THRESHOLD_PX) return;
+                // 跨过阈值 = 真实划词拖动：以候选起点形成选区
+                state.dragStart = state.dragOrigin.index;
+                state.selStart = state.dragOrigin.index;
+                state.selEnd = state.dragOrigin.index;
+                redraw();
+            }
             const endIdx = idx >= 0 ? idx : nearestItemByLine(state.items, p.x, p.y);
             if (endIdx >= 0 && endIdx !== state.selEnd) {
                 state.selEnd = endIdx;
@@ -315,21 +340,44 @@ function bindLayerEvents() {
         }
     });
 
-    const finishDrag = () => {
+    // 0.29.x：单击（未跨拖动阈值）收起已有划词选中——与文本编辑器
+    // "点击收起选区"一致；拖动形成/更新选区、pointercancel 只清理不提交。
+    const finishPointer = (e, cancelled = false) => {
+        if (state.dragOrigin && state.dragOrigin.pointerId !== e.pointerId) return;
+        const clickNoDrag = !cancelled && state.dragOrigin !== null && state.dragStart === null;
         state.dragStart = null;
+        state.dragOrigin = null;
+        if (clickNoDrag) clearPinTextSelection();
     };
-    cv.addEventListener('pointerup', finishDrag);
-    cv.addEventListener('pointercancel', finishDrag);
+    cv.addEventListener('pointerup', finishPointer);
+    cv.addEventListener('pointercancel', (e) => finishPointer(e, true));
+
+    // 真空白按下走窗口拖动放行，事件不经 canvas pointerup——在 document 上
+    // 判定静止单击。原生 startDragging 模态循环中 pointerup 可能不可达：
+    // 距离判定保证远点/迟到 up 不会误收起，blankPress 由下一次按下自然覆盖。
+    const finishBlankPress = (e) => {
+        if (!state.blankPress || state.blankPress.pointerId !== e.pointerId) return;
+        const press = state.blankPress;
+        state.blankPress = null;
+        if (Math.hypot(e.clientX - press.x, e.clientY - press.y) >= CLICK_DRAG_THRESHOLD_PX) return;
+        clearPinTextSelection();
+    };
+    document.addEventListener('pointerup', finishBlankPress);
+    document.addEventListener('pointercancel', () => {
+        state.blankPress = null;
+    });
 
     cv.addEventListener('mouseleave', () => {
         if (!state.active) return;
         state.hover = null;
         state.dragStart = null;
+        state.dragOrigin = null;
         cv.style.cursor = 'text';
         redraw();
     });
 
-    // 文字上双击 = 选整行（连续同 lineIndex 段）；空白双击放行（mini 切换保留）
+    // 文字上双击 = 选整行（连续同 lineIndex 段）；空白双击放行（mini 切换保留）。
+    // 静止单击先收起选中不影响双击：第二击 pointerup 后 dblclick 再选整行。
     cv.addEventListener('dblclick', (e) => {
         if (!state.active) return;
         const p = cssToImage(e.offsetX, e.offsetY);

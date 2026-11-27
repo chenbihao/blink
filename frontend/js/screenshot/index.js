@@ -270,6 +270,11 @@ window.addEventListener('resize', () => {
             scaleX: meta.renderScaleX,
             scaleY: meta.renderScaleY
         });
+        // DPI 切换驱动的 viewport 变化：初始暗罩态补一次全量重绘，
+        // 避免迟到比例切换留下的压挤旧帧投影停留到用户拖选
+        if (ss._dimmedReady && !ss.isDragging && !ss.isAnnotating && !ss.selectionInteraction) {
+            drawDimmed();
+        }
     }
     if (ss.selCss && !ss.toolbar.classList.contains('hidden')) positionToolbar(ss.selCss, true);
 });
@@ -925,6 +930,37 @@ async function loadScreenshot() {
             });
         });
 
+        // 混合 DPI 双屏首次 show：窗口 DPI 关联翻转（96→副屏 DPI）可能晚于首帧渲染
+        // 才被 Chromium 应用（常规路径已由后端预热预摆位提前消化，此处兜底预热后
+        // 拓扑变化等残余场景）。双 rAF + 短延时复查视口 CSS 尺寸，变化则重新实测
+        // renderScale 并重绘，避免压挤旧帧投影停留到用户拖选。
+        const verifyRenderScaleStable = () => {
+            if (gen !== ss._loadGen) return;
+            const m = window.__blinkScreenMeta || {vx: 0, vy: 0};
+            const rect = canvas.getBoundingClientRect();
+            if (!(rect.width > 0) || !(rect.height > 0)) return;
+            if (Math.abs(rect.width - (m.viewportCssWidth || 0)) < 0.5
+                && Math.abs(rect.height - (m.viewportCssHeight || 0)) < 0.5) {
+                return;
+            }
+            syncRenderScale(canvas, m);
+            invalidateDisplaysCache();
+            console.debug('[screenshot] late viewport scale flip re-synced', {
+                prevW: m.viewportCssWidth,
+                prevH: m.viewportCssHeight,
+                curW: rect.width,
+                curH: rect.height,
+                scaleX: m.renderScaleX,
+                scaleY: m.renderScaleY,
+            });
+            // 仅初始暗罩态重绘；已有选区/标注时比例已刷新，等交互链路自然消费
+            if (ss._dimmedReady && !ss.isDragging && !ss.isAnnotating && !ss.selectionInteraction) {
+                drawDimmed();
+            }
+        };
+        requestAnimationFrame(() => requestAnimationFrame(verifyRenderScaleStable));
+        setTimeout(verifyRenderScaleStable, 300);
+
         // A 优化：懒加载其他显示器——不阻塞用户交互，后台 fetch + swap + putImageData
         for (let i = 0; i < _displays.length; i++) {
             if (i === _activeIdx) continue;
@@ -1099,32 +1135,38 @@ function loadEditorImage(source) {
     img.onload = () => {
         clearTimeout(timeoutId);
         if (gen !== ss._loadGen) return;
-        try {
-            // 0.23.19：图片编辑路径不经过 loadScreenshot 的 syncRenderScale，
-            // meta 里可能是上一会话（另一块不同 DPI 的屏）留下的旧 renderScale。
-            // 编辑器窗口被后端 place_at_physical 精确摆满目标显示器物理矩形，
-            // 此时「物理宽高 / 视口 CSS 宽高」就是真实 renderScale——在换算
-            // cssW/cssH 之前重推，修复多屏下首次进入编辑器的缩放错误。
-            syncEditorRenderScaleFromViewport();
-        } catch (e) {
-            console.warn('[image-editor] renderScale 重推失败', e);
-        }
-        try {
-            const baseCanvas = document.createElement('canvas');
-            baseCanvas.width = img.width;
-            baseCanvas.height = img.height;
-            const baseCtx = baseCanvas.getContext('2d', {willReadFrequently: true});
-            baseCtx.drawImage(img, 0, 0);
-            const imageData = baseCtx.getImageData(0, 0, img.width, img.height);
-            enterCanvasImageEditor(imageData, img.width, img.height, source);
-            triggerOcrPrewarm(img.width, img.height);
-            console.info('[image-editor] image loaded', {source, w: img.width, h: img.height, gen});
-        } catch (e) {
-            console.error('[image-editor] image onload 处理失败', e);
-            ss.errorHint.textContent = '图片渲染失败，按 ESC 关闭';
-            ss.errorHint.classList.remove('hidden');
-            ss.errorHint.classList.add('ss-toast-error');
-        }
+        // 0.29.x：编辑器借用 overlay 时窗口 DPI 关联可能翻转（预热预摆位后常驻
+        // 副屏 DPI，place 回单屏即翻转），Chromium 异步应用比例。双 rAF 等
+        // dpr/视口稳定后再重推 renderScale，避免按翻转前视口换算 cssW/cssH。
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (gen !== ss._loadGen || ss.editorSession.active) return;
+            try {
+                // 0.23.19：图片编辑路径不经过 loadScreenshot 的 syncRenderScale，
+                // meta 里可能是上一会话（另一块不同 DPI 的屏）留下的旧 renderScale。
+                // 编辑器窗口被后端 place_at_physical 精确摆满目标显示器物理矩形，
+                // 此时「物理宽高 / 视口 CSS 宽高」就是真实 renderScale——在换算
+                // cssW/cssH 之前重推，修复多屏下首次进入编辑器的缩放错误。
+                syncEditorRenderScaleFromViewport();
+            } catch (e) {
+                console.warn('[image-editor] renderScale 重推失败', e);
+            }
+            try {
+                const baseCanvas = document.createElement('canvas');
+                baseCanvas.width = img.width;
+                baseCanvas.height = img.height;
+                const baseCtx = baseCanvas.getContext('2d', {willReadFrequently: true});
+                baseCtx.drawImage(img, 0, 0);
+                const imageData = baseCtx.getImageData(0, 0, img.width, img.height);
+                enterCanvasImageEditor(imageData, img.width, img.height, source);
+                triggerOcrPrewarm(img.width, img.height);
+                console.info('[image-editor] image loaded', {source, w: img.width, h: img.height, gen});
+            } catch (e) {
+                console.error('[image-editor] image onload 处理失败', e);
+                ss.errorHint.textContent = '图片渲染失败，按 ESC 关闭';
+                ss.errorHint.classList.remove('hidden');
+                ss.errorHint.classList.add('ss-toast-error');
+            }
+        }));
     };
     img.onerror = (error) => {
         clearTimeout(timeoutId);

@@ -357,6 +357,7 @@ mod tests {
                 },
                 fps: 10,
                 show_cursor: false,
+                cursor_click_effect: false,
                 created_at: 0,
                 state: "recording".into(),
                 ts_ms: vec![],

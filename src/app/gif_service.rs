@@ -64,6 +64,9 @@ pub(crate) struct ActiveRecording {
     pub(crate) annotation: blink_infra::gif::annotation::SharedAnnotation,
     pub(crate) annotation_updates: Arc<tokio::sync::Semaphore>,
     pub(crate) audio: blink_infra::gif::audio::SharedAudio,
+    /// 鼠标显示热更新开关（与 GdiFrameSource 同一 Arc，gif_cursor_control 改这里）。
+    #[cfg(target_os = "windows")]
+    pub(crate) cursor_flags: blink_infra::gif::SharedCursorFlags,
 }
 
 /// 录制叠层模式的 overlay 输入态（0.28.23）。
@@ -371,8 +374,21 @@ pub fn start_recording(
     h: u32,
     fps: u32,
     show_cursor: bool,
+    cursor_click_effect: bool,
     audio_options: blink_infra::gif::audio::AudioOptions,
 ) -> GifResult<String> {
+    // info 落盘取证：前端「鼠标」下拉模式 → 参数是否按预期抵达采集链
+    // （「重启后首次录制无光标、切换后恢复」的取证锚点）
+    tracing::info!(
+        show_cursor,
+        cursor_click_effect,
+        fps,
+        x,
+        y,
+        w,
+        h,
+        "录制启动参数"
+    );
     if w < 64 || h < 64 || (w as u64).saturating_mul(h as u64).saturating_mul(4) > (64 << 20) {
         return Err(GifServiceError::InvalidRegion);
     }
@@ -401,6 +417,7 @@ pub fn start_recording(
         blink_infra::gif::annotation::AnnotationState::default(),
     ));
     #[cfg(target_os = "windows")]
+    let cursor_flags = blink_infra::gif::SharedCursorFlags::new(show_cursor, cursor_click_effect);
     let source = blink_infra::gif::GdiFrameSource::with_shared_pos(
         x,
         y,
@@ -410,6 +427,8 @@ pub fn start_recording(
         Some(Arc::clone(&region_pos)),
     )
     .with_fps(fps)
+    .with_click_effect(cursor_click_effect)
+    .with_cursor_flags(cursor_flags.clone())
     .with_annotation(annotation.clone());
 
     let root = GifService::root();
@@ -420,6 +439,7 @@ pub fn start_recording(
         region: infra_gif::CaptureRegion { x, y, w, h },
         fps,
         show_cursor,
+        cursor_click_effect,
         created_at: now_ms(),
         state: "recording".into(),
         ts_ms: Vec::new(),
@@ -472,6 +492,7 @@ pub fn start_recording(
         region_w: w,
         region_h: h,
         target_fps: fps,
+        cursor_flags,
         annotation,
         annotation_updates: Arc::new(tokio::sync::Semaphore::new(1)),
         audio,
@@ -1334,6 +1355,7 @@ mod media_storage_tests {
             },
             fps: 10,
             show_cursor: false,
+            cursor_click_effect: false,
             created_at: 0,
             state: "recording".into(),
             ts_ms: vec![],

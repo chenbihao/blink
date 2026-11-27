@@ -3184,10 +3184,16 @@ pub fn show_image_editor_window(
     unpin_screenshot_overlay_geometry();
 
     let displays = crate::platform::screenshot::list_displays();
-    let display = displays
-        .iter()
-        .find(|display| display.primary)
-        .or_else(|| displays.first());
+    // pin 来源：编辑器摆到 pin 所在显示器。原固定主屏——跨 DPI 屏时图片按编辑器
+    // 所在屏的比例换算 CSS 尺寸，pin 图的视觉尺寸会随之放大/缩小（保存无损，
+    // 但编辑观感错误）；摆回来源屏后「图片像素 1:1 物理」即 pin 的原始观感。
+    let source_display = match (source_kind, source_label) {
+        ("pin", Some(label)) => pin_window_display(app, label, &displays),
+        _ => None,
+    };
+    let display = source_display
+        .or_else(|| displays.iter().find(|display| display.primary).cloned())
+        .or_else(|| displays.first().cloned());
     let meta = display
         .map(
             |display| crate::platform::screenshot::ScreenCaptureMeta {
@@ -3226,12 +3232,25 @@ pub fn show_image_editor_window(
 
     let mut overlay_dpi = 96u32;
     if let Ok(hwnd) = win.hwnd() {
+        let hwnd_raw = hwnd.0 as isize;
         let hwnd = HWND(hwnd.0 as _);
         // 0.20.4：撤销 hide_screenshot_overlay 可能设置的 DWM cloak，
         // 否则窗口 show 后在 DWM 合成器层面仍不可见（症状：窗口"打开"了但看不到画面）。
         if !created {
             apply_cloak(hwnd, false);
         }
+        // 编辑会话矩形也纳入钉扎：overlay 常驻上次矩形对应的 DPI 关联（预热预摆位
+        // 后常驻副屏 DPI），place 到单屏矩形会翻转窗口 DPI，tao 按 WM_DPICHANGED
+        // 建议矩形重算会改写单屏矩形，前端「meta 物理 wh / 视口 wh」重推 renderScale
+        // 即失配（编辑图片放大/缩小）。与截图会话同一时序约定：钉扎先于 place。
+        pin_screenshot_overlay_geometry(
+            app,
+            hwnd_raw,
+            meta.virtual_x,
+            meta.virtual_y,
+            meta.width,
+            meta.height,
+        );
         place_at_physical(
             hwnd,
             meta.virtual_x,
@@ -3239,6 +3258,7 @@ pub fn show_image_editor_window(
             meta.width,
             meta.height,
         );
+        assert_screenshot_overlay_rect(app, hwnd_raw);
         overlay_dpi = crate::platform::dpi::get_dpi_for_hwnd(hwnd);
     }
     let displays_json = build_physical_displays_json();
@@ -3291,6 +3311,26 @@ pub fn show_image_editor_window(
         tracing::debug!(created, "图片编辑窗口等待前端 Ready");
     }
     Ok(())
+}
+
+/// pin 来源编辑：取 pin 窗口中心所在显示器（找不到窗口 / 矩形 / 所属屏时返回
+/// None，调用方回退主屏）。
+fn pin_window_display(
+    app: &AppHandle,
+    label: &str,
+    displays: &[crate::platform::screenshot::DisplayGeometry],
+) -> Option<crate::platform::screenshot::DisplayGeometry> {
+    let win = app.get_webview_window(label)?;
+    let hwnd = win.hwnd().ok()?;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(HWND(hwnd.0 as _), &mut rect) }.is_err() {
+        return None;
+    }
+    let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    displays
+        .iter()
+        .find(|d| cx >= d.x && cx < d.x + d.w as i32 && cy >= d.y && cy < d.y + d.h as i32)
+        .cloned()
 }
 
 /// 构造 `__blinkScreenMeta.physicalDisplays` 字段的 JS 数组字面量。
@@ -3607,6 +3647,8 @@ pub fn hide_image_editor_window(app: &AppHandle) {
     }
     super::scroll_capture::reset_capture_input(app);
     cancel_pending_window_activation("chord-screenshot");
+    // 编辑会话结束：解除编辑期钉扎（show_image_editor_window 建立，与会话同生命周期）
+    unpin_screenshot_overlay_geometry();
     if let Some(win) = app.get_webview_window("chord-screenshot") {
         let _ = win.hide();
     }
@@ -4427,6 +4469,41 @@ pub fn mark_spare_ready(label: &str) {
     }
 }
 
+/// 预热期把截图 overlay 摆到当前虚拟桌面矩形（窗口保持隐藏）。
+///
+/// 预热建窗停在主屏（96 DPI 关联）；首次真实截图把窗口 place 成跨两屏矩形时，
+/// 窗口中心若落在混合 DPI 副屏，Windows 会首次重分类窗口 DPI（96→副屏 DPI）并
+/// 异步补发 WM_DPICHANGED——恰好落在前端首帧渲染窗口期，WebView2 渲染侧比例
+/// 切换会把已呈现的快照帧压挤变形（双屏异 DPI 用户首次截图可见，钉扎只保得住
+/// 窗口矩形保不住渲染侧）。预热期提前 place 触发这次翻转，让首次 show 复用已
+/// 稳定的 DPI 关联；预热后拓扑变化导致的迟到翻转由前端 renderScale 复查兜底。
+fn preplace_screenshot_overlay_for_dpi(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("chord-screenshot") else {
+        return;
+    };
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    let displays = crate::platform::screenshot::list_displays();
+    if displays.is_empty() {
+        return;
+    }
+    let min_x = displays.iter().map(|d| d.x).min().unwrap_or(0);
+    let min_y = displays.iter().map(|d| d.y).min().unwrap_or(0);
+    let max_right = displays.iter().map(|d| d.x + d.w as i32).max().unwrap_or(0);
+    let max_bottom = displays.iter().map(|d| d.y + d.h as i32).max().unwrap_or(0);
+    let (w, h) = ((max_right - min_x).max(0) as u32, (max_bottom - min_y).max(0) as u32);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // 钉扎必须先于 place——子类安装排在主线程队列里，须先于 place 触发的
+    // WM_DPICHANGED，拦截才能覆盖首帧（与 show 路径同一时序约定）
+    pin_screenshot_overlay_geometry(app, hwnd.0 as isize, min_x, min_y, w, h);
+    place_at_physical(HWND(hwnd.0 as _), min_x, min_y, w, h);
+    assert_screenshot_overlay_rect(app, hwnd.0 as isize);
+    tracing::debug!(x = min_x, y = min_y, w, h, "preheat: chord-screenshot DPI 预摆位（保持隐藏）");
+}
+
 /// 后台预热次级窗口：延迟创建 chord-screenshot / context-menu / voice-overlay /
 /// chord-pin / chat / settings / content-editor / sticky-manager 并立即隐藏。
 ///
@@ -4470,6 +4547,9 @@ pub fn preheat_secondary_windows(app: AppHandle) {
             Ok((_, created)) => {
                 if created {
                     tracing::debug!("preheat: chord-screenshot ✓");
+                    // 提前触发窗口 DPI 关联翻转（96→混合 DPI 副屏），避免首次真实
+                    // 截图时翻转落在前端首帧渲染窗口期（见函数注释）
+                    preplace_screenshot_overlay_for_dpi(&app);
                 } else {
                     tracing::debug!("preheat: chord-screenshot 复用已有窗口");
                 }
