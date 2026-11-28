@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 use crate::config::FileSearchConfig;
 
 use super::engine::{Lane, QueryContext, SearchAction, SearchEngine, SearchItem};
-use super::everything_runtime::{EverythingRuntime, TEST_START_BUDGET};
+use super::everything_runtime::{EverythingRuntime, RuntimeSnapshot, TEST_START_BUDGET};
 
 /// `data_source` 的解析结果（纯函数，链路单测用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +167,12 @@ impl FileEngine {
         self.user_source.refresh(true).await;
     }
 
-    pub async fn source_status(&self) -> (String, String) {
+    pub(super) async fn source_status(
+        &self,
+        user: Option<bool>,
+        managed: &RuntimeSnapshot,
+    ) -> (String, String) {
         let cfg = self.config.read().await;
-        let (_, user, _) = self.user_everything_state().await;
-        let managed = self.runtime.snapshot();
         let active = if !cfg.enabled {
             "disabled"
         } else {
@@ -184,7 +186,7 @@ impl FileEngine {
                     }
                 }
                 SourceOrder::ManagedOnly => {
-                    if managed.running && managed.index_count.is_some_and(|n| n > 0) {
+                    if managed.index_ready() {
                         "managed"
                     } else {
                         "unavailable"
@@ -193,10 +195,7 @@ impl FileEngine {
                 SourceOrder::Auto => {
                     if user == Some(true) {
                         "everything"
-                    } else if cfg.managed_everything_enabled
-                        && managed.running
-                        && managed.index_count.is_some_and(|n| n > 0)
-                    {
+                    } else if cfg.managed_everything_enabled && managed.index_ready() {
                         "managed"
                     } else {
                         "local"

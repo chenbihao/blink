@@ -176,6 +176,35 @@ pub fn run_elevated(_exe: &std::path::Path, _args: &str) -> Result<(), String> {
     Err("run_elevated 仅支持 Windows".to_string())
 }
 
+/// 查询 Blink 命名服务当前是否正在运行。缺失、不可读或过渡状态返回 None。
+#[cfg(windows)]
+pub fn managed_everything_service_running() -> Option<bool> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED,
+    };
+    use windows::core::w;
+
+    struct ServiceHandle(SC_HANDLE);
+    impl Drop for ServiceHandle {
+        fn drop(&mut self) {
+            unsafe { let _ = CloseServiceHandle(self.0); }
+        }
+    }
+
+    unsafe {
+        let manager = ServiceHandle(OpenSCManagerW(None, None, SC_MANAGER_CONNECT).ok()?);
+        let service = ServiceHandle(OpenServiceW(manager.0, w!("Everything (blink)"), SERVICE_QUERY_STATUS).ok()?);
+        let mut status = SERVICE_STATUS::default();
+        QueryServiceStatus(service.0, &mut status).ok()?;
+        match status.dwCurrentState {
+            SERVICE_RUNNING => Some(true),
+            SERVICE_STOPPED => Some(false),
+            _ => None,
+        }
+    }
+}
+
 /// 只读取 Blink 命名实例服务，拒绝接管指向其他可执行文件的同名服务。
 #[cfg(target_os = "windows")]
 pub fn managed_everything_service_installed(exe: &std::path::Path) -> Result<bool, String> {

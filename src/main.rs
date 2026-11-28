@@ -469,18 +469,12 @@ fn main() {
                     });
                 }
 
-                // 0.26.14：终止托管 Everything 实例（Child 句柄 kill——内核级
-                // 身份校验，不存在 PID 复用误杀；instance 守卫防重复）。
+                // 托管 Everything 的停止流程自行限制等待时间，让正常退出完成索引保存。
                 if let Some(ss) = _app
                     .try_state::<std::sync::Arc<crate::domain::search::SearchService>>()
                 {
                     if let Some(rt) = ss.everything_runtime() {
-                        tauri::async_runtime::block_on(async {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                rt.stop(),
-                            ).await;
-                        });
+                        tauri::async_runtime::block_on(rt.stop());
                     }
                 }
 

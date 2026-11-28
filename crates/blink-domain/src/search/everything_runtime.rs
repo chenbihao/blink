@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 /// 托管实例名（`-instance blink`）：窗口标题/进程身份/单实例守卫键。
 pub const INSTANCE_NAME: &str = "blink";
+#[cfg(windows)]
+const INSTANCE_WINDOW_CLASS: &str = "EVERYTHING_TASKBAR_NOTIFICATION_(blink)";
 /// 托管实例偏好端口：0.26.23 单端口收敛后由内部固定（不再走用户配置），
 /// 起始避让见 [`PORT_SCAN_COUNT`]；实际监听端口以运行时快照为准。
 pub const DEFAULT_MANAGED_PORT: u16 = 52819;
@@ -49,6 +51,9 @@ const SUPERVISE_INTERVAL: Duration = Duration::from_millis(500);
 pub const SEARCH_START_BUDGET: Duration = Duration::from_millis(300);
 /// 设置页「启动并测试」的等待预算。
 pub const TEST_START_BUDGET: Duration = Duration::from_secs(20);
+/// Everything 1.4 在正常退出时保存索引，给大数据库留出落盘时间。
+const GRACEFUL_STOP_BUDGET: Duration = Duration::from_secs(15);
+const FORCED_STOP_BUDGET: Duration = Duration::from_secs(2);
 /// 崩溃重启退避：1s 起、指数翻倍、上限 60s。
 const RESTART_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -72,14 +77,45 @@ pub enum StartError {
     Spawn(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IndexProbeError {
+    #[error("HTTP index probe timed out")]
+    HttpTimeout,
+    #[error("HTTP index probe could not connect")]
+    HttpConnection,
+    #[error("HTTP index probe request failed")]
+    HttpRequest,
+    #[error("HTTP index probe returned status {code}")]
+    HttpStatus { code: u16 },
+    #[error("Invalid HTTP index response")]
+    HttpResponse,
+    #[error("Everything index IPC is unavailable")]
+    IpcUnavailable,
+    #[error("Everything index IPC timed out")]
+    IpcTimeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum IndexStatus {
+    Checking,
+    Loading { seconds: u64 },
+    Empty,
+    Ready,
+    ProbeFailed { error: IndexProbeError },
+}
+
 /// 运行时状态快照（设置页展示 + data_source 链决策参考）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
     pub installed: bool,
     pub service_installed: bool,
+    pub service_running: Option<bool>,
     pub index_count: Option<u64>,
-    /// ready 的实例才算 running（启动中/等就绪显示为未运行 + lastError）。
+    pub index_status: Option<IndexStatus>,
+    /// HTTP 探测通过后标为 running，索引可用性另行判断。
     pub running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -89,6 +125,12 @@ pub struct RuntimeSnapshot {
     /// 待处理重启的退避剩余毫秒，None = 无待处理重启。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_backoff_ms: Option<u64>,
+}
+
+impl RuntimeSnapshot {
+    pub(super) fn index_ready(&self) -> bool {
+        self.running && self.index_count.is_some_and(|count| count > 0)
+    }
 }
 
 struct Running {
@@ -118,6 +160,8 @@ struct Inner {
     owner_lease: std::sync::Mutex<Option<std::fs::File>>,
     /// 仅串行化启动前的孤儿恢复，不占用 stop()/状态读取所需的 state 锁。
     start_gate: tokio::sync::Mutex<()>,
+    /// 停止期间由同一个调用等待子进程退出，防止重复停止提前开放下一次启动。
+    stop_gate: tokio::sync::Mutex<()>,
     /// 串行化 spawn 决策/状态翻转（锁内零长等待，见模块注释锁纪律）。
     state: tokio::sync::Mutex<State>,
     /// 展示快照（同步读，无 IO）。
@@ -160,6 +204,7 @@ impl EverythingRuntime {
             inner: Arc::new(Inner {
                 owner_lease: std::sync::Mutex::new(None),
                 start_gate: tokio::sync::Mutex::new(()),
+                stop_gate: tokio::sync::Mutex::new(()),
                 state: tokio::sync::Mutex::new(State {
                     instance: None,
                     run_id: 0,
@@ -170,7 +215,9 @@ impl EverythingRuntime {
                 snapshot: std::sync::RwLock::new(RuntimeSnapshot {
                     installed: managed_runtime::resolve(KIND_EVERYTHING).is_some(),
                     service_installed: false,
+                    service_running: None,
                     index_count: None,
+                    index_status: None,
                     running: false,
                     port: None,
                     version,
@@ -203,12 +250,7 @@ impl EverythingRuntime {
 
     /// 查询热路径只读内存，不读取安装目录或服务注册表。
     pub fn index_ready(&self) -> bool {
-        self.inner
-            .snapshot
-            .read()
-            .unwrap()
-            .index_count
-            .is_some_and(|n| n > 0)
+        self.inner.snapshot.read().unwrap().index_ready()
     }
 
     /// 就绪端口；未运行/未就绪返回 None。
@@ -245,7 +287,7 @@ impl EverythingRuntime {
                         drop(lease);
                         // Everything 1.4 SDK 的命名 IPC 窗口与退出命令。
                         blink_infra::platform::process::reclaim_named_window_process(
-                            &format!("EVERYTHING_TASKBAR_NOTIFICATION_({INSTANCE_NAME})"),
+                            INSTANCE_WINDOW_CLASS,
                             &exe, 40006, Duration::from_secs(2),
                         )
                     }).await.map_err(|e| StartError::Spawn(format!("旧实例恢复任务失败: {e}")))?;
@@ -253,7 +295,7 @@ impl EverythingRuntime {
                         let mut state = self.inner.state.lock().await;
                         if state.run_id == run_id {
                             state.last_error = Some(error.clone());
-                            self.publish(&state);
+                            self.publish(&state, None);
                         }
                         return Err(StartError::Spawn(error));
                     }
@@ -281,7 +323,7 @@ impl EverythingRuntime {
         let start_guard = self.inner.start_gate.lock().await;
         self.recover_orphan_locked().await?;
         // ── 锁段①：spawn 决策（无等待）─────────────────────────────────
-        let (port, my_run, was_ready) = {
+        let (port, my_run) = {
             let mut state = self.inner.state.lock().await;
             if self.inner.shutting_down.load(Ordering::Acquire) {
                 return Err(StartError::ShuttingDown);
@@ -294,7 +336,7 @@ impl EverythingRuntime {
                     return Ok(running.port);
                 }
                 // 已有实例在启动中：不重复 spawn，只参与等待就绪。
-                (running.port, state.run_id, false)
+                (running.port, state.run_id)
             } else {
                 if let Some(until) = state.backoff_until {
                     if Instant::now() < until {
@@ -304,7 +346,7 @@ impl EverythingRuntime {
                 }
                 let Some(exe) = managed_runtime::resolve(KIND_EVERYTHING) else {
                     state.last_error = Some("未安装".to_string());
-                    self.publish(&state);
+                    self.publish(&state, None);
                     return Err(StartError::NotInstalled);
                 };
                 let port = select_free_port(preferred_port).ok_or(StartError::NoFreePort {
@@ -352,40 +394,40 @@ impl EverythingRuntime {
                     ready: false,
                 });
                 state.last_error = None;
-                self.publish(&state);
+                self.publish(&state, None);
                 tracing::info!(port, exe = %exe.display(), "托管 Everything 实例已启动，等待 HTTP 就绪");
-                (port, state.run_id, false)
+                (port, state.run_id)
             }
         };
         drop(start_guard);
 
-        let _ = was_ready; // 锁段①到达此处必然 false（ready 已提前 return）
-
         // ── 无锁段：等待就绪（可被 stop 打断）───────────────────────────
         let deadline = Instant::now() + budget;
         loop {
-            if let Some(index_count) = probe_index_count(port).await {
-                // ── 锁段②：翻转 ready（首个翻转者挂监督，防重复）────────
-                let mut state = self.inner.state.lock().await;
-                if state.run_id != my_run {
-                    // 期间发生了 stop/新启动——本轮作废。
-                    return Err(StartError::NotReady("启动轮次已被取代".to_string()));
+            let probe_error = match probe_index_count(port).await {
+                Ok(index_count) => {
+                    // 首个翻转 ready 的调用者挂监督，防止重复轮询。
+                    let mut state = self.inner.state.lock().await;
+                    if state.run_id != my_run {
+                        return Err(StartError::NotReady("启动轮次已被取代".to_string()));
+                    }
+                    let Some(running) = state.instance.as_mut() else {
+                        return Err(StartError::NotReady("实例已退出".to_string()));
+                    };
+                    if !std::mem::replace(&mut running.ready, true) {
+                        let pid = running.child.id();
+                        let started_at = running.started_at;
+                        state.last_error = None;
+                        *self.inner.last_port.write().unwrap() = Some(port);
+                        self.publish(&state, Some(Ok(index_count)));
+                        drop(state);
+                        self.spawn_supervisor(my_run);
+                        self.spawn_index_monitor(my_run, port, pid, started_at, index_count);
+                    }
+                    return Ok(port);
                 }
-                let became_ready = state
-                    .instance
-                    .as_mut()
-                    .is_some_and(|r| !std::mem::replace(&mut r.ready, true));
-                if became_ready {
-                    state.last_error = None;
-                    self.inner.snapshot.write().unwrap().index_count = Some(index_count);
-                    *self.inner.last_port.write().unwrap() = Some(port);
-                    self.publish(&state);
-                    drop(state);
-                    self.spawn_supervisor(my_run);
-                    self.spawn_index_monitor(my_run, port);
-                }
-                return Ok(port);
-            }
+                Err(error) => error,
+            };
             // 子进程退出检测（短锁 try_wait）。
             {
                 let mut state = self.inner.state.lock().await;
@@ -411,8 +453,11 @@ impl EverythingRuntime {
                 // 预算耗尽：保留 child 继续初始化，下次调用再探测。
                 let mut state = self.inner.state.lock().await;
                 if state.run_id == my_run {
+                    if state.instance.as_ref().is_some_and(|running| running.ready) {
+                        return Ok(port);
+                    }
                     state.last_error = Some("等待就绪超时（后台继续初始化）".to_string());
-                    self.publish(&state);
+                    self.publish(&state, Some(Err(probe_error)));
                 }
                 return Err(StartError::NotReady(format!(
                     "等待 HTTP 就绪超时（{budget:?}）"
@@ -442,7 +487,7 @@ impl EverythingRuntime {
         state.instance = None;
         state.backoff_until = Some(Instant::now() + backoff);
         tracing::warn!(?backoff, "托管 Everything 进入崩溃退避");
-        self.publish(state);
+        self.publish(state, None);
     }
 
     /// 监督循环（轮询 try_wait，短锁；可被 stop 打断）：
@@ -505,6 +550,7 @@ impl EverythingRuntime {
     /// 立即 cancel 停止信号打断所有就绪等待/监督循环，再取锁清理（锁内零长
     /// 等待，不再排队）；收尾换新信号 token 并复位标志，允许后续重启。
     pub async fn stop(&self) {
+        let _stop = self.inner.stop_gate.lock().await;
         tracing::info!("正在停止托管 Everything 实例…");
         self.inner.suspended.store(true, Ordering::Release);
         self.inner.shutting_down.store(true, Ordering::Release);
@@ -515,71 +561,193 @@ impl EverythingRuntime {
             state.run_id += 1;
             state.backoff_until = None;
             state.last_error = None;
-            self.publish(&state);
+            self.publish(&state, None);
             running
         };
         if let Some(mut running) = running {
+            let started = Instant::now();
             let graceful = async {
-                let exe = managed_runtime::resolve(KIND_EVERYTHING).ok_or(())?;
+                let exe = managed_runtime::resolve(KIND_EVERYTHING).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "托管 Everything 程序不可用")
+                })?;
                 let mut command =
                     blink_infra::platform::no_window_tokio(tokio::process::Command::new(exe));
                 command
                     .args(["-instance", INSTANCE_NAME, "-exit"])
                     .kill_on_drop(true);
-                let status = command.status().await.map_err(|_| ())?;
+                let status = command.status().await?;
                 if !status.success() {
-                    return Err(());
+                    return Err(std::io::Error::other(format!("退出请求失败: {status}")));
                 }
-                running.child.wait().await.map_err(|_| ())?;
-                Ok::<(), ()>(())
+                running.child.wait().await
             };
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), graceful).await,
-                Ok(Ok(()))
-            ) {
-                tracing::debug!(
-                    port = running.port,
-                    "Everything 正常退出超时，按持有句柄终止"
-                );
-                let _ = running.child.kill().await;
+            let result = tokio::time::timeout(GRACEFUL_STOP_BUDGET, graceful).await;
+            match result {
+                Ok(Ok(status)) => {
+                    tracing::info!(port = running.port, %status, elapsed_ms = started.elapsed().as_millis(),
+                        "托管 Everything 实例已退出");
+                }
+                _ => {
+                    tracing::warn!(port = running.port, ?result, elapsed_ms = started.elapsed().as_millis(),
+                        "托管 Everything 正常退出未完成，按持有句柄终止");
+                    let result = tokio::time::timeout(FORCED_STOP_BUDGET, running.child.kill()).await;
+                    if !matches!(result, Ok(Ok(()))) {
+                        tracing::warn!(port = running.port, ?result, "托管 Everything 终止结果未确认");
+                    }
+                }
             }
-            tracing::info!(port = running.port, "托管 Everything 实例已停止");
         }
         *self.inner.stop_signal.write().unwrap() = CancellationToken::new();
         self.inner.shutting_down.store(false, Ordering::Release);
     }
 
-    fn spawn_index_monitor(&self, my_run: u64, port: u16) {
+    fn spawn_index_monitor(
+        &self,
+        my_run: u64,
+        port: u16,
+        pid: Option<u32>,
+        started_at: Instant,
+        initial_count: u64,
+    ) {
         let runtime = self.clone();
         tokio::spawn(async move {
             let signal = runtime.inner.stop_signal.read().unwrap().clone();
+            let mut count = Ok(initial_count);
+            let mut zero_since = Some(started_at);
+            #[cfg(windows)]
+            let mut checkpoint_started = false;
             loop {
+                let needs_ipc = count == Ok(0);
+                let seconds = if needs_ipc {
+                    zero_since.get_or_insert_with(Instant::now).elapsed().as_secs()
+                } else {
+                    0
+                };
+                let (service_running, db_loaded) = tokio::select! {
+                    _ = signal.cancelled() => return,
+                    diagnosis = read_index_diagnostics(pid, needs_ipc) => diagnosis,
+                };
+                let index_status = classify_index_status(count, db_loaded, seconds);
+                if matches!(index_status, IndexStatus::Ready | IndexStatus::Empty) {
+                    zero_since = None;
+                }
+                {
+                    let state = runtime.inner.state.lock().await;
+                    if state.run_id != my_run || state.instance.is_none() {
+                        return;
+                    }
+                    let mut snap = runtime.inner.snapshot.write().unwrap();
+                    let still_loading = matches!(snap.index_status, Some(IndexStatus::Loading { .. }))
+                        && matches!(index_status, IndexStatus::Loading { .. });
+                    if !still_loading && snap.index_status != Some(index_status) {
+                        tracing::debug!(port, ?index_status, "托管 Everything 索引状态变化");
+                    }
+                    snap.index_count = count.ok();
+                    snap.index_status = Some(index_status);
+                    snap.service_running = service_running;
+                }
+                // 为开发热重载等跳过正常退出的情况保留可复用的磁盘索引。
+                #[cfg(windows)]
+                if let Some(pid) = pid
+                    && index_status == IndexStatus::Ready
+                    && !checkpoint_started
+                {
+                    checkpoint_started = true;
+                    let signal = signal.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if signal.is_cancelled() {
+                            return;
+                        }
+                        let started = Instant::now();
+                        let result = blink_infra::platform::process::save_everything_db(
+                            INSTANCE_WINDOW_CLASS, pid,
+                        );
+                        match result {
+                            Ok(true) => tracing::info!(port, elapsed_ms = started.elapsed().as_millis(),
+                                "托管 Everything 已保存就绪索引"),
+                            _ => tracing::debug!(port, ?result, "托管 Everything 启动后保存索引未完成"),
+                        }
+                    });
+                }
                 tokio::select! {
                     _ = signal.cancelled() => return,
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                 }
-                let count = probe_index_count(port).await;
-                let state = runtime.inner.state.lock().await;
-                if state.run_id != my_run || state.instance.is_none() {
-                    return;
-                }
-                runtime.inner.snapshot.write().unwrap().index_count = count;
+                count = tokio::select! {
+                    _ = signal.cancelled() => return,
+                    count = probe_index_count(port) => count,
+                };
             }
         });
     }
 
-    fn publish(&self, state: &State) {
+    fn publish(&self, state: &State, count: Option<Result<u64, IndexProbeError>>) {
         let mut snap = self.inner.snapshot.write().unwrap();
         snap.installed = managed_runtime::resolve(KIND_EVERYTHING).is_some();
         snap.running = state.instance.as_ref().is_some_and(|r| r.ready);
         if !snap.running {
             snap.index_count = None;
+            snap.index_status = None;
+            snap.service_running = None;
+        }
+        if let Some(count) = count {
+            snap.index_count = count.ok();
+            snap.index_status = Some(classify_index_status(count, None, 0));
         }
         snap.port = state.instance.as_ref().filter(|r| r.ready).map(|r| r.port);
         snap.last_error = state.last_error.clone();
         snap.restart_backoff_ms = state
             .backoff_until
             .map(|until| until.saturating_duration_since(Instant::now()).as_millis() as u64);
+    }
+}
+
+async fn read_index_diagnostics(
+    pid: Option<u32>,
+    needs_ipc: bool,
+) -> (Option<bool>, Option<Result<bool, IndexProbeError>>) {
+    #[cfg(windows)]
+    {
+        use blink_infra::platform::process::{EverythingIpcError, everything_db_loaded};
+
+        tokio::task::spawn_blocking(move || {
+            let service_running = blink_infra::platform::shell::managed_everything_service_running();
+            let db_loaded = needs_ipc.then(|| {
+                let pid = pid.ok_or(IndexProbeError::IpcUnavailable)?;
+                everything_db_loaded(INSTANCE_WINDOW_CLASS, pid).map_err(|error| match error {
+                    EverythingIpcError::Unavailable => IndexProbeError::IpcUnavailable,
+                    EverythingIpcError::Timeout => IndexProbeError::IpcTimeout,
+                })
+            });
+            (service_running, db_loaded)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "托管 Everything 诊断任务未完成");
+            (None, needs_ipc.then_some(Err(IndexProbeError::IpcUnavailable)))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        (None, needs_ipc.then_some(Err(IndexProbeError::IpcUnavailable)))
+    }
+}
+
+fn classify_index_status(
+    count: Result<u64, IndexProbeError>,
+    db_loaded: Option<Result<bool, IndexProbeError>>,
+    seconds: u64,
+) -> IndexStatus {
+    match count {
+        Ok(0) => match db_loaded {
+            Some(Ok(true)) => IndexStatus::Empty,
+            Some(Ok(false)) => IndexStatus::Loading { seconds },
+            Some(Err(error)) => IndexStatus::ProbeFailed { error },
+            None => IndexStatus::Checking,
+        },
+        Ok(_) => IndexStatus::Ready,
+        Err(error) => IndexStatus::ProbeFailed { error },
     }
 }
 
@@ -601,17 +769,43 @@ pub fn select_free_port(base: u16) -> Option<u16> {
 }
 
 /// 校验真实 JSON 协议，同时获得索引条数。
-pub async fn probe_index_count(port: u16) -> Option<u64> {
+async fn probe_index_count(port: u16) -> Result<u64, IndexProbeError> {
     static CLIENT: std::sync::LazyLock<reqwest::Client> =
         std::sync::LazyLock::new(super::file_source::http_client);
     let url = format!("http://127.0.0.1:{port}/?search=&json=1&count=0");
-    let response = CLIENT.get(url).send().await.ok()?;
+    let response = CLIENT.get(url).send().await.map_err(|error| {
+        if error.is_timeout() {
+            IndexProbeError::HttpTimeout
+        } else if error.is_connect() {
+            IndexProbeError::HttpConnection
+        } else {
+            IndexProbeError::HttpRequest
+        }
+    })?;
     if !response.status().is_success() {
-        return None;
+        return Err(IndexProbeError::HttpStatus {
+            code: response.status().as_u16(),
+        });
     }
-    let value = response.json::<serde_json::Value>().await.ok()?;
-    value["results"].is_array().then_some(())?;
-    value["totalResults"].as_u64()
+    let value = response.json::<serde_json::Value>().await.map_err(|error| {
+        if error.is_timeout() {
+            IndexProbeError::HttpTimeout
+        } else if error.is_decode() {
+            IndexProbeError::HttpResponse
+        } else {
+            IndexProbeError::HttpRequest
+        }
+    })?;
+    index_count_from_response(&value)
+}
+
+fn index_count_from_response(value: &serde_json::Value) -> Result<u64, IndexProbeError> {
+    if !value["results"].is_array() {
+        return Err(IndexProbeError::HttpResponse);
+    }
+    value["totalResults"]
+        .as_u64()
+        .ok_or(IndexProbeError::HttpResponse)
 }
 
 /// 生成/覆写专属 ini（artifact 目录内，`-config` 显式指向）。
@@ -676,6 +870,43 @@ fn merge_instance_ini(existing: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_loading_empty_and_unreachable_indexes() {
+        assert_eq!(classify_index_status(Ok(0), None, 0), IndexStatus::Checking);
+        assert_eq!(
+            classify_index_status(Ok(0), Some(Ok(false)), 45),
+            IndexStatus::Loading { seconds: 45 }
+        );
+        assert_eq!(classify_index_status(Ok(0), Some(Ok(true)), 45), IndexStatus::Empty);
+        assert_eq!(classify_index_status(Ok(10), None, 0), IndexStatus::Ready);
+
+        for error in [IndexProbeError::IpcUnavailable, IndexProbeError::IpcTimeout] {
+            assert_eq!(
+                classify_index_status(Ok(0), Some(Err(error)), 0),
+                IndexStatus::ProbeFailed { error }
+            );
+        }
+        let error = IndexProbeError::HttpStatus { code: 503 };
+        assert_eq!(classify_index_status(Err(error), None, 0), IndexStatus::ProbeFailed { error });
+        assert_eq!(
+            serde_json::to_value(IndexStatus::ProbeFailed { error }).unwrap(),
+            serde_json::json!({"state": "probe_failed", "error": {"kind": "http_status", "code": 503}})
+        );
+    }
+
+    #[test]
+    fn distinguishes_zero_results_from_an_invalid_http_response() {
+        let valid = serde_json::json!({"totalResults": 0, "results": []});
+        assert_eq!(index_count_from_response(&valid), Ok(0));
+        for invalid in [
+            serde_json::json!({"results": []}),
+            serde_json::json!({"totalResults": 0}),
+            serde_json::json!({"totalResults": "0", "results": []}),
+        ] {
+            assert_eq!(index_count_from_response(&invalid), Err(IndexProbeError::HttpResponse));
+        }
+    }
 
     #[test]
     fn shared_handles_have_one_lifecycle_owner() {

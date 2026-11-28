@@ -105,7 +105,7 @@ struct ResultsPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSearchStatus {
-    /// 托管实例快照（installed/running/port/version/lastError/restartBackoffMs）。
+    /// 托管实例的 HTTP、索引和索引服务状态。
     #[serde(flatten)]
     pub managed: super::everything_runtime::RuntimeSnapshot,
     /// 用户 Everything 的 HTTP 端口（当前配置）。
@@ -666,9 +666,10 @@ impl SearchService {
             e.as_any().downcast_ref::<super::file_engine::FileEngine>()
         })?;
         let (port, available, probing) = engine.user_everything_state().await;
-        let (data_source, active_source) = engine.source_status().await;
+        let managed = engine.everything_runtime().snapshot();
+        let (data_source, active_source) = engine.source_status(available, &managed).await;
         Some(FileSearchStatus {
-            managed: engine.everything_runtime().snapshot(),
+            managed,
             user_port: port,
             user_available: available,
             user_probing: probing,

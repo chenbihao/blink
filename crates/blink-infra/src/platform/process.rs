@@ -25,6 +25,78 @@
 
 use std::path::Path;
 
+#[cfg(windows)]
+fn named_window(class_name: &str) -> Option<(windows::Win32::Foundation::HWND, u32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    use windows::core::PCWSTR;
+
+    let class: Vec<u16> = class_name.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let window = FindWindowW(PCWSTR(class.as_ptr()), None).ok()?;
+        let mut pid = 0;
+        (GetWindowThreadProcessId(window, Some(&mut pid)) != 0).then_some((window, pid))
+    }
+}
+
+/// 查询 Everything 1.4.1 的数据库加载状态。只读取本次启动持有的子进程窗口。
+#[cfg(windows)]
+pub fn everything_db_loaded(class_name: &str, expected_pid: u32) -> Result<bool, EverythingIpcError> {
+    const EVERYTHING_IPC_IS_DB_LOADED: usize = 401;
+    send_everything_ipc(class_name, expected_pid, EVERYTHING_IPC_IS_DB_LOADED, 350)
+}
+
+/// 请求已就绪的 Everything 1.4 实例将当前索引写入自己的数据库。
+#[cfg(windows)]
+pub fn save_everything_db(class_name: &str, expected_pid: u32) -> Result<bool, EverythingIpcError> {
+    const EVERYTHING_IPC_SAVE_DB: usize = 407;
+    send_everything_ipc(class_name, expected_pid, EVERYTHING_IPC_SAVE_DB, 10_000)
+}
+
+#[cfg(windows)]
+fn send_everything_ipc(
+    class_name: &str,
+    expected_pid: u32,
+    command: usize,
+    timeout_ms: u32,
+) -> Result<bool, EverythingIpcError> {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, ERROR_TIMEOUT, LPARAM, SetLastError, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_USER,
+    };
+
+    let (window, _) = named_window(class_name)
+        .filter(|&(_, pid)| pid == expected_pid)
+        .ok_or(EverythingIpcError::Unavailable)?;
+    let mut result = 0;
+    let sent = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        SendMessageTimeoutW(
+            window,
+            WM_USER,
+            WPARAM(command),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            timeout_ms,
+            Some(&mut result),
+        )
+    };
+    if sent.0 != 0 {
+        return Ok(result != 0);
+    }
+    if windows::core::Error::from_thread().code() == ERROR_TIMEOUT.to_hresult() {
+        Err(EverythingIpcError::Timeout)
+    } else {
+        Err(EverythingIpcError::Unavailable)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum EverythingIpcError {
+    Unavailable,
+    Timeout,
+}
+
 /// 回收已验证的命名窗口进程。只按窗口类定位，核对同一进程句柄的可执行文件后
 /// 请求正常退出；超时才按该句柄终止，不按端口/PID 猜测所有权。须在 blocking 线程调用。
 #[cfg(windows)]
@@ -39,17 +111,14 @@ pub fn reclaim_named_window_process(
         GetExitCodeProcess, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND};
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_COMMAND};
+    use windows::core::PWSTR;
     struct Handle(HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
     }
-    let class: Vec<u16> = class_name.encode_utf16().chain(Some(0)).collect();
+    let Some((window, pid)) = named_window(class_name) else { return Ok(false); };
     unsafe {
-        let Ok(window) = FindWindowW(PCWSTR(class.as_ptr()), None) else { return Ok(false); };
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
         let process = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid)
             .map_err(|e| format!("命名实例进程无法验证 ({pid}): {e}"))?);
         let mut path = [0u16; 32768];

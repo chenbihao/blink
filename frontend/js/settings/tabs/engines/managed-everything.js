@@ -11,7 +11,7 @@
  */
 
 import {confirmDialog, invoke, listen, messageDialog} from "../../../shared/tauri.js";
-import {t} from "../../../i18n/index.js";
+import {getLang, t} from "../../../i18n/index.js";
 import {EVENTS} from "../../../shared/event-names.js";
 import {formatBytes, progressPercent} from "../../../shared/download-progress.js";
 import {renderIcon} from "../../../shared/icon.js";
@@ -88,11 +88,33 @@ function setTransientBadge(textKey, className) {
     statusEl.textContent = t(textKey);
 }
 
-/**
- * 渲染统一状态 payload（engines.js renderFileSearchStatus 尾部调用）。
- * payload 形状：{ userAvailable, installed, running, port, version, lastError,
- * indexCount, serviceInstalled, ... }（托管快照经 #[serde(flatten)] 平铺）。
- */
+function indexDetail(r) {
+    const status = r?.indexStatus;
+    let message;
+    switch (status?.state) {
+        case "ready":
+            return t("engine.managed.index_ready", {count: r.indexCount.toLocaleString(getLang())});
+        case "checking":
+            message = t("engine.managed.index_checking");
+            break;
+        case "loading":
+            message = t("engine.managed.index_loading", {seconds: status.seconds});
+            break;
+        case "empty":
+            message = t("engine.managed.index_empty");
+            break;
+        case "probe_failed": {
+            const error = t(`engine.managed.index_error.${status.error.kind}`, {code: status.error.code});
+            message = t("engine.managed.index_probe_failed", {error});
+            break;
+        }
+        default:
+            return r?.lastError || t("engine.managed.connection_auto");
+    }
+    return r.activeSource === "local" ? `${message} ${t("engine.managed.index_local_fallback")}` : message;
+}
+
+/** 渲染文件搜索和托管实例的统一状态。 */
 export function renderManagedEverything(st) {
     lastStatus = st;
     const r = st;
@@ -116,14 +138,18 @@ export function renderManagedEverything(st) {
         }
         const detail = document.getElementById("managed-everything-detail");
         if (detail) {
-            detail.textContent = r?.running
-                ? t(r.indexCount > 0 ? "engine.managed.index_ready" : "engine.managed.index_empty", {count: r.indexCount ?? 0})
-                : (r?.lastError || t("engine.managed.connection_auto"));
+            detail.textContent = indexDetail(r);
         }
         const service = document.getElementById("managed-everything-service-status");
         if (service) {
-            service.textContent = t(r?.serviceInstalled ? "engine.managed.service_ready" : "engine.managed.service_missing");
-            service.className = "status-badge " + (r?.serviceInstalled ? "status-available" : "status-unknown");
+            let state = "missing";
+            let appearance = "unknown";
+            if (r?.serviceInstalled) {
+                state = r.serviceRunning === true ? "running" : r.serviceRunning === false ? "stopped" : "ready";
+                appearance = r.serviceRunning === false ? "unavailable" : "available";
+            }
+            service.textContent = t(`engine.managed.service_${state}`);
+            service.className = `status-badge status-${appearance}`;
         }
         const uninstallBtn = document.getElementById("managed-everything-uninstall");
         if (uninstallBtn) uninstallBtn.hidden = !r?.installed;
