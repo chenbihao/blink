@@ -89,6 +89,11 @@ export function renderRecordingUi() {
     }
     const fps = $('gif-prep-fps');
     if (fps) { fps.disabled = !state.preparing; if(state.active) fps.value=String(state.targetFps); syncRecordingSelect('gif-prep-fps'); }
+    const cursor = $('gif-prep-cursor');
+    if (cursor) {
+        cursor.disabled = state.busy || !(state.preparing || state.active);
+        syncRecordingSelect('gif-prep-cursor');
+    }
     if (!state.active && $('gif-rec-time')) $('gif-rec-time').textContent='00:00';
     const storage = state.storage || {};
     const status = $('gif-recording-status');

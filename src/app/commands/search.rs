@@ -77,20 +77,27 @@ pub async fn search_apps(
     seq: u64,
     app: tauri::AppHandle,
 ) -> crate::domain::search::SearchResponse {
-    tracing::debug!(%query, seq, "search_apps: 收到搜索请求");
+    tracing::debug!(
+        seq,
+        query_len = query.chars().count(),
+        "search_apps: 收到搜索请求"
+    );
     let service = app.state::<std::sync::Arc<crate::domain::search::SearchService>>();
     let results = service.search(&query, seq).await;
     tracing::debug!(
         count = results.entries.len(),
-        has_suggestion = results.suggestion.as_ref().is_some_and(|s| s.primary.is_some()),
-        %query,
+        has_suggestion = results
+            .suggestion
+            .as_ref()
+            .is_some_and(|s| s.primary.is_some()),
+        seq,
         "search_apps: 返回结果"
     );
     for (i, item) in results.entries.iter().enumerate() {
         let detail = item.score_detail.as_deref().unwrap_or("");
-        // 0.29.4：逐条结果从 trace 提到 debug——排序链路（fuzzy/归一化/历史/来源档）
-        // 是主流程的核心分支决策，设置页调到 debug 即可看完整排序依据，无需进 trace。
+        // 结果标题和路径可能携带剪贴板内容，只记录排序元数据。
         tracing::debug!(
+            seq,
             index = i,
             score = if detail.is_empty() {
                 format!("{:.4}", item.score)
@@ -98,22 +105,20 @@ pub async fn search_apps(
                 format!("{:.4} ({})", item.score, detail)
             },
             source = %item.source,
-            name = %item.name,
-            lnk_path = %item.lnk_path,
             "搜索结果项"
         );
     }
     if let Some(set) = &results.suggestion
-        && let Some(sug) = &set.primary {
-            tracing::debug!(
-                id = %sug.id,
-                kind = ?sug.kind,
-                rank_score = sug.rank_score,
-                display = %sug.display,
-                revision = set.revision,
-                "suggestion"
-            );
-        }
+        && let Some(sug) = &set.primary
+    {
+        tracing::debug!(
+            id = %sug.id,
+            kind = ?sug.kind,
+            rank_score = sug.rank_score,
+            revision = set.revision,
+            "suggestion"
+        );
+    }
     results
 }
 

@@ -45,6 +45,14 @@ impl ConfigStore {
         pool: &SqlitePool,
         update: impl Fn(&mut T) -> Result<(), String>,
     ) -> Result<T, String> {
+        Self::try_update(pool, update).await
+    }
+
+    /// 同一原子分片更新，允许调用方区分业务校验与存储错误。
+    pub async fn try_update<T: ConfigKey, E: From<String>>(
+        pool: &SqlitePool,
+        update: impl Fn(&mut T) -> Result<(), E>,
+    ) -> Result<T, E> {
         for _ in 0..16 {
             let previous = blink_infra::data::config::config_value(pool, T::KEY)
                 .await
@@ -80,10 +88,7 @@ impl ConfigStore {
                 return Ok(current);
             }
         }
-        Err(format!(
-            "config_conflict: 配置 {} 已变化，请重新读取后重试",
-            T::KEY
-        ))
+        Err(format!("config_conflict: 配置 {} 已变化，请重新读取后重试", T::KEY).into())
     }
 
     /// 读取配置分片。不存在或解析失败返回 `T::default()`。

@@ -14,7 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{
@@ -22,9 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetObjectW, HBITMAP, HGDIOBJ,
     ReleaseDC, SelectObject,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
     GetSystemMetrics, HCURSOR, HICON, ICONINFO, SM_CXCURSOR, SM_CYCURSOR,
@@ -51,35 +50,43 @@ struct RenderedCursor {
 pub type SharedRegionPos = std::sync::Arc<std::sync::Mutex<(i32, i32)>>;
 
 /// 录制中热更新的鼠标显示开关（show_cursor / click_effect）。
-/// bin 侧 `ActiveRecording` 与 `GdiFrameSource`（含 fps>30 预读的内层源）持同一
-/// Arc：`gif_cursor_control` 改这里，采集线程每帧读取（SharedRegionPos 同模式）。
+/// 采集线程每帧读取同一个原子快照，避免同时变更两个开关时读到混合模式。
 #[derive(Clone, Default)]
-pub struct SharedCursorFlags {
-    show_cursor: Arc<AtomicBool>,
-    click_effect: Arc<AtomicBool>,
-}
+pub struct SharedCursorFlags(Arc<AtomicU8>);
 
 impl SharedCursorFlags {
     pub fn new(show_cursor: bool, click_effect: bool) -> Self {
-        Self {
-            show_cursor: Arc::new(AtomicBool::new(show_cursor)),
-            click_effect: Arc::new(AtomicBool::new(click_effect)),
-        }
+        let flags = Self::default();
+        flags.set(show_cursor, click_effect);
+        flags
     }
     pub fn get(&self) -> (bool, bool) {
-        (
-            self.show_cursor.load(Ordering::SeqCst),
-            self.click_effect.load(Ordering::SeqCst),
-        )
+        let flags = self.0.load(Ordering::Relaxed);
+        (flags & 1 != 0, flags & 2 != 0)
     }
     pub fn set(&self, show_cursor: bool, click_effect: bool) {
-        self.show_cursor.store(show_cursor, Ordering::SeqCst);
-        self.click_effect.store(click_effect, Ordering::SeqCst);
+        self.0.store(
+            u8::from(show_cursor) | (u8::from(click_effect) << 1),
+            Ordering::Relaxed,
+        );
     }
 }
 
 /// GDI + 光标帧源。
 pub struct GdiFrameSource {
+    desktop: DesktopCapture,
+    /// 光标缓存和按下沿都只由按序消费帧的线程维护。
+    cursor_cache: HashMap<isize, RenderedCursor>,
+    cursor_fail_logged: HashSet<isize>,
+    click_effects: ClickEffects,
+    ahead: Option<super::capture_ahead::ReadAhead<DesktopFrame>>,
+    fps: u32,
+    clock: Option<(Instant, u64)>,
+    frame_stamp: Option<u64>,
+}
+
+#[derive(Clone)]
+struct DesktopCapture {
     /// 共享区域位置（None = 固定区域，兼容测试/基准）。
     pos: Option<SharedRegionPos>,
     annotation: Option<super::annotation::SharedAnnotation>,
@@ -92,19 +99,57 @@ pub struct GdiFrameSource {
     click_effect: bool,
     /// 录制中热更新开关（Some 时为运行期唯一真源，show_cursor/click_effect 仅初始值）。
     cursor_flags: Option<SharedCursorFlags>,
-    /// HCURSOR → 渲染缓存（自定义光标句柄变化自动 miss 重渲染）。
-    /// 只缓存成功渲染；失败不缓存、逐帧重试（失败可能瞬时可自愈）。
-    cursor_cache: HashMap<isize, RenderedCursor>,
-    /// 渲染失败已打日志的句柄（每句柄一次，防逐帧刷屏）。
-    cursor_fail_logged: HashSet<isize>,
-    /// 鼠标键上帧按下状态（按下沿检测）。
-    mouse_down: [bool; 2],
-    /// 活跃点击光效（起始时刻 + 帧内坐标）。
-    clicks: Vec<(std::time::Instant, i32, i32)>,
-    ahead: Option<super::capture_ahead::ReadAhead>,
-    fps: u32,
-    clock: Option<(std::time::Instant, u64)>,
-    frame_stamp: Option<u64>,
+}
+
+struct DesktopFrame {
+    pixels: Vec<u8>,
+    origin: (i32, i32),
+    cursor: Option<(isize, POINT)>,
+    buttons: [bool; 2],
+    show_cursor: bool,
+    click_effect: bool,
+}
+
+impl DesktopCapture {
+    fn capture(&self) -> Result<DesktopFrame, String> {
+        let origin = self
+            .pos
+            .as_ref()
+            .map(|pos| *pos.lock().unwrap_or_else(|e| e.into_inner()))
+            .unwrap_or((self.fixed_x, self.fixed_y));
+        let (show_cursor, click_effect) = self
+            .cursor_flags
+            .as_ref()
+            .map(SharedCursorFlags::get)
+            .unwrap_or((self.show_cursor, self.click_effect));
+        let buttons = mouse_buttons();
+        let cursor = if show_cursor || click_effect {
+            peek_cursor()
+        } else {
+            None
+        };
+        let mut pixels = crate::platform::screenshot::capture_region_continuous(
+            origin.0, origin.1, self.w, self.h,
+        )?;
+        let annotation = self.annotation.as_ref().and_then(|state| {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .frame
+                .clone()
+        });
+        if let Some(annotation) = annotation {
+            annotation.blend_bgra(&mut pixels, self.w, self.h);
+        }
+        Ok(DesktopFrame {
+            pixels,
+            origin,
+            cursor,
+            buttons,
+            show_cursor,
+            click_effect,
+        })
+    }
 }
 
 impl GdiFrameSource {
@@ -113,7 +158,7 @@ impl GdiFrameSource {
     }
 
     pub fn with_annotation(mut self, annotation: super::annotation::SharedAnnotation) -> Self {
-        self.annotation = Some(annotation);
+        self.desktop.annotation = Some(annotation);
         self
     }
 
@@ -124,25 +169,18 @@ impl GdiFrameSource {
 
     /// 点击光效（增强模式）：录制画面上左/右键按下沿渲染淡出光效。
     pub fn with_click_effect(mut self, enabled: bool) -> Self {
-        self.click_effect = enabled;
+        self.desktop.click_effect = enabled;
         self
     }
 
     /// 录制中热更新版本：flags 为运行期唯一真源（同步初始值，capture 每帧读取）。
     pub fn with_cursor_flags(mut self, flags: SharedCursorFlags) -> Self {
-        flags.set(self.show_cursor, self.click_effect);
-        self.cursor_flags = Some(flags);
+        flags.set(self.desktop.show_cursor, self.desktop.click_effect);
+        self.desktop.cursor_flags = Some(flags);
         self
     }
 
-    /// 运行期鼠标显示开关：flags 存在时以 flags 为准，否则用构造时的固定值。
-    fn cursor_options(&self) -> (bool, bool) {
-        match &self.cursor_flags {
-            Some(f) => f.get(),
-            None => (self.show_cursor, self.click_effect),
-        }
-    }
-    pub fn resume_at(&mut self, anchor: std::time::Instant, offset: u64) {
+    pub fn resume_at(&mut self, anchor: Instant, offset: u64) {
         self.ahead.take();
         self.clock = Some((anchor, offset));
         self.frame_stamp = None;
@@ -163,129 +201,67 @@ impl GdiFrameSource {
             }
         }
         Self {
-            pos,
-            annotation: None,
-            fixed_x: x,
-            fixed_y: y,
-            w,
-            h,
-            show_cursor,
-            click_effect: false,
-            cursor_flags: None,
+            desktop: DesktopCapture {
+                pos,
+                annotation: None,
+                fixed_x: x,
+                fixed_y: y,
+                w,
+                h,
+                show_cursor,
+                click_effect: false,
+                cursor_flags: None,
+            },
             cursor_cache: HashMap::new(),
             cursor_fail_logged: HashSet::new(),
-            mouse_down: [false; 2],
-            clicks: Vec::new(),
+            click_effects: ClickEffects {
+                previous_buttons: Some([false; 2]),
+                ..Default::default()
+            },
             ahead: None,
             fps: 0,
             clock: None,
             frame_stamp: None,
         }
     }
-
-    /// 增强模式：每帧检测左/右键按下沿并渲染扩散波纹。`enabled` 关闭时仍维护
-    /// 按下沿状态（中途重开后旧沿不误触发），只是不渲染且清空活跃波纹。
-    fn blend_click_effects(
-        &mut self,
-        frame: &mut [u8],
-        frame_w: u32,
-        frame_h: u32,
-        region_x: i32,
-        region_y: i32,
-        enabled: bool,
-    ) {
-        // GetAsyncKeyState 任意线程可调；高位 = 当前物理按下。全仓无其他鼠标
-        // VK 轮询（键盘修饰键才用），按下沿检测不会被污染。
-        let down = [
-            unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0,
-            unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } < 0,
-        ];
-        let cursor = peek_cursor().map(|(_, pos)| (pos.x - region_x, pos.y - region_y));
-        update_click_events(down, &mut self.mouse_down, cursor, &mut self.clicks);
-        if !enabled {
-            self.clicks.clear();
-            return;
-        }
-        if self.clicks.is_empty() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        self.clicks.retain(|(t, _, _)| {
-            (now.duration_since(*t).as_millis() as u128) < u128::from(CLICK_EFFECT_MS)
-        });
-        for (t, cx, cy) in &self.clicks {
-            let age = now.duration_since(*t).as_millis() as f32 / CLICK_EFFECT_MS as f32;
-            blend_click_wave(frame, frame_w, frame_h, *cx, *cy, age);
-        }
-    }
 }
 
 impl FrameSource for GdiFrameSource {
     fn capture(&mut self) -> Result<Vec<u8>, String> {
-        if self.fps > 30 {
+        let (mut frame, started) = if self.fps > 30 {
             if self.ahead.is_none() {
-                let (x, y, w, h, cursor, click_effect, pos, flags) = (
-                    self.fixed_x,
-                    self.fixed_y,
-                    self.w,
-                    self.h,
-                    self.show_cursor,
-                    self.click_effect,
-                    self.pos.clone(),
-                    self.cursor_flags.clone(),
-                );
-                let annotation = self.annotation.clone();
-                let factory = std::sync::Arc::new(move || {
-                    let mut source =
-                        GdiFrameSource::new(x, y, w, h, cursor).with_click_effect(click_effect);
-                    source.pos = pos.clone();
-                    source.annotation = annotation.clone();
-                    source.cursor_flags = flags.clone();
-                    Box::new(source) as Box<dyn FrameSource>
-                });
-                let (anchor, offset) = self.clock.unwrap_or((std::time::Instant::now(), 0));
+                let desktop = self.desktop.clone();
+                let (anchor, offset) = self.clock.unwrap_or_else(|| (Instant::now(), 0));
                 self.ahead = Some(super::capture_ahead::ReadAhead::new(
-                    factory, self.fps, anchor, offset,
+                    move || desktop.capture(),
+                    self.fps,
+                    anchor,
+                    offset,
                 )?);
             }
-            let frame = self.ahead.as_mut().unwrap().capture()?;
-            self.frame_stamp = Some(frame.at_ms);
-            return Ok(frame.pixels);
-        }
-        // 有共享位置时每帧读取（拖动中热更新）；否则用构造时的固定值。
-        let (x, y) = match &self.pos {
-            Some(p) => p.lock().map(|g| *g).unwrap_or((0, 0)),
-            None => (self.fixed_x, self.fixed_y),
+            let captured = self.ahead.as_mut().unwrap().capture()?;
+            self.frame_stamp = Some(captured.at_ms);
+            (captured.frame, captured.started)
+        } else {
+            let started = Instant::now();
+            (self.desktop.capture()?, started)
         };
-        let mut frame =
-            crate::platform::screenshot::capture_region_continuous(x, y, self.w, self.h)?;
-        let annotation = self.annotation.as_ref().and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .frame
-                .clone()
-        });
-        if let Some(annotation) = annotation {
-            annotation.blend_bgra(&mut frame, self.w, self.h);
-        }
-        let (show_cursor, click_effect) = self.cursor_options();
-        if show_cursor
-            && blend_current_cursor(
-                &mut frame,
-                self.w,
-                self.h,
-                x,
-                y,
+        if frame.show_cursor
+            && let Some(cursor) = frame.cursor
+        {
+            blend_captured_cursor(
+                &mut frame.pixels,
+                self.desktop.w,
+                self.desktop.h,
+                frame.origin,
+                cursor,
                 &mut self.cursor_cache,
                 &mut self.cursor_fail_logged,
-            )
-        {
-            // 已原地叠加
+            );
         }
-        // 无条件调用：即使光效关闭也维护按下沿状态，避免中途重开后旧沿误触发
-        self.blend_click_effects(&mut frame, self.w, self.h, x, y, click_effect);
-        Ok(frame)
+        self.click_effects
+            .update_and_blend(&mut frame, self.desktop.w, self.desktop.h, started);
+        Ok(frame.pixels)
     }
 
     fn timestamp_ms(&self, fallback: u64) -> u64 {
@@ -298,26 +274,24 @@ impl FrameSource for GdiFrameSource {
     }
     fn pause(&mut self, _: u64) {
         self.ahead.take();
+        self.click_effects = ClickEffects::default();
     }
 
     fn frame_bytes(&self) -> usize {
-        (self.w as usize) * (self.h as usize) * 4
+        (self.desktop.w as usize) * (self.desktop.h as usize) * 4
     }
 }
 
-/// 取当前光标并叠加进帧；光标隐藏/病态时不动帧。返回是否叠加。
-fn blend_current_cursor(
+/// 把采集时记录的光标叠加进该帧。
+fn blend_captured_cursor(
     frame: &mut [u8],
     frame_w: u32,
     frame_h: u32,
-    region_x: i32,
-    region_y: i32,
+    region: (i32, i32),
+    (handle, pos): (isize, POINT),
     cache: &mut HashMap<isize, RenderedCursor>,
     fail_logged: &mut HashSet<isize>,
 ) -> bool {
-    let Some((handle, pos)) = peek_cursor() else {
-        return false;
-    };
     if !cache.contains_key(&handle) {
         match render_cursor(handle) {
             Some(c) => {
@@ -346,10 +320,18 @@ fn blend_current_cursor(
     let Some(c) = cache.get(&handle) else {
         return false;
     };
-    let origin_x = pos.x - c.hot_x - region_x;
-    let origin_y = pos.y - c.hot_y - region_y;
+    let origin_x = pos.x - c.hot_x - region.0;
+    let origin_y = pos.y - c.hot_y - region.1;
     blend(&mut frame[..], frame_w, frame_h, c, origin_x, origin_y);
     true
+}
+
+fn mouse_buttons() -> [bool; 2] {
+    // GetAsyncKeyState 的高位为当前物理按下状态。
+    [
+        unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0,
+        unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } < 0,
+    ]
 }
 
 /// `GetCursorInfo`：显示中返回 (HCURSOR, 虚拟屏幕坐标)。
@@ -360,13 +342,10 @@ fn peek_cursor() -> Option<(isize, POINT)> {
     };
     // SAFETY: ci 已按 cbSize 初始化，指针来自栈对象
     if !unsafe { GetCursorInfo(&mut ci) }.is_ok() {
-        tracing::warn!("光标合成：GetCursorInfo 失败，本帧无光标");
+        tracing::trace!("光标合成：GetCursorInfo 失败，本帧无光标");
         return None;
     }
     if (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
-        // 系统置光标隐藏（触摸/笔交互、特定应用 SetCursor(None)、全屏视频等）——
-        // 「个别帧鼠标不见」的直接嫌疑路径，此前静默，落日志取证
-        tracing::warn!("光标合成：系统置光标隐藏（CURSOR_SHOWING 未置），本帧无光标");
         return None;
     }
     Some((ci.hCursor.0 as isize, ci.ptScreenPos))
@@ -589,22 +568,54 @@ fn click_wave_params(progress: f32) -> (f32, u8, u8) {
     (radius, ring_a, core_a)
 }
 
-/// 左/右键按下沿检测：本帧 down 且上帧 up → 记录一次点击（光标未知则放弃，
-/// 等待下一次边沿）。持有不放、松开、同帧双键各只产生应有的条目。
-fn update_click_events(
-    down: [bool; 2],
-    prev: &mut [bool; 2],
-    cursor: Option<(i32, i32)>,
-    clicks: &mut Vec<(std::time::Instant, i32, i32)>,
-) {
-    for i in 0..2 {
-        if down[i] && !prev[i] {
-            if let Some((x, y)) = cursor {
-                clicks.push((std::time::Instant::now(), x, y));
+#[derive(Default)]
+struct ClickEffects {
+    previous_buttons: Option<[bool; 2]>,
+    last_sample_at: Option<Instant>,
+    /// 波纹中心使用屏幕坐标，移动录制区域时仍指向原点击位置。
+    waves: Vec<(Instant, POINT)>,
+}
+
+impl ClickEffects {
+    fn update_and_blend(&mut self, frame: &mut DesktopFrame, w: u32, h: u32, sampled_at: Instant) {
+        // 两个采集线程偶尔会倒序开始采样。过期观测不能覆盖较新的按键状态。
+        let at = if let Some(last) = self.last_sample_at
+            && sampled_at < last
+        {
+            last
+        } else {
+            self.last_sample_at = Some(sampled_at);
+            let previous = self.previous_buttons.replace(frame.buttons);
+            if !frame.click_effect {
+                self.waves.clear();
+            } else if let (Some(previous), Some((_, pos))) = (previous, frame.cursor) {
+                for (down, was_down) in frame.buttons.into_iter().zip(previous) {
+                    if down && !was_down {
+                        self.waves.push((sampled_at, pos));
+                    }
+                }
             }
+            sampled_at
+        };
+        if !frame.click_effect {
+            return;
+        }
+        self.waves.retain(|(start, _)| {
+            at.duration_since(*start) < Duration::from_millis(CLICK_EFFECT_MS)
+        });
+        for (start, pos) in &self.waves {
+            let progress =
+                at.duration_since(*start).as_secs_f32() * 1000.0 / CLICK_EFFECT_MS as f32;
+            blend_click_wave(
+                &mut frame.pixels,
+                w,
+                h,
+                pos.x - frame.origin.0,
+                pos.y - frame.origin.1,
+                progress,
+            );
         }
     }
-    *prev = down;
 }
 
 /// 单次点击波纹：从中心扩散的软边圆环 + 快速淡出的中心小点，越界自动裁剪。
@@ -826,20 +837,55 @@ mod tests {
     }
 
     #[test]
-    fn click_edge_detection_records_press_edges_only() {
-        let mut prev = [false, false];
-        let mut clicks = Vec::new();
-        update_click_events([true, false], &mut prev, Some((5, 6)), &mut clicks);
-        assert_eq!(clicks.len(), 1, "按下沿记录一次");
-        update_click_events([true, false], &mut prev, Some((7, 8)), &mut clicks);
-        assert_eq!(clicks.len(), 1, "持续按住不重复");
-        update_click_events([false, false], &mut prev, Some((7, 8)), &mut clicks);
-        assert_eq!(clicks.len(), 1, "松开不记录");
-        update_click_events([true, true], &mut prev, Some((9, 9)), &mut clicks);
-        assert_eq!(clicks.len(), 3, "同帧双键各记一次");
-        update_click_events([false, false], &mut prev, None, &mut clicks);
-        update_click_events([true, false], &mut prev, None, &mut clicks);
-        assert_eq!(clicks.len(), 3, "光标位置未知时不记录");
+    fn click_waves_follow_ordered_frames_across_read_ahead_lanes() {
+        let mut effects = ClickEffects::default();
+        let anchor = Instant::now();
+        let mut frame = DesktopFrame {
+            pixels: vec![0; 80 * 80 * 4],
+            origin: (0, 0),
+            cursor: Some((0, POINT { x: 40, y: 40 })),
+            buttons: [false; 2],
+            show_cursor: false,
+            click_effect: true,
+        };
+        let sampled_at = |ms| anchor + Duration::from_millis(ms);
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(0));
+        frame.buttons = [true, false];
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(16));
+        assert_eq!(effects.waves.len(), 1);
+
+        for ms in [32, 48, 64] {
+            frame.pixels.fill(0);
+            effects.update_and_blend(&mut frame, 80, 80, sampled_at(ms));
+            assert_eq!(effects.waves.len(), 1, "同一次按下只产生一次波纹");
+            assert!(
+                frame.pixels.iter().any(|&byte| byte != 0),
+                "每个采集 lane 的帧都应有波纹"
+            );
+        }
+
+        frame.buttons = [false; 2];
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(80));
+        frame.buttons = [true, false];
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(72));
+        assert_eq!(effects.waves.len(), 1, "过期样本不能触发第二次按下");
+
+        frame.click_effect = false;
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(96));
+        assert!(effects.waves.is_empty());
+        frame.click_effect = true;
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(112));
+        assert!(effects.waves.is_empty(), "重开模式时不重播已按住的鼠标键");
+
+        frame.buttons = [false; 2];
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(128));
+        frame.buttons = [true; 2];
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(144));
+        assert_eq!(effects.waves.len(), 2, "同帧双键各记录一次");
+        frame.pixels.fill(0);
+        effects.update_and_blend(&mut frame, 80, 80, sampled_at(644));
+        assert!(effects.waves.is_empty());
+        assert!(frame.pixels.iter().all(|&byte| byte == 0));
     }
 
     /// 光标闪烁三层诊断（读取真实桌面 + 移动真实光标，仅显式运行）：
@@ -892,7 +938,7 @@ mod tests {
             max_spool_bytes: 256 << 20,
             queue_frame_cap: 8,
         };
-        let mut source = GdiFrameSource::new(x, y, w, h, true).with_fps(60);
+        let source = GdiFrameSource::new(x, y, w, h, true).with_fps(60);
         let (ctl, rx) = spawn_pipeline(source, writer, 60, budget);
         // 60fps + 光标静止：热点区域逐帧哈希必须恒等；奇偶交替变化 = 双 lane 渲染不一致
         // 匀速画圈（半径 60，周期 1s）
@@ -1097,14 +1143,22 @@ mod tests {
         let mut cache = HashMap::new();
         let mut fail_logged = HashSet::new();
         // 帧定位到当前光标附近，保证光标落在帧内（blend 越界裁剪语义正常）
-        let (_, pos) = peeked.unwrap();
-        let region_x = pos.x - 200;
-        let region_y = pos.y - 200;
-        let blended =
-            blend_current_cursor(&mut frame, w, h, region_x, region_y, &mut cache, &mut fail_logged);
-        let changed = frame.chunks_exact(4).any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+        let (handle, pos) = peeked.unwrap();
+        let region = (pos.x - 200, pos.y - 200);
+        let blended = blend_captured_cursor(
+            &mut frame,
+            w,
+            h,
+            region,
+            (handle, pos),
+            &mut cache,
+            &mut fail_logged,
+        );
+        let changed = frame
+            .chunks_exact(4)
+            .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
         println!(
-            "blend_current_cursor = {blended}, frame_changed = {changed}, cache_len = {}",
+            "blend_captured_cursor = {blended}, frame_changed = {changed}, cache_len = {}",
             cache.len()
         );
         assert!(blended, "真实光标混合失败");

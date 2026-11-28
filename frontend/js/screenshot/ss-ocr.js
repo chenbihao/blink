@@ -87,25 +87,29 @@ function overlayStyleFromConfig() {
  * 0.29.4：设置变更后把新样式套到已存在的图层（无图层或样式未变时无操作）。
  * 由 index.js 在截图配置加载/重载完成后调用。
  *
- * 算法增强档的背景策略是用户在 OCR 面板里的临时选择，配置重载不该冲掉它——所以
- * 目标是算法增强档时只同步字色模式；目标是模糊背景档时底固定为模糊，两个维度一起落。
+ * 切档应用该档默认背景。同为算法增强档时，保留用户在 OCR 面板里临时选择的背景。
  */
 export function applyOverlayStyleFromConfig() {
-    if (!annot.hasOverlay()) return;
+    const overlay = annot.getOverlay();
+    if (!overlay) return;
     const style = overlayStyleFromConfig();
-    annot.setOverlayStyle(style.inkMode === 'neutral' ? style : {inkMode: style.inkMode});
-    syncBgStrategyVisibility();
+    if (style.inkMode !== overlay.inkMode || style.inkMode === 'neutral') {
+        annot.setOverlayStyle(style);
+    }
+    syncOverlayBackgroundControl();
 }
 
 /**
  * 0.29.4：「模糊背景」档的底固定为高斯模糊，背景策略下拉无意义 → 整项隐藏；
  * 算法增强档恢复可见。面板不存在时无操作。
  */
-function syncBgStrategyVisibility(panel = document.getElementById('ocr-panel')) {
-    const item = panel ? panel.querySelector('.ocr-adv-bg') : null;
-    if (item) {
-        item.classList.toggle('hidden', (annot.getOverlay()?.inkMode ?? 'sampled') === 'neutral');
-    }
+function syncOverlayBackgroundControl(panel = document.getElementById('ocr-panel')) {
+    const overlay = annot.getOverlay();
+    const item = panel?.querySelector('.ocr-adv-bg');
+    if (!item) return;
+    item.classList.toggle('hidden', overlay?.inkMode === 'neutral');
+    const select = item.querySelector('select');
+    if (select && overlay) select.value = overlay.bgStrategy;
 }
 
 export function showSelLoading(text) {
@@ -970,8 +974,7 @@ export function showOcrResult(result, options = {}) {
     const translateBtn = panel.querySelector('#ocr-translate');
     const copyBtn = panel.querySelector('#ocr-copy');
     const bgStrategySelect = panel.querySelector('#ocr-bg-strategy');
-    // 0.29.4：「模糊背景」档隐藏背景策略下拉（见 syncBgStrategyVisibility）
-    syncBgStrategyVisibility(panel);
+    syncOverlayBackgroundControl(panel);
     const fontScaleInput = panel.querySelector('#ocr-font-scale');
     const fontScaleVal = panel.querySelector('#ocr-font-scale-val');
 
@@ -1202,10 +1205,6 @@ export function showOcrResult(result, options = {}) {
 
     // 背景策略切换
     if (bgStrategySelect) {
-        const overlayCur = annot.getOverlay();
-        if (overlayCur && overlayCur.bgStrategy) {
-            bgStrategySelect.value = overlayCur.bgStrategy;
-        }
         bgStrategySelect.addEventListener('click', (e) => e.stopPropagation());
         bgStrategySelect.addEventListener('change', () => {
             const cur = annot.getOverlay();

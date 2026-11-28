@@ -125,7 +125,7 @@ export function bindGifPrepBar() {
     document.getElementById('gif-recording-recent')?.addEventListener('click',()=>{void openRecentRecordings();});
     // 鼠标显示：准备态只存值（启动时随 gif_start_recording 下发）；录制中热更新即时生效
     document.getElementById('gif-prep-cursor')?.addEventListener('change',()=>{
-        if(!state.active||!state.sessionId) return;
+        if(!state.active||state.busy) return;
         const mode=document.getElementById('gif-prep-cursor').value;
         invoke('gif_cursor_control',{sessionId:state.sessionId,showCursor:mode!=='hide',cursorClickEffect:mode==='click'})
             .catch(e=>{

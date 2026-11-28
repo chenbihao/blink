@@ -126,6 +126,7 @@ export function createLocalEngineController(callbacks = {}) {
     let eventBuffer = []; // 初始化期间缓冲事件
     let buffering = false;
     let activeActions = new Map(); // engine_id → Set<operation_id>（single-flight）
+    const preferenceRequests = new Map();
 
     // mount generation：每次 mount 递增，dispose 后旧 generation 的异步回调失效
     let mountGeneration = 0;
@@ -142,6 +143,24 @@ export function createLocalEngineController(callbacks = {}) {
 
     function clearEngineError(engineId) {
         state = setTransientError(state, engineId, null);
+    }
+
+    // 同引擎的读写返回整份偏好。按调用顺序处理，避免旧快照覆盖刚保存的字段。
+    async function requestPreferences(engineId, command, args) {
+        const previous = preferenceRequests.get(engineId);
+        const run = async () => {
+            if (disposed) throw new Error("controller 已 disposed");
+            const preferences = await invoke(command, args);
+            if (!disposed) state = setPreferences(state, engineId, preferences);
+            return preferences;
+        };
+        const pending = previous ? previous.then(run, run) : run();
+        preferenceRequests.set(engineId, pending);
+        try {
+            return await pending;
+        } finally {
+            if (preferenceRequests.get(engineId) === pending) preferenceRequests.delete(engineId);
+        }
     }
 
     /**
@@ -422,8 +441,7 @@ export function createLocalEngineController(callbacks = {}) {
             }
             // preferences
             try {
-                const prefs = await invoke(COMMANDS.GET_PREFERENCES, {engineId});
-                state = setPreferences(state, engineId, prefs);
+                await requestPreferences(engineId, COMMANDS.GET_PREFERENCES, {engineId});
             } catch (e) {
                 console.warn(`[local-engine] pull preferences for ${engineId} failed:`, e);
             }
@@ -997,10 +1015,7 @@ export function createLocalEngineController(callbacks = {}) {
          * @returns {Promise<Object>} EnginePreferencesDto
          */
         async savePreferences(engineId, patch) {
-            if (disposed) throw new Error("controller 已 disposed");
-            const result = await invoke(COMMANDS.SET_PREFERENCES, {engineId, patch});
-            // 更新状态中的 preferences
-            state = setPreferences(state, engineId, result);
+            const result = await requestPreferences(engineId, COMMANDS.SET_PREFERENCES, {engineId, patch});
             notifyStateChange();
             return result;
         },

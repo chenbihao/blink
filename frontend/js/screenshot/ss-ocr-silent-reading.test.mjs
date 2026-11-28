@@ -76,7 +76,7 @@ function makeFakeHitCanvas() {
 
 const {ss} = await import('./ss-state.js');
 const annot = await import('./annotation-engine.js');
-const {activateSilentOcrReading} = await import('./ss-ocr.js');
+const {activateSilentOcrReading, applyOverlayStyleFromConfig} = await import('./ss-ocr.js');
 
 const VALID_RESULT = {
     text: '你好世界\nsecond line',
@@ -100,6 +100,44 @@ beforeEach(() => {
     ss.hitCtx = ss.hitCanvas.getContext();
     ss.editorSession.beginScreenshotSelection();
     annot.clearOverlay();
+});
+
+test('翻译图层切档应用默认背景，同档重载保留手动背景', () => {
+    const originalGet = document.getElementById;
+    const originalStyle = ss.screenshotConfig.translateOverlayStyle;
+    const select = {value: 'blur'};
+    const item = {
+        classList: {toggle(_name, hidden) { item.hidden = hidden; }},
+        querySelector: () => select,
+    };
+    document.getElementById = id => id === 'ocr-panel' ? {querySelector: () => item} : null;
+    try {
+        annot.setOverlay({
+            lines: [{srcText: 'hello', rect: {x: 0, y: 0, w: 10, h: 10}}],
+            mode: 'translated',
+            inkMode: 'neutral',
+            bgStrategy: 'blur',
+        });
+        ss.screenshotConfig.translateOverlayStyle = 'sampled';
+        applyOverlayStyleFromConfig();
+        assert.equal(annot.getOverlay().inkMode, 'sampled');
+        assert.equal(annot.getOverlay().bgStrategy, 'average');
+        assert.equal(select.value, 'average');
+        assert.equal(item.hidden, false);
+
+        annot.setOverlayStyle({bgStrategy: 'solid'});
+        applyOverlayStyleFromConfig();
+        assert.equal(annot.getOverlay().bgStrategy, 'solid');
+        assert.equal(select.value, 'solid');
+
+        ss.screenshotConfig.translateOverlayStyle = 'blurNeutral';
+        applyOverlayStyleFromConfig();
+        assert.equal(annot.getOverlay().bgStrategy, 'blur');
+        assert.equal(item.hidden, true);
+    } finally {
+        document.getElementById = originalGet;
+        ss.screenshotConfig.translateOverlayStyle = originalStyle;
+    }
 });
 
 describe('activateSilentOcrReading — 预热 OCR 静默激活划词', () => {

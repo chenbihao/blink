@@ -252,6 +252,37 @@ use std::sync::{LazyLock, RwLock};
 
 static CONFIG_CACHE: LazyLock<RwLock<OcrConfig>> =
     LazyLock::new(|| RwLock::new(OcrConfig::default()));
+static CONFIG_UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, thiserror::Error)]
+pub enum OcrConfigWriteError {
+    #[error("OCR 配置校验失败: {0}")]
+    Validation(String),
+    #[error("保存 OCR 配置失败: {0}")]
+    Storage(String),
+}
+
+impl From<String> for OcrConfigWriteError {
+    fn from(detail: String) -> Self {
+        Self::Storage(detail)
+    }
+}
+
+/// 原子更新持久化分片，并按提交顺序发布运行时配置。
+pub async fn update_config(
+    pool: &sqlx::SqlitePool,
+    update: impl Fn(&mut OcrConfig),
+) -> Result<OcrConfig, OcrConfigWriteError> {
+    let _guard = CONFIG_UPDATE.lock().await;
+    let config =
+        blink_domain_config::store::ConfigStore::try_update(pool, |config: &mut OcrConfig| {
+            update(config);
+            config.validate().map_err(OcrConfigWriteError::Validation)
+        })
+        .await?;
+    update_cache(&config);
+    Ok(config)
+}
 
 /// 初始化配置缓存（main.rs 启动时调用）。
 ///
@@ -283,7 +314,7 @@ pub async fn load_and_init_cache(pool: &sqlx::SqlitePool) -> OcrConfig {
 /// 更新配置缓存（`set_ocr_config` 命令调用后同步）。
 ///
 /// **Task 15**: 不再静默忽略写入失败——如果 RwLock poison 则记录错误。
-pub fn update_cache(config: &OcrConfig) {
+fn update_cache(config: &OcrConfig) {
     if let Ok(mut guard) = CONFIG_CACHE.write() {
         *guard = config.clone();
     } else {
@@ -320,6 +351,58 @@ pub fn set_cache_for_test(config: OcrConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static CACHE_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn concurrent_confidence_patches_publish_committed_config() {
+        use blink_domain_config::store::ConfigStore;
+
+        let _guard = CACHE_TEST_GATE.lock().await;
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        blink_infra::data::config::set_config(&pool, OcrConfig::KEY, r#"{"futureField":true}"#)
+            .await
+            .unwrap();
+
+        let (multi, single) = tokio::join!(
+            update_config(&pool, |config| config.min_confidence = 0.65),
+            update_config(&pool, |config| config.min_single_char_confidence = 0.9),
+        );
+        multi.unwrap();
+        single.unwrap();
+
+        let loaded: OcrConfig = ConfigStore::get_checked(&pool).await.unwrap();
+        assert_eq!(loaded.min_confidence, 0.65);
+        assert_eq!(loaded.min_single_char_confidence, 0.9);
+        assert_eq!(
+            get_ocr_config().confidence_filter(),
+            loaded.confidence_filter()
+        );
+
+        let invalid = update_config(&pool, |config| config.min_confidence = 1.5).await;
+        assert!(matches!(invalid, Err(OcrConfigWriteError::Validation(_))));
+        assert_eq!(
+            get_ocr_config().confidence_filter(),
+            loaded.confidence_filter()
+        );
+        let persisted = blink_infra::data::config::config_value(&pool, OcrConfig::KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(persisted["futureField"], true);
+        assert_eq!(
+            serde_json::from_value::<OcrConfig>(persisted)
+                .unwrap()
+                .confidence_filter(),
+            loaded.confidence_filter()
+        );
+        reset_cache_for_test();
+    }
 
     #[test]
     fn default_is_auto_backend() {
@@ -588,6 +671,7 @@ mod tests {
         use blink_domain_config::store::ConfigStore;
         use sqlx::sqlite::SqlitePoolOptions;
 
+        let _guard = CACHE_TEST_GATE.lock().await;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -631,6 +715,7 @@ mod tests {
     async fn load_and_init_cache_defaults_when_empty() {
         use sqlx::sqlite::SqlitePoolOptions;
 
+        let _guard = CACHE_TEST_GATE.lock().await;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -667,8 +752,9 @@ mod tests {
     }
 
     /// Task 15: 验证 update_cache 不静默失败——多次调用 init_cache 可覆盖。
-    #[test]
-    fn init_cache_replaceable() {
+    #[tokio::test]
+    async fn init_cache_replaceable() {
+        let _guard = CACHE_TEST_GATE.lock().await;
         // 第一次 init
         init_cache(OcrConfig {
             backend: OcrBackendKind::PaddleOcr,

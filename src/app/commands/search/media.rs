@@ -1446,19 +1446,12 @@ pub async fn set_ocr_config(
     app: tauri::AppHandle,
     config: crate::domain::config::ocr_config::OcrConfig,
 ) -> Result<(), String> {
-    // 校验
-    config
-        .validate()
-        .map_err(|e| format!("OCR 配置校验失败: {e}"))?;
-
-    // 保存到 SQLite ConfigStore
     let pool = &app.state::<crate::infra::data::DbPools>().config;
-    crate::domain::config::store::ConfigStore::set(pool, &config)
-        .await
-        .map_err(|e| format!("保存 OCR 配置失败: {e}"))?;
-
-    // 更新内存缓存
-    crate::domain::config::ocr_config::update_cache(&config);
+    let config = crate::domain::config::ocr_config::update_config(pool, |current| {
+        *current = config.clone();
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     // 广播配置变更事件
     let _ = app.emit(

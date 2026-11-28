@@ -91,6 +91,28 @@ test('cursor options list hide, show and click highlight with show selected by d
     assert.deepEqual(options.map(option=>option.getAttribute('aria-selected')), ['false', 'true', 'false']);
 });
 
+test('cursor mode is locked during startup and can change again in the active session', () => {
+    const f = fixture();
+    const input = f.nodes.get('gif-prep-cursor');
+    f.state.setMode('starting');
+    f.ui.renderRecordingUi();
+    assert.equal(f.cursor.disabled, true);
+    assert.equal(f.cursorMenu.disabled, true);
+    f.cursor.events.click();
+    f.cursorMenu.events.click();
+    f.nodes.get('gif-prep-cursor-options').children[0].events.click();
+    assert.equal(input.value, 'show');
+    assert.equal(f.nodes.get('gif-prep-cursor-options').classList.contains('hidden'), true);
+
+    f.state.sessionId = 'one';
+    f.state.setMode('recording');
+    f.ui.renderRecordingUi();
+    assert.equal(f.cursor.disabled, false);
+    assert.equal(f.cursorMenu.disabled, false);
+    f.cursor.events.click();
+    assert.equal(input.value, 'click');
+});
+
 test('an opened audio panel reanchors when sources grow or shrink and device discovery changes height',()=>{
     const f=fixture();f.soundMenu.events.click();f.layout();
     assert.equal(f.panel.style.top,'488px');

@@ -126,6 +126,35 @@ async function runTests() {
     const {createLocalEngineController, createModelOperationId} = await import("./local-runtime.js");
     const {makeCatalog, makeStatus, makeLog, processState} = await import("./local-engine-fixtures.js");
 
+    await test("同一引擎的两个阈值按提交顺序保存", async () => {
+        const env = createMockEnvironment();
+        const preferences = {engine_id: "paddleocr", min_confidence: 0.5, min_single_char_confidence: 0.8};
+        const calls = [];
+        let finishFirst;
+        const firstWrite = new Promise(resolve => { finishFirst = resolve; });
+        env.setInvoke(async (_command, {patch}) => {
+            calls.push(patch);
+            if (calls.length === 1) await firstWrite;
+            Object.assign(preferences, patch);
+            return {...preferences};
+        });
+        const controller = createLocalEngineController();
+        try {
+            const first = controller.savePreferences("paddleocr", {min_confidence: 0.65});
+            const second = controller.savePreferences("paddleocr", {min_single_char_confidence: 0.9});
+            assert.deepEqual(calls, [{min_confidence: 0.65}]);
+            finishFirst();
+            await first;
+            assert.deepEqual(await second, {
+                engine_id: "paddleocr", min_confidence: 0.65, min_single_char_confidence: 0.9,
+            });
+        } finally {
+            finishFirst();
+            controller.dispose();
+            env.cleanup();
+        }
+    });
+
     // ── 1. mount 期间事件进入缓冲，mount 完成后 flush ────────────────────────
 
     await test("mount 期间事件进入缓冲，mount 完成后 flush", async () => {

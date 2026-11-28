@@ -179,56 +179,51 @@ pub async fn set_local_engine_preferences(
             profile_changed
         }
         paddleocr::PADDLEOCR_ENGINE_ID => {
-            // 读取现有完整 OcrConfig
-            let mut ocr_config = crate::domain::config::ocr_config::get_ocr_config();
-            let mut profile_changed = false;
-
-            // 应用 compute_preference patch
-            if let Some(ref pref_str) = patch.compute_preference {
-                let pref = parse_compute_preference(pref_str)?;
-                // 验证属于该引擎 descriptor 声明项
+            use crate::domain::config::ocr_config::{OcrConfigWriteError, update_config};
+            let compute = patch
+                .compute_preference
+                .as_deref()
+                .map(parse_compute_preference)
+                .transpose()?;
+            if let Some(pref) = compute {
                 validate_preference_for_engine(&svc, &eid, pref).await?;
+            }
+            let backend = patch
+                .ocr_backend
+                .as_deref()
+                .map(parse_ocr_backend)
+                .transpose()?;
+            let lifecycle = patch
+                .lifecycle
+                .as_deref()
+                .map(parse_ocr_lifecycle)
+                .transpose()?;
 
-                // PaddleOCR 只允许 auto/cpu（validate 会拒绝 cuda/vulkan/directml）
-                if ocr_config.compute_preference != pref {
-                    ocr_config.compute_preference = pref;
-                    profile_changed = true;
+            let ocr_config = update_config(&pool.config, |config| {
+                if let Some(value) = compute {
+                    config.compute_preference = value;
                 }
-            }
-
-            // 应用 OCR 路由后端 patch（仅 PaddleOCR）
-            if let Some(ref backend_str) = patch.ocr_backend {
-                ocr_config.backend = parse_ocr_backend(backend_str)?;
-            }
-
-            // 应用 lifecycle patch（仅 PaddleOCR）
-            if let Some(ref lifecycle_str) = patch.lifecycle {
-                let new_lifecycle = parse_ocr_lifecycle(lifecycle_str)?;
-                if ocr_config.lifecycle != new_lifecycle {
-                    ocr_config.lifecycle = new_lifecycle;
+                if let Some(value) = backend {
+                    config.backend = value;
                 }
-            }
-
-            // 应用低置信度区域过滤下限 patch（仅 PaddleOCR，0.29.6）；范围校验走 validate
-            if let Some(value) = patch.min_confidence {
-                ocr_config.min_confidence = value;
-            }
-            if let Some(value) = patch.min_single_char_confidence {
-                ocr_config.min_single_char_confidence = value;
-            }
-
-            // 校验配置
-            ocr_config.validate().map_err(|e| {
-                CommandError::new("validation_failed", format!("OCR 配置校验失败: {e}"), false)
+                if let Some(value) = lifecycle {
+                    config.lifecycle = value;
+                }
+                if let Some(value) = patch.min_confidence {
+                    config.min_confidence = value;
+                }
+                if let Some(value) = patch.min_single_char_confidence {
+                    config.min_single_char_confidence = value;
+                }
+            })
+            .await
+            .map_err(|error| {
+                let code = match error {
+                    OcrConfigWriteError::Validation(_) => "validation_failed",
+                    OcrConfigWriteError::Storage(_) => "save_failed",
+                };
+                CommandError::new(code, error.to_string(), false)
             })?;
-
-            // 持久化 + cache 热更新
-            crate::domain::config::store::ConfigStore::set(&pool.config, &ocr_config)
-                .await
-                .map_err(|e| {
-                    CommandError::new("save_failed", format!("保存 OCR 配置失败: {e}"), false)
-                })?;
-            crate::domain::config::ocr_config::update_cache(&ocr_config);
 
             tracing::info!(
                 engine = %eid,
@@ -246,18 +241,8 @@ pub async fn set_local_engine_preferences(
                 serde_json::json!({ "scope": "ocr" }),
             );
 
-            // PaddleOCR auto/cpu 若最终解析为同一 CPU profile，不强制重建
-            // 由后端判断——这里检查 compute_preference 是否实际改变了 backend
-            if profile_changed {
-                // auto 和 cpu 都解析为 CPU backend，所以不强制重建
-                // 但仍标记——由后端状态判断决定
-                // 只在实际 backend 变化时才 NeedsRebuild
-                // PaddleOCR 首版只允许 auto/cpu，两者都是 CPU backend
-                // 所以 PaddleOCR 的 compute_preference 变化不触发 NeedsRebuild
-                false
-            } else {
-                false
-            }
+            // PaddleOCR 的 auto/cpu 解析为同一 CPU profile。
+            false
         }
         other => {
             return Err(CommandError::new(
