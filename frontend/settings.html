@@ -1669,98 +1669,100 @@
 
         <!-- 添加 / 编辑供应商 modal ───────────────────────────────────── -->
         <div class="modal-overlay hidden" id="ai-modal-overlay">
-            <div class="modal-card">
-                <h3 data-i18n="ai.modal.title" id="ai-modal-title">添加 AI 供应商</h3>
-
-                <!-- 段一:品牌 —— 一键填 kind + base_url;custom 手填模式 -->
-                <div class="ai-modal-section">
-                    <button aria-expanded="true" class="ai-preset-toggle" id="ai-preset-toggle" type="button">
-                        <span data-i18n="ai.modal.section.brand">预设</span>
-                        <span class="ai-preset-toggle-summary" id="ai-preset-toggle-summary"></span>
-                        <svg aria-hidden="true" class="icon">
-                            <use href="#icon-chevron-down"/>
-                        </svg>
-                    </button>
-                    <div class="setting-row setting-row-column" id="ai-modal-preset-row">
-                        <div class="ai-preset-list" id="ai-preset-list">
-                            <!-- 由 JS 动态渲染 -->
-                        </div>
+            <div aria-labelledby="ai-modal-title" aria-modal="true" class="modal-card ai-edit-modal" role="dialog">
+                <div class="ai-edit-modal-header">
+                    <h3 data-i18n="ai.modal.title" id="ai-modal-title">添加 AI 供应商</h3>
+                    <div class="modal-actions">
+                        <button class="btn btn-small" data-i18n="ai.modal.cancel" id="ai-modal-cancel" type="button">取消</button>
+                        <button class="btn btn-primary" data-i18n="ai.modal.save" id="ai-modal-save" type="button">保存</button>
                     </div>
-                    <input id="ai-modal-preset" type="hidden" value="openai"/>
-                    <div class="setting-row" id="ai-modal-kind-row">
-                        <label class="setting-label" data-i18n="ai.modal.kind">协议</label>
-                        <select class="input-wide" id="ai-modal-kind">
-                            <option data-i18n="ai.modal.kind.openai_compatible" value="openai_compatible">OpenAI
-                                Compatible
-                            </option>
-                            <option data-i18n="ai.modal.kind.anthropic_messages" value="anthropic_messages">Anthropic
-                                Messages
-                            </option>
-                            <option data-i18n="ai.modal.kind.gemini_generate_content" value="gemini_generate_content">
-                                Gemini GenerateContent
-                            </option>
-                        </select>
-                    </div>
+                    <p class="modal-error" id="ai-modal-error" role="alert"></p>
                 </div>
+                <div class="ai-edit-modal-body">
+                    <!-- 段一:品牌 —— 一键填 kind + base_url;custom 手填模式 -->
+                    <div class="ai-modal-section">
+                        <button aria-expanded="true" class="ai-preset-toggle" id="ai-preset-toggle" type="button">
+                            <span data-i18n="ai.modal.section.brand">预设</span>
+                            <span class="ai-preset-toggle-summary" id="ai-preset-toggle-summary"></span>
+                            <svg aria-hidden="true" class="icon">
+                                <use href="#icon-chevron-down"/>
+                            </svg>
+                        </button>
+                        <div class="setting-row setting-row-column" id="ai-modal-preset-row">
+                            <div class="ai-preset-list" id="ai-preset-list">
+                                <!-- 由 JS 动态渲染 -->
+                            </div>
+                        </div>
+                        <input id="ai-modal-preset" type="hidden" value="openai"/>
+                        <div class="setting-row" id="ai-modal-kind-row">
+                            <label class="setting-label" data-i18n="ai.modal.kind">协议</label>
+                            <select class="input-wide" id="ai-modal-kind">
+                                <option data-i18n="ai.modal.kind.openai_compatible" value="openai_compatible">OpenAI
+                                    Compatible
+                                </option>
+                                <option data-i18n="ai.modal.kind.anthropic_messages" value="anthropic_messages">Anthropic
+                                    Messages
+                                </option>
+                                <option data-i18n="ai.modal.kind.gemini_generate_content" value="gemini_generate_content">
+                                    Gemini GenerateContent
+                                </option>
+                            </select>
+                        </div>
+                    </div>
 
-                <!-- 段二:连接 —— display_name + base_url + api_key + 测试 -->
-                <div class="ai-modal-section">
-                    <div class="ai-modal-section-label" data-i18n="ai.modal.section.connection">连接</div>
-                    <div class="setting-row">
-                        <label class="setting-label" data-i18n="ai.modal.display_name">显示名</label>
-                        <input class="input-wide" data-i18n-ph="ai.modal.display_name.ph" id="ai-modal-display-name"
-                               type="text"/>
-                    </div>
-                    <div class="setting-row">
-                        <label class="setting-label" data-i18n="ai.modal.base_url">Base URL</label>
-                        <input class="input-wide" data-i18n-ph="ai.modal.base_url.ph" id="ai-modal-base-url"
-                               type="text"/>
-                    </div>
-                    <div class="setting-row" id="ai-modal-compat-dialect-row">
-                        <label class="setting-label" data-i18n="ai.modal.compat_dialect">兼容方言</label>
-                        <select class="input-wide" id="ai-modal-compat-dialect">
-                            <option data-i18n="ai.modal.compat_dialect.auto" value="auto">自动（官方端点识别）</option>
-                            <option data-i18n="ai.modal.compat_dialect.generic" value="generic">通用（不套方言）</option>
-                            <option value="deepseek">DeepSeek</option>
-                            <option value="moonshot">Moonshot</option>
-                        </select>
-                    </div>
-                    <div class="setting-row">
-                        <label class="setting-label" data-i18n="ai.modal.api_key">API Key</label>
-                        <div class="ai-modal-api-key-row">
-                            <input autocomplete="off" class="input-wide" data-i18n-ph="ai.modal.api_key.ph"
-                                   id="ai-modal-api-key" type="password"/>
-                            <button class="btn btn-small ai-test-btn" data-i18n="ai.modal.test" id="ai-modal-test"
-                                    type="button">测试
-                            </button>
+                    <!-- 段二:连接 —— display_name + base_url + api_key + 测试 -->
+                    <div class="ai-modal-section">
+                        <div class="ai-modal-section-label" data-i18n="ai.modal.section.connection">连接</div>
+                        <div class="setting-row">
+                            <label class="setting-label" data-i18n="ai.modal.display_name">显示名</label>
+                            <input class="input-wide" data-i18n-ph="ai.modal.display_name.ph" id="ai-modal-display-name"
+                                   type="text"/>
                         </div>
+                        <div class="setting-row">
+                            <label class="setting-label" data-i18n="ai.modal.base_url">Base URL</label>
+                            <input class="input-wide" data-i18n-ph="ai.modal.base_url.ph" id="ai-modal-base-url"
+                                   type="text"/>
+                        </div>
+                        <div class="setting-row" id="ai-modal-compat-dialect-row">
+                            <label class="setting-label" data-i18n="ai.modal.compat_dialect">兼容方言</label>
+                            <select class="input-wide" id="ai-modal-compat-dialect">
+                                <option data-i18n="ai.modal.compat_dialect.auto" value="auto">自动（官方端点识别）</option>
+                                <option data-i18n="ai.modal.compat_dialect.generic" value="generic">通用（不套方言）</option>
+                                <option value="deepseek">DeepSeek</option>
+                                <option value="moonshot">Moonshot</option>
+                            </select>
+                        </div>
+                        <div class="setting-row">
+                            <label class="setting-label" data-i18n="ai.modal.api_key">API Key</label>
+                            <div class="ai-modal-api-key-row">
+                                <input autocomplete="off" class="input-wide" data-i18n-ph="ai.modal.api_key.ph"
+                                       id="ai-modal-api-key" type="password"/>
+                                <button class="btn btn-small ai-test-btn" data-i18n="ai.modal.test" id="ai-modal-test"
+                                        type="button">测试
+                                </button>
+                            </div>
+                        </div>
+                        <p class="modal-hint" data-i18n="ai.modal.api_key.hint" id="ai-modal-api-key-hint">密钥立即写入
+                            Windows Credential Manager，SQLite 永不存原文</p>
+                        <p class="ai-test-result hidden" id="ai-modal-test-result"></p>
                     </div>
-                    <p class="modal-hint" data-i18n="ai.modal.api_key.hint" id="ai-modal-api-key-hint">密钥立即写入
-                        Windows Credential Manager，SQLite 永不存原文</p>
-                    <p class="ai-test-result hidden" id="ai-modal-test-result"></p>
-                </div>
 
-                <!-- 段三:模型（新增模式；编辑模式隐藏） -->
-                <div class="ai-modal-section" id="ai-modal-model-section">
-                    <div class="ai-modal-section-label">模型（可选，保存后仍可管理）</div>
-                    <div class="ai-provider-model-select" id="ai-provider-model-select">
-                        <div class="ai-provider-model-select-input-row">
-                            <input autocomplete="off" class="ai-provider-model-input" id="ai-provider-model-input"
-                                   placeholder="聚焦自动拉取，输入关键词筛选…" type="text"/>
-                        </div>
-                        <div class="ai-provider-model-dropdown hidden" id="ai-provider-model-dropdown">
-                            <!-- 由 JS 动态渲染 -->
-                        </div>
-                        <div class="ai-provider-model-tags" id="ai-provider-model-tags">
-                            <!-- 已选模型 tag 由 JS 动态渲染 -->
+                    <!-- 段三:模型（新增模式；编辑模式隐藏） -->
+                    <div class="ai-modal-section" id="ai-modal-model-section">
+                        <div class="ai-modal-section-label">模型（可选，保存后仍可管理）</div>
+                        <div class="ai-provider-model-select" id="ai-provider-model-select">
+                            <div class="ai-provider-model-select-input-row">
+                                <input autocomplete="off" class="ai-provider-model-input" id="ai-provider-model-input"
+                                       placeholder="聚焦自动拉取，输入关键词筛选…" type="text"/>
+                            </div>
+                            <div class="ai-provider-model-dropdown hidden" id="ai-provider-model-dropdown">
+                                <!-- 由 JS 动态渲染 -->
+                            </div>
+                            <div class="ai-provider-model-tags" id="ai-provider-model-tags">
+                                <!-- 已选模型 tag 由 JS 动态渲染 -->
+                            </div>
                         </div>
                     </div>
-                </div>
-
-                <p class="modal-error" id="ai-modal-error"></p>
-                <div class="modal-actions">
-                    <button class="btn btn-small" data-i18n="ai.modal.cancel" id="ai-modal-cancel">取消</button>
-                    <button class="btn btn-primary" data-i18n="ai.modal.save" id="ai-modal-save">保存</button>
                 </div>
             </div>
         </div>
@@ -1778,199 +1780,202 @@
              - 编辑模式(行 ✎):完整参数,覆盖开关联动 slider
              三段分区:基础 · 调用参数 · 高级(自定义参数) -->
         <div class="modal-overlay hidden" id="ai-model-edit-overlay">
-            <div class="modal-card">
-                <h3 data-i18n="ai.model_modal.title.add" id="ai-model-edit-title">添加模型</h3>
-                <p class="ai-model-edit-provider-info" id="ai-model-edit-provider-info"></p>
-
-                <!-- 段一:基础 -->
-                <div class="ai-modal-section">
-                    <div class="ai-modal-section-label" data-i18n="ai.model_modal.section.basic">基础</div>
-                    <div class="setting-row">
-                        <label class="setting-label"><span data-i18n="ai.model_modal.model_id">Model ID</span><span
-                                class="field-hint-icon" data-i18n-title="ai.model_modal.model_id.hint">ⓘ</span></label>
-                        <div class="ai-model-edit-id-wrap" id="ai-model-edit-id-wrap">
-                            <input autocapitalize="off" autocomplete="off" class="input-wide"
-                                   data-1p-ignore data-form-type="other" data-i18n-ph="ai.model_modal.model_id.ph"
-                                   data-lpignore="true" id="ai-model-edit-id" name="blink-model-id"
-                                   spellcheck="false" type="text"/>
-                            <div class="ai-model-edit-fetch-dropdown hidden" id="ai-model-edit-fetch-dropdown">
-                                <!-- 由 JS 动态渲染 -->
-                            </div>
-                        </div>
+            <div aria-labelledby="ai-model-edit-title" aria-modal="true" class="modal-card ai-edit-modal" role="dialog">
+                <div class="ai-edit-modal-header">
+                    <div class="ai-edit-modal-heading">
+                        <h3 data-i18n="ai.model_modal.title.add" id="ai-model-edit-title">添加模型</h3>
+                        <p class="ai-model-edit-provider-info" id="ai-model-edit-provider-info"></p>
                     </div>
-                    <div class="setting-row">
-                        <label class="setting-label" data-i18n="ai.model_modal.display_name">显示名</label>
-                        <input autocomplete="section-blink-model nickname" class="input-wide" data-1p-ignore
-                               data-form-type="other"
-                               data-i18n-ph="ai.model_modal.display_name.ph" data-lpignore="true"
-                               id="ai-model-edit-display-name" name="blink-model-display-label" type="text"/>
+                    <div class="modal-actions">
+                        <button class="btn btn-small" data-i18n="ai.model_modal.cancel"
+                                id="ai-model-edit-cancel" type="button">取消</button>
+                        <button class="btn btn-primary btn-continue" data-i18n="ai.model_modal.save_continue"
+                                id="ai-model-edit-continue" type="button">继续添加</button>
+                        <button class="btn btn-primary" data-i18n="ai.model_modal.save"
+                                id="ai-model-edit-save" type="button">保存</button>
                     </div>
-                    <div class="setting-row">
-                        <label class="setting-label" data-i18n="ai.model_modal.capabilities">能力</label>
-                        <div class="ai-model-cap-checks">
-                            <label class="checkbox-inline"><input id="ai-model-edit-cap-chat" type="checkbox"/><span
-                                    data-i18n="ai.cap.chat">Chat</span></label>
-                            <label class="checkbox-inline"><input id="ai-model-edit-cap-embedding"
-                                                                  type="checkbox"/><span
-                                    data-i18n="ai.cap.embedding">Embedding</span></label>
-                            <label class="checkbox-inline"><input id="ai-model-edit-cap-vision"
-                                                                  type="checkbox"/><span
-                                    data-i18n="ai.cap.vision">视觉输入</span></label>
-                        </div>
-                    </div>
+                    <p class="modal-error" id="ai-model-edit-error" role="alert"></p>
                 </div>
-
-                <!-- 段二:调用参数 -->
-                <div class="ai-modal-section">
-                    <div class="ai-modal-section-label"><span
-                            data-i18n="ai.model_modal.section.params">调用参数</span><span
-                            class="field-hint-icon" data-i18n-title="ai.model_modal.params.hint">ⓘ</span></div>
-
-                    <!-- Temperature 覆盖开关 + slider -->
-                    <div class="ai-model-param" id="ai-model-param-temperature">
-                        <div class="ai-model-param-head">
-                            <div class="ai-model-param-title"><label class="setting-label"
-                                                                     data-i18n="ai.model_modal.temperature">Temperature</label><span
-                                    class="field-hint-icon" data-i18n-title="ai.model_modal.temperature.hint">ⓘ</span>
+                <div class="ai-edit-modal-body">
+                    <!-- 段一:基础 -->
+                    <div class="ai-modal-section">
+                        <div class="ai-modal-section-label" data-i18n="ai.model_modal.section.basic">基础</div>
+                        <div class="setting-row">
+                            <label class="setting-label"><span data-i18n="ai.model_modal.model_id">Model ID</span><span
+                                    class="field-hint-icon" data-i18n-title="ai.model_modal.model_id.hint">ⓘ</span></label>
+                            <div class="ai-model-edit-id-wrap" id="ai-model-edit-id-wrap">
+                                <input autocapitalize="off" autocomplete="off" class="input-wide"
+                                       data-1p-ignore data-form-type="other" data-i18n-ph="ai.model_modal.model_id.ph"
+                                       data-lpignore="true" id="ai-model-edit-id" name="blink-model-id"
+                                       spellcheck="false" type="text"/>
+                                <div class="ai-model-edit-fetch-dropdown hidden" id="ai-model-edit-fetch-dropdown">
+                                    <!-- 由 JS 动态渲染 -->
+                                </div>
                             </div>
-                            <label class="switch switch-sm">
-                                <input id="ai-model-edit-temperature-toggle" type="checkbox"/>
-                                <span class="slider"></span>
-                            </label>
                         </div>
-                        <div class="ai-model-param-body hidden" id="ai-model-param-temperature-body">
-                            <input id="ai-model-edit-temperature-range" max="2" min="0" step="0.01" type="range"
-                                   value="0.7"/>
-                            <input class="ai-model-param-num" id="ai-model-edit-temperature-num" max="2" min="0"
-                                   step="0.01"
-                                   type="number" value="0.7"/>
+                        <div class="setting-row">
+                            <label class="setting-label" data-i18n="ai.model_modal.display_name">显示名</label>
+                            <input autocomplete="section-blink-model nickname" class="input-wide" data-1p-ignore
+                                   data-form-type="other"
+                                   data-i18n-ph="ai.model_modal.display_name.ph" data-lpignore="true"
+                                   id="ai-model-edit-display-name" name="blink-model-display-label" type="text"/>
                         </div>
-                    </div>
-
-                    <!-- Max Tokens 覆盖开关 + input -->
-                    <div class="ai-model-param" id="ai-model-param-max-tokens">
-                        <div class="ai-model-param-head">
-                            <div class="ai-model-param-title">
-                                <label class="setting-label" data-i18n="ai.model_modal.max_tokens">Max Output
-                                    Tokens</label>
-                                <span class="field-hint-icon" data-i18n-title="ai.model_modal.max_tokens.hint">ⓘ</span>
+                        <div class="setting-row">
+                            <label class="setting-label" data-i18n="ai.model_modal.capabilities">能力</label>
+                            <div class="ai-model-cap-checks">
+                                <label class="checkbox-inline"><input id="ai-model-edit-cap-chat" type="checkbox"/><span
+                                        data-i18n="ai.cap.chat">Chat</span></label>
+                                <label class="checkbox-inline"><input id="ai-model-edit-cap-vision"
+                                                                      type="checkbox"/><span
+                                        data-i18n="ai.cap.vision">Vision</span></label>
+                                <label class="checkbox-inline"><input id="ai-model-edit-cap-embedding"
+                                                                      type="checkbox"/><span
+                                        data-i18n="ai.cap.embedding">Embedding</span></label>
                             </div>
-                            <label class="switch switch-sm">
-                                <input id="ai-model-edit-max-tokens-toggle" type="checkbox"/>
-                                <span class="slider"></span>
-                            </label>
                         </div>
-                        <div class="ai-model-param-body hidden" id="ai-model-param-max-tokens-body">
-                            <div class="ai-capacity-control">
-                                <input id="ai-model-edit-max-tokens-range" max="8" min="0" step="1" type="range"
-                                       value="4"/>
-                                <div class="ai-capacity-marks" id="ai-model-edit-max-tokens-marks"></div>
+                    </div>
+
+                    <!-- 段二:调用参数 -->
+                    <div class="ai-modal-section">
+                        <div class="ai-modal-section-label"><span
+                                data-i18n="ai.model_modal.section.params">调用参数</span><span
+                                class="field-hint-icon" data-i18n-title="ai.model_modal.params.hint">ⓘ</span></div>
+
+                        <!-- Temperature 覆盖开关 + slider -->
+                        <div class="ai-model-param" id="ai-model-param-temperature">
+                            <div class="ai-model-param-head">
+                                <div class="ai-model-param-title"><label class="setting-label"
+                                                                         data-i18n="ai.model_modal.temperature">Temperature</label><span
+                                        class="field-hint-icon" data-i18n-title="ai.model_modal.temperature.hint">ⓘ</span>
+                                </div>
+                                <label class="switch switch-sm">
+                                    <input id="ai-model-edit-temperature-toggle" type="checkbox"/>
+                                    <span class="slider"></span>
+                                </label>
                             </div>
-                            <input class="ai-model-param-num" id="ai-model-edit-max-tokens-num" min="1" step="1"
-                                   type="number"
-                                   value="16384"/>
-                        </div>
-                    </div>
-
-                    <!-- 上下文窗口（0.21.21）——toggle 关 = 自动估算（分级兜底）；开 = 手动指定 -->
-                    <div class="ai-model-param" id="ai-model-param-context-window">
-                        <div class="ai-model-param-head">
-                            <div class="ai-model-param-title">
-                                <label class="setting-label"
-                                       data-i18n="ai.model_modal.context_window">上下文窗口</label>
-                                <span class="field-hint-icon"
-                                      data-i18n-title="ai.model_modal.context_window.hint">ⓘ</span>
+                            <div class="ai-model-param-body hidden" id="ai-model-param-temperature-body">
+                                <input id="ai-model-edit-temperature-range" max="2" min="0" step="0.01" type="range"
+                                       value="0.7"/>
+                                <input class="ai-model-param-num" id="ai-model-edit-temperature-num" max="2" min="0"
+                                       step="0.01"
+                                       type="number" value="0.7"/>
                             </div>
-                            <label class="switch switch-sm">
-                                <input id="ai-model-edit-context-window-toggle" type="checkbox"/>
-                                <span class="slider"></span>
-                            </label>
                         </div>
-                        <div class="ai-model-param-body hidden" id="ai-model-param-context-window-body">
-                            <div class="ai-capacity-control">
-                                <input id="ai-model-edit-context-window-range" max="8" min="0" step="1" type="range"
-                                       value="4"/>
-                                <div class="ai-capacity-marks" id="ai-model-edit-context-window-marks"></div>
+
+                        <!-- Max Tokens 覆盖开关 + input -->
+                        <div class="ai-model-param" id="ai-model-param-max-tokens">
+                            <div class="ai-model-param-head">
+                                <div class="ai-model-param-title">
+                                    <label class="setting-label" data-i18n="ai.model_modal.max_tokens">Max Output
+                                        Tokens</label>
+                                    <span class="field-hint-icon" data-i18n-title="ai.model_modal.max_tokens.hint">ⓘ</span>
+                                </div>
+                                <label class="switch switch-sm">
+                                    <input id="ai-model-edit-max-tokens-toggle" type="checkbox"/>
+                                    <span class="slider"></span>
+                                </label>
                             </div>
-                            <input class="ai-model-param-num" data-i18n-ph="ai.model_modal.context_window.ph"
-                                   id="ai-model-edit-context-window-num"
-                                   min="1024" step="1024" type="number"
-                                   value="131072"/>
+                            <div class="ai-model-param-body hidden" id="ai-model-param-max-tokens-body">
+                                <div class="ai-capacity-control">
+                                    <input id="ai-model-edit-max-tokens-range" max="8" min="0" step="1" type="range"
+                                           value="4"/>
+                                    <div class="ai-capacity-marks" id="ai-model-edit-max-tokens-marks"></div>
+                                </div>
+                                <input class="ai-model-param-num" id="ai-model-edit-max-tokens-num" min="1" step="1"
+                                       type="number"
+                                       value="16384"/>
+                            </div>
+                        </div>
+
+                        <!-- 上下文窗口（0.21.21）——toggle 关 = 自动估算（分级兜底）；开 = 手动指定 -->
+                        <div class="ai-model-param" id="ai-model-param-context-window">
+                            <div class="ai-model-param-head">
+                                <div class="ai-model-param-title">
+                                    <label class="setting-label"
+                                           data-i18n="ai.model_modal.context_window">上下文窗口</label>
+                                    <span class="field-hint-icon"
+                                          data-i18n-title="ai.model_modal.context_window.hint">ⓘ</span>
+                                </div>
+                                <label class="switch switch-sm">
+                                    <input id="ai-model-edit-context-window-toggle" type="checkbox"/>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="ai-model-param-body hidden" id="ai-model-param-context-window-body">
+                                <div class="ai-capacity-control">
+                                    <input id="ai-model-edit-context-window-range" max="8" min="0" step="1" type="range"
+                                           value="4"/>
+                                    <div class="ai-capacity-marks" id="ai-model-edit-context-window-marks"></div>
+                                </div>
+                                <input class="ai-model-param-num" data-i18n-ph="ai.model_modal.context_window.ph"
+                                       id="ai-model-edit-context-window-num"
+                                       min="1024" step="1024" type="number"
+                                       value="131072"/>
+                            </div>
+                        </div>
+
+                        <!-- 思考控件形态（0.21.22）：per-model 逃生口，强制下拉或开关 -->
+                        <div class="ai-model-param" id="ai-model-param-thinking-style">
+                            <div class="ai-model-param-head">
+                                <div class="ai-model-param-title"><label class="setting-label"
+                                                                         data-i18n="ai.model_modal.thinking_style">思考控件显示方式（兼容）</label><span
+                                        class="field-hint-icon"
+                                        data-i18n-title="ai.model_modal.thinking_style.hint">ⓘ</span></div>
+                                <select class="ai-model-edit-inline-select" id="ai-model-edit-thinking-style-select">
+                                    <option data-i18n="ai.model_modal.thinking_style.auto" value="auto">自动</option>
+                                    <option data-i18n="ai.model_modal.thinking_style.effort" value="effort">强制强度下拉
+                                    </option>
+                                    <option data-i18n="ai.model_modal.thinking_style.toggle" value="toggle">强制开关
+                                    </option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <!-- 思考强度（0.21.17 + 0.21.18）：reasoning_effort 线值，关=auto(omit)，默认=不发送，自定义留空=不发送 -->
+                        <div class="ai-model-param" id="ai-model-param-reasoning-effort">
+                            <div class="ai-model-param-head">
+                                <div class="ai-model-param-title"><label class="setting-label"
+                                                                         data-i18n="ai.model_modal.reasoning_effort">思考强度</label><span
+                                        class="field-hint-icon"
+                                        data-i18n-title="ai.model_modal.reasoning_effort.hint">ⓘ</span></div>
+                                <label class="switch switch-sm">
+                                    <input id="ai-model-edit-reasoning-effort-toggle" type="checkbox"/>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="ai-model-param-body hidden" id="ai-model-param-reasoning-effort-body">
+                                <!-- 0.21.23: 预设档位 option（minimal..max）由 model-edit.js 按
+                                     shared/effort-levels.js 单源动态渲染，静态只保留默认/none/自定义锚点 -->
+                                <select id="ai-model-edit-reasoning-effort-select">
+                                    <option data-i18n="ai.model_modal.reasoning_effort.default" value="">默认（不发送）
+                                    </option>
+                                    <option data-i18n="ai.model_modal.reasoning_effort.none" value="none">关闭思考（none）
+                                    </option>
+                                    <option data-i18n="ai.model_modal.reasoning_effort.custom" value="custom">自定义…
+                                    </option>
+                                </select>
+                                <input class="ai-model-param-num" data-i18n-ph="ai.model_modal.reasoning_effort.custom_ph"
+                                       hidden
+                                       id="ai-model-edit-reasoning-effort-custom"
+                                       placeholder="留空 = 不发送（模型默认档）" type="text"/>
+                            </div>
                         </div>
                     </div>
 
-                    <!-- 思考控件形态（0.21.22）：per-model 逃生口，强制下拉或开关 -->
-                    <div class="ai-model-param" id="ai-model-param-thinking-style">
-                        <div class="ai-model-param-head">
-                            <div class="ai-model-param-title"><label class="setting-label"
-                                                                     data-i18n="ai.model_modal.thinking_style">思考控件显示方式（兼容）</label><span
-                                    class="field-hint-icon"
-                                    data-i18n-title="ai.model_modal.thinking_style.hint">ⓘ</span></div>
-                            <select class="ai-model-edit-inline-select" id="ai-model-edit-thinking-style-select">
-                                <option data-i18n="ai.model_modal.thinking_style.auto" value="auto">自动</option>
-                                <option data-i18n="ai.model_modal.thinking_style.effort" value="effort">强制强度下拉
-                                </option>
-                                <option data-i18n="ai.model_modal.thinking_style.toggle" value="toggle">强制开关
-                                </option>
-                            </select>
+                    <!-- 段三:高级(自定义参数) -->
+                    <div class="ai-modal-section ai-model-advanced-section">
+                        <div class="ai-modal-section-label"><span
+                                data-i18n="ai.model_modal.section.advanced">高级</span><span
+                                class="field-hint-icon" data-i18n-title="ai.model_modal.custom_params.hint">ⓘ</span></div>
+                        <div class="ai-model-custom-params" id="ai-model-edit-custom-params">
+                            <!-- 由 JS 动态渲染 -->
                         </div>
+                        <button class="btn btn-small ai-model-custom-params-add"
+                                data-i18n="ai.model_modal.custom_params.add"
+                                id="ai-model-edit-custom-params-add" type="button">+
+                            添加参数
+                        </button>
                     </div>
-
-                    <!-- 思考强度（0.21.17 + 0.21.18）：reasoning_effort 线值，关=auto(omit)，默认=不发送，自定义留空=不发送 -->
-                    <div class="ai-model-param" id="ai-model-param-reasoning-effort">
-                        <div class="ai-model-param-head">
-                            <div class="ai-model-param-title"><label class="setting-label"
-                                                                     data-i18n="ai.model_modal.reasoning_effort">思考强度</label><span
-                                    class="field-hint-icon"
-                                    data-i18n-title="ai.model_modal.reasoning_effort.hint">ⓘ</span></div>
-                            <label class="switch switch-sm">
-                                <input id="ai-model-edit-reasoning-effort-toggle" type="checkbox"/>
-                                <span class="slider"></span>
-                            </label>
-                        </div>
-                        <div class="ai-model-param-body hidden" id="ai-model-param-reasoning-effort-body">
-                            <!-- 0.21.23: 预设档位 option（minimal..max）由 model-edit.js 按
-                                 shared/effort-levels.js 单源动态渲染，静态只保留默认/none/自定义锚点 -->
-                            <select id="ai-model-edit-reasoning-effort-select">
-                                <option data-i18n="ai.model_modal.reasoning_effort.default" value="">默认（不发送）
-                                </option>
-                                <option data-i18n="ai.model_modal.reasoning_effort.none" value="none">关闭思考（none）
-                                </option>
-                                <option data-i18n="ai.model_modal.reasoning_effort.custom" value="custom">自定义…
-                                </option>
-                            </select>
-                            <input class="ai-model-param-num" data-i18n-ph="ai.model_modal.reasoning_effort.custom_ph"
-                                   hidden
-                                   id="ai-model-edit-reasoning-effort-custom"
-                                   placeholder="留空 = 不发送（模型默认档）" type="text"/>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 段三:高级(自定义参数) -->
-                <div class="ai-modal-section ai-model-advanced-section">
-                    <div class="ai-modal-section-label"><span
-                            data-i18n="ai.model_modal.section.advanced">高级</span><span
-                            class="field-hint-icon" data-i18n-title="ai.model_modal.custom_params.hint">ⓘ</span></div>
-                    <div class="ai-model-custom-params" id="ai-model-edit-custom-params">
-                        <!-- 由 JS 动态渲染 -->
-                    </div>
-                    <button class="btn btn-small ai-model-custom-params-add"
-                            data-i18n="ai.model_modal.custom_params.add"
-                            id="ai-model-edit-custom-params-add" type="button">+
-                        添加参数
-                    </button>
-                </div>
-
-                <p class="modal-error" id="ai-model-edit-error"></p>
-                <div class="modal-actions">
-                    <button class="btn btn-small" data-i18n="ai.model_modal.cancel" id="ai-model-edit-cancel">取消
-                    </button>
-                    <button class="btn btn-primary btn-continue" data-i18n="ai.model_modal.save_continue"
-                            id="ai-model-edit-continue">继续添加
-                    </button>
-                    <button class="btn btn-primary" data-i18n="ai.model_modal.save" id="ai-model-edit-save">保存
-                    </button>
                 </div>
             </div>
         </div>

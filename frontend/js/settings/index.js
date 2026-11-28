@@ -740,7 +740,7 @@ document.getElementById("close-btn")?.addEventListener("click", hideSettingsWind
 //   2. 正在录制热键 → 录制流程会 preventDefault 吞键，此处不处理
 //   3. 否则调用 hide_settings_window
 document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
     // 有 modal 打开：让 modal 内部的 Escape 处理器负责关闭
     // 检查 cleanup modal / log modal / 其他 modal-overlay
     const cleanupModalOpen = document.getElementById("le-cleanup-modal")?.hasAttribute("hidden") === false;

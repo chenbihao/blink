@@ -136,9 +136,43 @@
     padding-top: 8px;
 }
 
-/* AI 弹窗底部按钮统一尺寸；主次层级只由颜色/边框表达。 */
-#ai-modal-overlay .modal-actions > button,
-#ai-model-edit-overlay .modal-actions > button {
+.modal-card.ai-edit-modal {
+    display: flex;
+    flex-direction: column;
+    width: clamp(560px, 68vw, 760px);
+    min-width: 0;
+    max-width: calc(100vw - 2 * var(--space-lg));
+    max-height: min(90vh, calc(100vh - 2 * var(--space-lg)));
+    padding: 0;
+    overflow: hidden;
+}
+
+.ai-edit-modal-header {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm) var(--space-lg);
+    padding: var(--space-md) var(--space-xl);
+    border-bottom: 1px solid var(--surface);
+}
+
+.ai-edit-modal-header h3 {
+    margin: 0;
+}
+
+.ai-edit-modal-heading {
+    flex: 1 1 10rem;
+    min-width: 0;
+}
+
+.ai-edit-modal-header .modal-actions {
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+    padding: 0;
+}
+
+.ai-edit-modal-header .modal-actions > button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -149,9 +183,25 @@
     line-height: 1.3;
 }
 
-#ai-modal-overlay .modal-actions,
-#ai-model-edit-overlay .modal-actions {
-    padding-top: 12px;
+.ai-edit-modal-header .modal-error {
+    flex-basis: 100%;
+    max-height: 25vh;
+    min-height: 0;
+    overflow: auto;
+    overflow-wrap: anywhere;
+}
+
+.ai-edit-modal-header .modal-error:empty {
+    display: none;
+}
+
+.ai-edit-modal-body {
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: var(--space-md) var(--space-xl) var(--space-lg);
+    scrollbar-width: thin;
+    scrollbar-color: var(--surface-2) transparent;
 }
 
 /* AI 供应商 modal 三段分区(0.9.4)——品牌 · 连接 · 模型 */
@@ -811,18 +861,13 @@
     table-layout: fixed;
 }
 
-/* 列宽通过 colgroup 显式指定;比例保持 Model ID 稍宽,启用/操作按内容够用 */
-.ai-models-table col.col-id {
-    width: auto;
-}
-
-/* 剩余空间 */
+/* Model ID 与显示名称均分固定列以外的空间。 */
 .ai-models-table col.col-drag {
     width: 28px;
 }
 
-.ai-models-table col.col-name {
-    width: 32%;
+.ai-models-table col.col-caps {
+    width: 164px;
 }
 
 .ai-models-table col.col-enabled {
@@ -830,7 +875,7 @@
 }
 
 .ai-models-table col.col-actions {
-    width: 90px;
+    width: 76px;
 }
 
 .ai-models-table th {
@@ -985,8 +1030,10 @@
 .ai-model-edit-provider-info {
     font-size: var(--text-sm);
     color: var(--text-faint);
-    padding: 0 0 12px;
-    margin: -6px 0 0;
+    margin-top: var(--space-2xs);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* 只读输入框灰化样式已抽到 components/input.css（.input-wide.input-readonly 双 class，无 !important） */
@@ -994,6 +1041,7 @@
 .ai-model-edit-id-wrap {
     position: relative;
     flex: 1;
+    min-width: 0;
 }
 
 .ai-model-edit-id-wrap input {
@@ -1075,10 +1123,10 @@
 }
 
 .ai-model-param-head {
-    display: grid;
-    grid-template-columns: var(--settings-label-width) minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: var(--space-sm) var(--space-md);
 }
 
 .ai-model-param-head .setting-label {
@@ -1086,35 +1134,35 @@
 }
 
 .ai-model-param-title {
-    display: inline-flex;
+    display: flex;
+    flex: 1 1 auto;
     align-items: center;
-    gap: 6px;
+    gap: var(--space-xs);
     min-width: 0;
-    width: var(--settings-label-width);
 }
 
 #ai-model-edit-overlay .ai-model-param-title .setting-label {
     width: auto;
-    flex: 0 1 auto;
+    flex-shrink: 1;
+    overflow-wrap: anywhere;
 }
 
 .ai-model-param-head > .switch,
 .ai-model-param-head > .ai-model-edit-inline-select {
-    margin-left: 0;
-    justify-self: start;
+    margin-inline-start: auto;
 }
 
 /* 0.21.22: thinking_style 行内 select（紧凑，放在 param-head 右侧） */
 .ai-model-edit-inline-select {
-    min-width: 140px;
-    flex-shrink: 0;
+    min-width: min(140px, 100%);
+    max-width: 100%;
 }
 
 .ai-model-param-body {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 8px 0 4px calc(var(--settings-label-width) + 12px);
+    padding: var(--space-sm) 0 var(--space-2xs);
 }
 
 .ai-model-param-body input[type="range"] {
@@ -1591,7 +1639,8 @@
     white-space: nowrap;
 }
 
-.ai-cap-chat {
+.ai-cap-chat,
+.ai-cap-vision {
     background: var(--accent-bg);
     color: var(--accent);
 }
@@ -1607,20 +1656,16 @@
     color: color-mix(in srgb, var(--tint-purple) 65%, var(--text));
 }
 
-/* 模型表格能力列 */
-.ai-models-table col.col-caps {
-    width: 110px;
-}
-
-.ai-models-table-caps {
-    white-space: nowrap;
-    overflow: hidden;
+.ai-cap-overflow {
+    color: var(--text-dim);
+    font-size: var(--text-xs);
 }
 
 /* 模型编辑 modal 能力复选框 */
 .ai-model-cap-checks {
     display: flex;
-    gap: 16px;
+    flex-wrap: wrap;
+    gap: var(--space-xs) var(--space-lg);
     align-items: center;
 }
 

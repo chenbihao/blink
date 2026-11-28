@@ -1422,7 +1422,7 @@ export const zh = {
     "ai.model.col.capabilities": "能力",
     "ai.cap.chat": "Chat",
     "ai.cap.embedding": "Embedding",
-    "ai.cap.vision": "视觉输入",
+    "ai.cap.vision": "Vision",
     "ai.model_modal.capabilities": "能力",
     "ai.model_modal.title.add": "添加模型",
     "ai.model_modal.title.edit": "编辑模型",

@@ -57,7 +57,9 @@ export function openAIModelEditModal(providerId, modelId) {
 
     const $ = (id) => document.getElementById(id);
     $("ai-model-edit-title").textContent = t(isEdit ? "ai.model_modal.title.edit" : "ai.model_modal.title.add");
-    $("ai-model-edit-provider-info").textContent = t("ai.model_modal.provider_info", {name: provider.display_name});
+    const providerInfo = $("ai-model-edit-provider-info");
+    providerInfo.textContent = t("ai.model_modal.provider_info", {name: provider.display_name});
+    providerInfo.title = providerInfo.textContent;
 
     // 新增模式：隐藏调用参数 & 高级段；编辑模式：显示全部
     const paramsSection = document.getElementById("ai-model-param-temperature")?.closest(".ai-modal-section");
@@ -101,6 +103,7 @@ export function openAIModelEditModal(providerId, modelId) {
     $("ai-model-edit-error").textContent = "";
     const overlay = $("ai-model-edit-overlay");
     overlay.classList.remove('hidden');
+    overlay.querySelector(".ai-edit-modal-body").scrollTop = 0;
     setTimeout(() => idInput.focus(), 40);
 }
 
@@ -481,7 +484,7 @@ async function validateAndSaveModel() {
     const cleanedCustom = (aiState._modelEditDraft.custom_parameters || []).filter((cp) => (cp.key || "").trim().length > 0);
 
     // 收集能力复选框
-    const selectedCaps = ["chat", "embedding", "vision"].filter((cap) => {
+    const selectedCaps = ["chat", "vision", "embedding"].filter((cap) => {
         const cb = document.getElementById(`ai-model-edit-cap-${cap}`);
         return cb && cb.checked;
     });
@@ -570,9 +573,7 @@ async function saveModelEdit() {
     if (!ok) return;
     closeAIModelEditModal();
     // 通过回调调用 provider.js 的函数（避免循环依赖）
-    const expandedIds = aiState._getExpandedProviderIds ? aiState._getExpandedProviderIds() : [];
-    if (aiState._renderAIProviders) aiState._renderAIProviders();
-    if (aiState._restoreExpandedProviderIds) aiState._restoreExpandedProviderIds(expandedIds);
+    aiState._renderAIProviders?.();
     renderAITierSelects();
     renderAITierBanner();
 }
@@ -596,9 +597,7 @@ async function saveAndContinueModelEdit() {
     // toast
     showModelSavedToast();
     // 刷新列表（让用户看到刚加的模型出现在 tier select 等处）
-    const expandedIds = aiState._getExpandedProviderIds ? aiState._getExpandedProviderIds() : [];
-    if (aiState._renderAIProviders) aiState._renderAIProviders();
-    if (aiState._restoreExpandedProviderIds) aiState._restoreExpandedProviderIds(expandedIds);
+    aiState._renderAIProviders?.();
     renderAITierSelects();
     renderAITierBanner();
 }
@@ -684,9 +683,10 @@ export function bindAIModelEditModalEvents() {
             }
         });
         idInput.addEventListener("keydown", (e) => {
-            if (e.key === "Escape") {
+            if (e.key === "Escape" && !e.isComposing && !e.repeat) {
                 const dropdown = $("ai-model-edit-fetch-dropdown");
                 if (dropdown && !dropdown.classList.contains('hidden')) {
+                    e.preventDefault();
                     e.stopPropagation();
                     closeModelFetchDropdown();
                 }

@@ -2,7 +2,7 @@
 //!
 //! 包含：
 //! - renderAIProviders — 供应商列表（accordion + 模型表格 + 拖动排序）
-//! - getExpandedProviderIds / restoreExpandedProviderIds — accordion 状态保存/恢复
+//! - getExpandedProviderIds — 重绘时保留 accordion 展开状态
 //! - toggleModelEnabled / guideAddModelForProvider / deleteModelFromProvider — 模型操作
 //! - AI_PRESET_CATALOG / guessPresetForProvider / AI_PRESET_GROUPS / renderPresetList / applyAIPresetToModal — preset 目录
 //! - uniqueDisplayName — 唯一名生成
@@ -33,8 +33,10 @@ export function renderAIProviders() {
         document.getElementById("ai-add-provider")?.addEventListener("click", () => openAIProviderModal());
         return;
     }
+    const expandedIds = new Set(getExpandedProviderIds(container));
     const cards = providers
         .map((p) => {
+            const isExpanded = expandedIds.has(p.id);
             const kindLabel = AI_KIND_LABEL[p.kind] || p.kind;
             const models = p.models || [];
             const modelSummary = models.map((m) => m.id).join(", ");
@@ -71,13 +73,16 @@ export function renderAIProviders() {
                     const paramsBadge = hasParams
                         ? `<span class="ai-model-params-badge" title="${escapeAttr(t("ai.model.params_badge.title"))}">${escapeHtml(t("ai.model.params_badge"))}</span>`
                         : "";
-                    const caps = (m.capabilities || ["chat"]);
-                    const capsHtml = caps.map((cap) => `<span class="ai-cap-badge ai-cap-${escapeAttr(cap)}">${escapeHtml(t("ai.cap." + cap))}</span>`).join("");
+                    const caps = (m.capabilities || ["chat"]).map((id) => ({id, label: t("ai.cap." + id)}));
+                    const capsHtml = caps.slice(0, 2).map(({id, label}) =>
+                        `<span class="ai-cap-badge ai-cap-${escapeAttr(id)}">${escapeHtml(label)}</span>`).join("");
+                    const capsTitle = caps.length > 2 ? ` title="${escapeAttr(caps.map(({label}) => label).join(", "))}"` : "";
+                    const capsOverflow = capsTitle ? `<span aria-hidden="true" class="ai-cap-overflow">…</span>` : "";
                     return `<tr data-model-id="${escapeAttr(m.id)}" data-provider-id="${escapeAttr(p.id)}">
                 <td class="ai-model-drag-cell"><span class="ai-model-drag-handle" title="${escapeAttr(t("ai.model.drag"))}">⋮⋮</span></td>
                 <td class="ai-models-table-id" title="${escapeAttr(m.id)}">${escapeHtml(m.id)}${paramsBadge}</td>
                 <td title="${escapeAttr(m.display_name || m.id)}">${escapeHtml(m.display_name || m.id)}</td>
-                <td class="ai-models-table-caps">${capsHtml}</td>
+                <td class="ai-models-table-caps"${capsTitle}>${capsHtml}${capsOverflow}</td>
                 <td>
                   <label class="switch switch-sm">
                     <input type="checkbox" class="ai-model-toggle" data-model-id="${escapeAttr(m.id)}" data-provider-id="${escapeAttr(p.id)}" ${enabled ? "checked" : ""} />
@@ -98,7 +103,7 @@ export function renderAIProviders() {
         <div class="ai-provider-card" data-provider-id="${escapeAttr(p.id)}">
           <div class="ai-provider-header" data-provider-id="${escapeAttr(p.id)}">
             <span class="ai-provider-drag-handle" draggable="true" title="${escapeAttr(t("ai.provider.drag"))}">⋮⋮</span>
-            <span class="ai-provider-chevron">▸</span>
+            <span class="ai-provider-chevron">${isExpanded ? "▾" : "▸"}</span>
             <span class="ai-provider-mono${monoCjkCls}" data-tint="${preset.tint}">${escapeHtml(monogram)}</span>
             <div class="ai-provider-info">
               <div class="ai-provider-title">${escapeHtml(p.display_name)}</div>
@@ -112,7 +117,7 @@ export function renderAIProviders() {
 <button class="ai-provider-edit" data-provider-id="${escapeAttr(p.id)}" title="${escapeAttr(t("ai.provider.edit"))}">${iconHTML("pencil")}</button>
 <button class="ai-provider-delete" data-provider-id="${escapeAttr(p.id)}" title="${escapeAttr(t("ai.provider.delete"))}">${iconHTML("x")}</button>
           </div>
-          <div class="ai-provider-models hidden">${modelsTable}</div>
+          <div class="ai-provider-models${isExpanded ? "" : " hidden"}">${modelsTable}</div>
         </div>`;
         })
         .join("");
@@ -241,18 +246,15 @@ export function renderAIProviders() {
         if (reordered.length !== previousModels.length) return;
 
         provider.models = reordered;
-        const expandedIds = getExpandedProviderIds();
         saveAIConfig()
             .then(() => {
                 renderAIProviders();
-                restoreExpandedProviderIds(expandedIds);
                 renderAITierSelects();
                 renderAITierBanner();
             })
             .catch((e) => {
                 provider.models = previousModels;
                 renderAIProviders();
-                restoreExpandedProviderIds(expandedIds);
                 console.error("[ai] reorder models failed:", e);
             });
     }
@@ -325,30 +327,11 @@ export function renderAIProviders() {
     }
 }
 
-/** 获取当前展开的供应商 ID 列表（用于 model 保存后恢复展开态） */
-export function getExpandedProviderIds() {
-    const container = document.getElementById("ai-providers-container");
-    if (!container) return [];
+/** 在替换列表前读取当前展开的供应商。 */
+function getExpandedProviderIds(container) {
     return Array.from(container.querySelectorAll(".ai-provider-card"))
         .filter((card) => card.querySelector(".ai-provider-chevron")?.textContent === "▾")
         .map((card) => card.dataset.providerId);
-}
-
-/** 恢复展开状态 */
-export function restoreExpandedProviderIds(ids) {
-    const container = document.getElementById("ai-providers-container");
-    if (!container) return;
-    ids.forEach((id) => {
-        const card = container.querySelector(`.ai-provider-card[data-provider-id="${CSS.escape(id)}"]`);
-        if (card) {
-            const modelsDiv = card.querySelector(".ai-provider-models");
-            const chevron = card.querySelector(".ai-provider-chevron");
-            if (modelsDiv && chevron) {
-                modelsDiv.classList.remove('hidden');
-                chevron.textContent = "▾";
-            }
-        }
-    });
 }
 
 function toggleModelEnabled(providerId, modelId, enabled) {
@@ -416,9 +399,7 @@ async function deleteModelFromProvider(providerId, modelId) {
         console.error("[ai] delete model failed:", e);
         return;
     }
-    const expandedIds = getExpandedProviderIds();
     renderAIProviders();
-    restoreExpandedProviderIds(expandedIds);
     renderAITierSelects();
     renderAITierBanner();
 }
@@ -877,6 +858,7 @@ export function openAIProviderModal(editProviderId) {
     const errEl = $("ai-modal-error");
     if (errEl) errEl.textContent = "";
     overlay.classList.remove('hidden');
+    overlay.querySelector(".ai-edit-modal-body").scrollTop = 0;
     setTimeout(() => $("ai-modal-display-name")?.focus(), 40);
 }
 

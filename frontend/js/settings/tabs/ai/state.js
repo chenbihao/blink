@@ -40,8 +40,6 @@ export const aiState = {
 
     // ── 跨模块回调（编排层注册，避免循环依赖）──────────────────
     _renderAIProviders: null,             // 重渲染供应商列表
-    _getExpandedProviderIds: null,        // 获取当前展开的供应商 ID
-    _restoreExpandedProviderIds: null,    // 恢复展开状态
 };
 
 /** 默认 AI 配置 */
@@ -84,9 +82,14 @@ export function defaultAIConfig() {
 let lastLoadedRaw = null;
 let saveChain = Promise.resolve();
 
-/** 记录最近一次加载的配置快照（loadAIConfig 成功后调）。 */
+/** 保存比较基线，模型等嵌套字段也必须与可编辑对象隔离。 */
 export function snapshotLoadedAIConfig(cfg) {
-    lastLoadedRaw = cfg;
+    lastLoadedRaw = structuredClone(cfg);
+}
+
+/** 当前保存队列。重读配置可等待该批保存，并用 Promise 身份判定读取是否过期。 */
+export function queuedAIConfigSaves() {
+    return saveChain;
 }
 
 function topLevelChangedKeys(local, baseline) {
@@ -109,7 +112,7 @@ function topLevelChangedKeys(local, baseline) {
  * 0.28.28：先取后端最新值，把本页有改动的顶层字段合并上去再保存——
  * 本页未触碰的字段（如刚同步进来的供应商）不会被旧对象覆盖；
  * 本地无任何改动时保存最新值（幂等）。
- * 读取失败保留现有内容并抛错（不降级为默认空配置继续保存）。
+ * 预读失败时按现有本地配置保存，写入失败则保留本地修改并抛错。
  */
 export async function saveAIConfig() {
     const run = saveChain.then(doSaveAIConfig);
@@ -123,30 +126,37 @@ async function doSaveAIConfig() {
     if (!local || typeof local !== "object") {
         throw new Error("AI 配置未加载，已取消保存（避免空配置覆盖）");
     }
-    let payload = local;
+    const baseline = lastLoadedRaw;
+    let latest;
     try {
-        const latest = await invoke("get_config_section", {key: "app.ai"});
-        if (latest && typeof latest === "object") {
-            const changed = topLevelChangedKeys(local, lastLoadedRaw);
-            if (changed === null) {
-                payload = {...latest, ...local};
-            } else if (changed.size > 0) {
-                payload = JSON.parse(JSON.stringify(latest));
-                for (const key of changed) {
-                    payload[key] = local[key];
-                }
-            } else {
-                payload = latest;  // 本页无改动：保存最新值（幂等，不覆盖）
-            }
-        }
+        latest = await invoke("get_config_section", {key: "app.ai"});
     } catch (e) {
         // 后端预读失败：保留本地内容继续保存（与旧行为一致），记录可诊断日志
         console.warn("saveAIConfig: 预读最新配置失败，按本地对象保存", e);
     }
+
+    const localAtWrite = structuredClone(local);
+    let payload = {...localAtWrite};
+    if (latest && typeof latest === "object") {
+        const changed = topLevelChangedKeys(localAtWrite, baseline);
+        if (changed === null) {
+            payload = {...latest, ...localAtWrite};
+        } else {
+            payload = {...latest};
+            for (const key of changed) {
+                payload[key] = localAtWrite[key];
+            }
+        }
+    }
+
     await saveConfig("ai_config", payload);
-    // 收敛：本页状态与基线 = 已保存载荷（后续编辑以此为 diff 基线）
-    aiState.currentAIConfig = payload;
     snapshotLoadedAIConfig(payload);
+    // 保留发出写入后才发生的编辑，下一次保存会继续提交这些字段。
+    const current = {...payload};
+    for (const key of topLevelChangedKeys(local, localAtWrite)) {
+        current[key] = local[key];
+    }
+    aiState.currentAIConfig = current;
 }
 
 // ── HTML 转义 helpers ──────────────────────────────────────

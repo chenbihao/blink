@@ -8,7 +8,7 @@
 //!
 //! 依赖所有子模块：state / tier / provider / model-edit / skill
 
-import {aiState, defaultAIConfig, saveAIConfig, snapshotLoadedAIConfig} from "./state.js";
+import {aiState, defaultAIConfig, queuedAIConfigSaves, saveAIConfig, snapshotLoadedAIConfig} from "./state.js";
 import {renderAITierBanner, renderAITierSelects, renderMainWindowModelSelect, renderTitleModelSelect} from "./tier.js";
 import {
     closeAIProviderModal,
@@ -20,7 +20,7 @@ import {
     triggerProviderModelFetch,
     updateCompatDialectRowVisible
 } from "./provider.js";
-import {bindAIModelEditModalEvents} from "./model-edit.js";
+import {bindAIModelEditModalEvents, closeAIModelEditModal} from "./model-edit.js";
 import {initSkillImportHandlers, loadSkillList, showSkillImportPanel} from "./skill.js";
 import {clampAIHardTimeoutMs, effectiveAIHardTimeoutMs, memoryExpertVisibility,} from "./semantics.js";
 import {confirmDialog, invoke, listen} from "../../../shared/tauri.js";
@@ -36,7 +36,7 @@ let permissionConfig = {...defaultPermissionConfig};
  * 初始化 AI Tab
  */
 export function initAITab() {
-    loadAIConfig();
+    void reloadAIConfig();
     // 0.28.28：订阅 ai_config 配置广播（WebDAV 同步/其他窗口写入）→ 重读
     // 最新供应商/模型/档位与密钥状态；初始化与可重复刷新分离，事件处理
     // 读取当前配置（getter），不再依赖初始化时捕获的旧对象。
@@ -84,20 +84,20 @@ export function reloadAIConfig() {
  * 加载 AI 配置
  */
 async function loadAIConfig() {
+    const saves = queuedAIConfigSaves();
+    // 本页写入也会触发广播。等保存队列完成，避免重读替换队列里的编辑。
+    await saves;
+    let cfg;
     try {
-        const cfg = await invoke("get_config_section", {key: "app.ai"});
-        if (cfg && typeof cfg === "object") {
-            aiState.currentAIConfig = cfg;
-        } else if (!aiState.currentAIConfig) {
-            // 仅在没有任何可用配置时退回默认（重读失败不得用空配置覆盖现状）
-            aiState.currentAIConfig = defaultAIConfig();
-        }
+        cfg = await invoke("get_config_section", {key: "app.ai"});
     } catch (e) {
+        if (aiConfigReloadOutdated(saves)) return;
         // 0.28.28：读取失败保留现有内容（不写空配置），可恢复错误可见
         console.error("get_config_section app.ai failed:", e);
         showLoadError(e);
         if (!aiState.currentAIConfig) {
             aiState.currentAIConfig = defaultAIConfig();
+            snapshotLoadedAIConfig(aiState.currentAIConfig);
         }
         if (document.getElementById("ai-providers")) {
             applyAIConfigToUI();
@@ -105,8 +105,15 @@ async function loadAIConfig() {
         }
         return;
     }
-    normalizeAIConfig(aiState.currentAIConfig);
-    snapshotLoadedAIConfig(aiState.currentAIConfig);
+    if (aiConfigReloadOutdated(saves)) return;
+    if (cfg && typeof cfg === "object") {
+        normalizeAIConfig(cfg);
+        aiState.currentAIConfig = cfg;
+        snapshotLoadedAIConfig(cfg);
+    } else if (!aiState.currentAIConfig) {
+        aiState.currentAIConfig = defaultAIConfig();
+        snapshotLoadedAIConfig(aiState.currentAIConfig);
+    }
     // 密钥存在性 + 掩码提示并行查询
     aiState.hasSecretMap = new Map();
     aiState.secretHintMap = new Map();
@@ -138,8 +145,15 @@ async function loadAIConfig() {
         permissionConfig = {...defaultPermissionConfig};
     }
 
+    if (aiConfigReloadOutdated(saves)) return;
     applyAIConfigToUI();
     bindAIEvents();
+}
+
+function aiConfigReloadOutdated(saves) {
+    if (saves === queuedAIConfigSaves()) return false;
+    reloadQueued = true;
+    return true;
 }
 
 function normalizeAIConfig(cfg) {
@@ -611,13 +625,17 @@ function bindAIEvents() {
         dropdown.classList.add('hidden');
     });
     document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-            const modelOverlay = $("ai-model-edit-overlay");
-            if (modelOverlay && !modelOverlay.classList.contains('hidden')) return;
-            const overlay = $("ai-modal-overlay");
-            if (overlay && !overlay.classList.contains('hidden')) {
-                closeAIProviderModal();
-            }
+        if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
+        const modelOverlay = $("ai-model-edit-overlay");
+        if (modelOverlay && !modelOverlay.classList.contains('hidden')) {
+            e.preventDefault();
+            closeAIModelEditModal();
+            return;
+        }
+        const overlay = $("ai-modal-overlay");
+        if (overlay && !overlay.classList.contains('hidden')) {
+            e.preventDefault();
+            closeAIProviderModal();
         }
     });
 
