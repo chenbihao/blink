@@ -19,6 +19,13 @@
         else document.documentElement.setAttribute("data-theme", theme);
     }
 
+    /** 应用底色透明度：磨砂生效时透出窗口下方的系统模糊层，其余情况保持不透明。 */
+    function applyGlassOpacity(opacity) {
+        const value = Number(opacity);
+        const glass = Number.isFinite(value) && value > 0 && value < 1;
+        document.documentElement.style.setProperty('--glass-opacity', glass ? value : 1);
+    }
+
     /** 渲染菜单项（复用窗口时可反复调用）。 */
     function renderMenu(items) {
         displayedMenuId = items.find(item => item.menuId)?.menuId || '';
@@ -75,8 +82,9 @@
     }
 
     /** 后端复用窗口时通过 eval 直接调用此入口（emit 在隐藏态会被 WebView2 丢弃）。 */
-    window.__renderContextMenu = function (itemsArray, theme) {
+    window.__renderContextMenu = function (itemsArray, theme, glassOpacity) {
         if (theme) applyTheme(theme);
+        applyGlassOpacity(glassOpacity);
         renderMenu(itemsArray);
     };
 
@@ -119,6 +127,7 @@
     // ── 初始渲染（从 URL 参数，首次创建窗口时）──
     const params = new URLSearchParams(window.location.search);
     applyTheme(params.get("theme") || "dark");
+    applyGlassOpacity(params.get("glass"));
     try {
         const initialItems = JSON.parse(params.get('items') || '[]');
         renderMenu(initialItems);
@@ -132,6 +141,7 @@
         const pending = await invoke('take_context_menu_payload');
         if (pending) {
             applyTheme(pending.theme || 'dark');
+            applyGlassOpacity(pending.glassOpacity);
             renderMenu(JSON.parse(pending.items || '[]'));
         }
     } catch (e) {
@@ -142,8 +152,9 @@
     // 注意：此事件目前未被后端 emit（后端改用 eval 调 __renderContextMenu），
     // 保留 listener 作为未来 emit 方案的预留。
     listen("blink://context-menu-data", (event) => {
-        const {items, theme} = event.payload;
+        const {items, theme, glassOpacity} = event.payload;
         if (theme) applyTheme(theme);
+        applyGlassOpacity(glassOpacity);
         try {
             renderMenu(JSON.parse(items || '[]'));
         } catch (e) {

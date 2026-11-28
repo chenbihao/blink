@@ -59,6 +59,7 @@
         <div class="panel active" id="general">
             <h2 data-i18n="panel.general">通用</h2>
             <p class="panel-lede" data-i18n="general.lede">全局偏好：主题、语言、历史与结果条数上限。</p>
+            <h3 class="section-heading" data-i18n="general.section.app">应用</h3>
             <div class="setting-row">
                 <label class="setting-label" data-i18n="general.auto_start.label">开机自启<span class="field-hint-icon"
                                                                                                 data-i18n-title="general.auto_start.hint">ⓘ</span></label>
@@ -66,6 +67,7 @@
                     <input id="auto-start" type="checkbox"/>
                     <span class="checkmark"></span>
                 </label>
+                <span id="auto-start-status" class="setting-hint" role="status" hidden></span>
             </div>
             <div class="setting-row">
                 <!-- 0.28.27：镜像优先偏好（本机 network 分片，不随 WebDAV 同步） -->
@@ -77,19 +79,20 @@
                 </label>
             </div>
             <p class="panel-hint hidden" id="prefer-cn-mirror-status"></p>
+            <h3 class="section-heading" data-i18n="general.section.appearance">外观</h3>
             <div class="setting-row">
-                <label class="setting-label" data-i18n="general.language.label">语言<span class="field-hint-icon"
+                <label class="setting-label" for="language" data-i18n="general.language.label">语言<span class="field-hint-icon"
                                                                                           data-i18n-title="general.language.hint">ⓘ</span></label>
-                <select id="language">
+                <select id="language" class="settings-select">
                     <!-- 语言名用各自语言显示，不参与 i18n -->
                     <option selected value="zh">中文</option>
                     <option value="en">English</option>
                 </select>
             </div>
             <div class="setting-row">
-                <label class="setting-label" data-i18n="general.theme.label">主题<span class="field-hint-icon"
+                <label class="setting-label" for="theme" data-i18n="general.theme.label">主题<span class="field-hint-icon"
                                                                                        data-i18n-title="general.theme.hint">ⓘ</span></label>
-                <select id="theme">
+                <select id="theme" class="settings-select">
                     <option data-i18n="general.theme.auto" value="auto">跟随系统</option>
                     <optgroup label="Blink">
                         <option data-i18n="general.theme.light" value="light">浅色</option>
@@ -202,11 +205,22 @@
                 </select>
             </div>
             <div class="setting-row">
-                <label class="setting-label" data-i18n="general.window_opacity.label">窗口透明度<span
+                <label class="setting-label" for="window-acrylic" data-i18n="general.window_acrylic.label">磨砂质感<span
+                        class="field-hint-icon" data-i18n-title="general.window_acrylic.hint">ⓘ</span></label>
+                <label class="checkbox">
+                    <input id="window-acrylic" type="checkbox"/>
+                    <span class="checkmark"></span>
+                </label>
+            </div>
+            <p id="window-acrylic-status" class="panel-hint hidden" role="status"></p>
+            <div class="setting-row">
+                <label class="setting-label" for="window-opacity" data-i18n="general.window_opacity.label">窗口透明度<span
                         class="field-hint-icon" data-i18n-title="general.window_opacity.hint">ⓘ</span></label>
                 <input id="window-opacity" max="100" min="20" step="1" type="range" value="100"/>
                 <span id="window-opacity-value">100%</span>
             </div>
+
+            <h3 class="section-heading" data-i18n="general.section.search">搜索</h3>
             <div class="setting-row">
                 <label class="setting-label" data-i18n="general.history_enabled.label">记录搜索历史<span
                         class="field-hint-icon" data-i18n-title="general.history_enabled.hint">ⓘ</span></label>
@@ -230,16 +244,6 @@
                     </div>
                 </div>
             </div>
-            <div class="setting-row">
-                <label for="wheel-mode" class="setting-label" data-i18n="general.wheel_mode.label">主窗口滚轮行为<span
-                        class="field-hint-icon" data-i18n-title="general.wheel_mode.hint">ⓘ</span></label>
-                <select id="wheel-mode">
-                    <option value="step" data-i18n="general.wheel_mode.step">逐条滚动</option>
-                    <option value="page" data-i18n="general.wheel_mode.page">整页翻页</option>
-                </select>
-            </div>
-            <p id="wheel-mode-status" class="hidden" role="status" aria-live="polite"></p>
-
             <div class="setting-row">
                 <label class="setting-label" data-i18n="general.page_size.label">每页条数<span class="field-hint-icon"
                                                                                                data-i18n-title="general.page_size.hint">ⓘ</span></label>
@@ -270,6 +274,15 @@
                     </div>
                 </div>
             </div>
+            <div class="setting-row">
+                <label for="wheel-mode" class="setting-label" data-i18n="general.wheel_mode.label">主窗口滚轮行为<span
+                        class="field-hint-icon" data-i18n-title="general.wheel_mode.hint">ⓘ</span></label>
+                <select id="wheel-mode" class="settings-select">
+                    <option value="step" data-i18n="general.wheel_mode.step">逐条滚动</option>
+                    <option value="page" data-i18n="general.wheel_mode.page">整页翻页</option>
+                </select>
+            </div>
+            <p id="wheel-mode-status" class="hidden" role="status" aria-live="polite"></p>
 
             <!-- 0.8.3 §4.9 输入补全（Ghost Text，0.8.1 §2.8）已挪至「上下文感知」面板 -->
         </div>

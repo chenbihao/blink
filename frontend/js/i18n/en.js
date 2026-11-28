@@ -324,6 +324,9 @@ export const en = {
     "about.lede": "Version, tech stack, and source repository.",
 
     // ── General tab ──
+    "general.section.app": "Application",
+    "general.section.appearance": "Appearance",
+    "general.section.search": "Search",
     "general.auto_start.label": "Launch at startup",
     "general.auto_start.hint": "Start automatically on boot",
     "general.prefer_cn_mirror.label": "Prefer CN mirrors for downloads",
@@ -353,6 +356,8 @@ export const en = {
 
     "general.window_opacity.label": "Window opacity",
     "general.window_opacity.hint": "Adjust main window opacity, 20%~100%",
+    "general.window_acrylic.label": "Frosted finish",
+    "general.window_acrylic.hint": "Blur the content behind the main window and its context menu on Windows 11. Applies below 100% window opacity.",
 
     "general.history_enabled.label": "Record search history",
     "general.history_enabled.hint": "Disables frequency weighting when off",

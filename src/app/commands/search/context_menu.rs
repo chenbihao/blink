@@ -20,6 +20,15 @@ fn fitted_outer_height(outer: u32, client: u32, content_css: f64, viewport_css: 
     (outer - client).checked_add(desired_client)
 }
 
+/// 弹窗按同一份参数重绘：条目、主题与底色透明度一起下发，避免只更新其中一部分。
+fn render_menu_script(items: &str, theme: &str, glass_opacity: f64) -> String {
+    let theme = serde_json::to_string(theme).unwrap_or_else(|_| "\"dark\"".to_string());
+    let glass_opacity = serde_json::to_string(&glass_opacity).unwrap_or_else(|_| "1".to_string());
+    format!(
+        "window.__renderContextMenu && window.__renderContextMenu({items}, {theme}, {glass_opacity})"
+    )
+}
+
 /// 菜单完成 layout 后仅校正高度，不重渲染、不抢焦点、不改变菜单宽度或外观。
 #[tauri::command]
 pub fn fit_context_menu_height(
@@ -109,18 +118,26 @@ pub async fn show_context_menu(
         *active = Some((menu_id.clone(), generation));
         is_update
     };
-    // 主题 resolve（auto → dark/light）
-    let theme = {
+    // 主题 resolve（auto → dark/light）；磨砂与主窗口同源，底色透明度一并下发。
+    let (theme, glass_opacity) = {
         let pool = &app.state::<crate::infra::data::DbPools>().config;
-        let raw = crate::app::config::get_config(pool).await.theme;
-        crate::app::commands::resolve_effective_theme(&raw)
+        let config = crate::app::config::get_config(pool).await;
+        let theme = crate::app::commands::resolve_effective_theme(&config.theme);
+        let opacity = crate::app::setting_service::window_glass_opacity(
+            config.window_acrylic,
+            config.window_opacity,
+        );
+        (theme, opacity)
     };
+    let glass_enabled = glass_opacity < 1.0;
 
     if ACTIVE_MENU.lock().map_err(|e| e.to_string())?.as_ref()
         != Some(&(menu_id.clone(), generation))
     {
         return Ok(());
     }
+    // 显示前幂等对齐玻璃层；窗口还没建时跳过，建完后再补一次。
+    crate::infra::platform::window::queue_window_glass(&app, "context-menu", glass_enabled);
     if is_update
         && let Some(win) = app.get_webview_window("context-menu")
         && win.is_visible().unwrap_or(false)
@@ -131,12 +148,13 @@ pub async fn show_context_menu(
             height,
             Some((origin.x, origin.y)),
         );
-        crate::infra::platform::window::set_context_menu_payload(items.clone(), theme.clone());
-        let theme_js = serde_json::to_string(&theme).map_err(|e| e.to_string())?;
-        win.eval(&format!(
-            "window.__renderContextMenu && window.__renderContextMenu({items}, {theme_js})"
-        ))
-        .map_err(|e| e.to_string())?;
+        crate::infra::platform::window::set_context_menu_payload(
+            items.clone(),
+            theme.clone(),
+            glass_opacity,
+        );
+        win.eval(&render_menu_script(&items, &theme, glass_opacity))
+            .map_err(|e| e.to_string())?;
         if let Ok(hwnd) = win.hwnd() {
             crate::infra::platform::window::place_at_physical(
                 windows::Win32::Foundation::HWND(hwnd.0 as _),
@@ -154,7 +172,11 @@ pub async fn show_context_menu(
     }
     // 多屏感知定位：Win32 直接拿光标物理坐标 + 目标屏 DPI 缩放 + 智能翻转
     let (fx, fy, fw, fh) = crate::infra::platform::window::clamp_context_menu(width, height);
-    crate::infra::platform::window::set_context_menu_payload(items.clone(), theme.clone());
+    crate::infra::platform::window::set_context_menu_payload(
+        items.clone(),
+        theme.clone(),
+        glass_opacity,
+    );
 
     // 复用已有窗口：resize → reposition → show → eval 渲染新数据 → force_topmost
     // ⚠️ 不能在隐藏态用 emit 传数据：WebView2 在 IsVisible=false 时会丢弃事件
@@ -188,13 +210,7 @@ pub async fn show_context_menu(
         if let Some(hwnd) = hwnd_opt {
             crate::infra::platform::window::place_at_physical(hwnd, fx, fy, fw, fh);
         }
-        let theme_js = serde_json::to_string(&theme).unwrap_or_else(|_| "\"dark\"".to_string());
-        let js = format!(
-            "window.__renderContextMenu && window.__renderContextMenu({items}, {theme})",
-            items = items,
-            theme = theme_js,
-        );
-        let _ = win.eval(&js);
+        let _ = win.eval(&render_menu_script(&items, &theme, glass_opacity));
         // Win32 直接设 TOPMOST，比 Tauri 的 set_always_on_top 更可靠
         if let Some(hwnd) = hwnd_opt {
             crate::infra::platform::window::force_topmost(hwnd);
@@ -209,11 +225,13 @@ pub async fn show_context_menu(
     // 这里传 CSS 尺寸（逻辑像素）让 builder 别炸，位置随便给个占位；build 完立刻
     // place_at_physical 强制矫正到目标物理坐标 + 尺寸，跟截图 overlay 同套路。
     let encoded_items = urlencoding::encode(&items).to_string();
-    let url = format!("contextmenu-popup.html?items={encoded_items}&theme={theme}");
+    let url =
+        format!("contextmenu-popup.html?items={encoded_items}&theme={theme}&glass={glass_opacity}");
     tracing::debug!(fx, fy, fw, fh, "创建右键菜单窗口");
     let (_win, _) = crate::infra::platform::window::get_or_create_context_menu_window(
         &app, url, width, height,
     )?;
+    crate::infra::platform::window::queue_window_glass(&app, "context-menu", glass_enabled);
 
     if let Ok(hwnd) = _win.hwnd() {
         let hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
@@ -231,13 +249,7 @@ pub async fn show_context_menu(
 
     // helper 可能复用了刚完成预热的窗口；URL 参数只覆盖“本调用是创建者”的情况。
     // 对已经 ready 的复用窗口再走一次 eval，尚未 ready 时则由 pending pull 兜底。
-    let theme_js = serde_json::to_string(&theme).unwrap_or_else(|_| "\"dark\"".to_string());
-    let js = format!(
-        "window.__renderContextMenu && window.__renderContextMenu({items}, {theme})",
-        items = items,
-        theme = theme_js,
-    );
-    let _ = _win.eval(&js);
+    let _ = _win.eval(&render_menu_script(&items, &theme, glass_opacity));
 
     tracing::trace!(
         fx,
@@ -253,12 +265,15 @@ pub async fn show_context_menu(
 /// 前端 ready 主动拉取首次菜单载荷，避免预热刚建完但模块脚本尚未注册时 eval 丢失。
 #[tauri::command]
 pub fn take_context_menu_payload() -> Option<serde_json::Value> {
-    crate::infra::platform::window::take_context_menu_payload().map(|(items, theme)| {
-        serde_json::json!({
-            "items": items,
-            "theme": theme,
-        })
-    })
+    crate::infra::platform::window::take_context_menu_payload().map(
+        |(items, theme, glass_opacity)| {
+            serde_json::json!({
+                "items": items,
+                "theme": theme,
+                "glassOpacity": glass_opacity,
+            })
+        },
+    )
 }
 
 /// 隐藏右键菜单窗口（hide 而非 close，保留窗口供下次复用）。
@@ -351,7 +366,18 @@ pub async fn context_menu_action(
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_outer_height, matches_menu};
+    use super::{fitted_outer_height, matches_menu, render_menu_script};
+
+    #[test]
+    fn render_script_carries_items_theme_and_glass_opacity() {
+        let items = r#"[{"label":"a"}]"#;
+        assert_eq!(
+            render_menu_script(items, "light", 0.6),
+            r#"window.__renderContextMenu && window.__renderContextMenu([{"label":"a"}], "light", 0.6)"#
+        );
+        // 透明度非法时序列化成 null，弹窗据此回退为不透明，而不是把菜单变成全透明。
+        assert!(render_menu_script("[]", "dark", f64::NAN).ends_with("([], \"dark\", null)"));
+    }
 
     #[test]
     fn measured_menu_height_preserves_native_frame() {

@@ -1,10 +1,16 @@
 /* ── 右键菜单视图（从 contextmenu-popup.html 内联抽出）───────────────────────
    Step 2: 搬家。 */
 
+:root {
+    /* 弹窗脚本按「磨砂质感」与窗口透明度写入；未开启时保持不透明。 */
+    --glass-opacity: 1;
+}
+
 html, body {
     width: 100%;
     height: 100%;
-    background: var(--bg); /* 避免透明时的白色闪烁 */
+    /* 磨砂由系统合成层画在窗口下方，页面须透出它；WebView 背景本身透明，不会白闪。 */
+    background: transparent;
     overflow: hidden;
     font-family: var(--font-sans);
 }
@@ -12,9 +18,10 @@ html, body {
 .context-menu {
     min-width: 170px;
     padding: var(--space-sm);
-    background: var(--bg);
+    background: var(--bg-glass);
     border-radius: var(--radius-md);
-    box-shadow: var(--shadow-card);
+    /* 菜单贴满客户区、没有阴影留白，外阴影会被窗口边缘裁掉；改用内描边与背景分离。 */
+    box-shadow: inset 0 0 0 1px var(--border-glow);
     font-size: var(--text-base);
     user-select: none;
     color: var(--text);

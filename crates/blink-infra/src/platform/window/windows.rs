@@ -667,7 +667,7 @@ fn cancel_pending_window_activation(label: &str) {
     }
 }
 
-static PENDING_CONTEXT_MENU: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static PENDING_CONTEXT_MENU: OnceLock<Mutex<Option<(String, String, f64)>>> = OnceLock::new();
 
 fn creation_lock(label: &str) -> WindowCreateLock {
     let locks = WINDOW_CREATE_LOCKS.get_or_init(|| std::sync::Mutex::new(Default::default()));
@@ -678,14 +678,14 @@ fn creation_lock(label: &str) -> WindowCreateLock {
         .clone()
 }
 
-/// 保存首次建窗期间可能尚未有前端 listener 的右键菜单载荷。
-pub fn set_context_menu_payload(items: String, theme: String) {
+/// 保存首次建窗期间可能尚未有前端 listener 的右键菜单载荷：(items, theme, glass_opacity)。
+pub fn set_context_menu_payload(items: String, theme: String, glass_opacity: f64) {
     let pending = PENDING_CONTEXT_MENU.get_or_init(|| Mutex::new(None));
-    *pending.lock().unwrap_or_else(|error| error.into_inner()) = Some((items, theme));
+    *pending.lock().unwrap_or_else(|error| error.into_inner()) = Some((items, theme, glass_opacity));
 }
 
 /// 前端 ready 后主动拉取，兜底预热与用户首次唤起并发时丢失 eval 的窗口。
-pub fn take_context_menu_payload() -> Option<(String, String)> {
+pub fn take_context_menu_payload() -> Option<(String, String, f64)> {
     PENDING_CONTEXT_MENU
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -775,19 +775,57 @@ pub fn get_or_create_context_menu_window(
 ) -> Result<(WebviewWindow, bool), String> {
     get_or_create_window(app, "context-menu", || {
         use tauri::{WebviewUrl, WebviewWindowBuilder};
-        WebviewWindowBuilder::new(app, "context-menu", WebviewUrl::App(initial_url.into()))
+        let window = WebviewWindowBuilder::new(app, "context-menu", WebviewUrl::App(initial_url.into()))
             .title("")
             .inner_size(width, height)
             .position(0.0, 0.0)
             .decorations(false)
-            .transparent(false)
+            // 磨砂由系统合成层画在 WebView 下方，窗口透明才能透出。系统阴影会给无装饰
+            // 窗口留一圈不可见边框，客户区内缩后玻璃层与菜单内容错位，所以一并关闭。
+            .transparent(true)
+            .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .focused(false)
             .resizable(false)
             .visible(false)
-            .build()
+            .build()?;
+        // 预热与用户唤起都经本入口创建，事件只在这里挂一次。
+        window.on_window_event(|event| match event {
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                super::main_glass::resize_context_menu_glass()
+            }
+            tauri::WindowEvent::Destroyed => super::main_glass::release_context_menu_glass(),
+            _ => {}
+        });
+        Ok(window)
     })
+}
+
+/// 把玻璃层开关排到窗口线程执行；窗口尚未创建时跳过，显示路径会再补一次。
+///
+/// 右键菜单在预热后才存在，它的磨砂与主窗口共用同一组外观设置。
+pub fn queue_window_glass(app: &AppHandle, label: &'static str, enabled: bool) {
+    use tauri::Manager;
+
+    let Some(window) = app.get_webview_window(label) else {
+        return;
+    };
+    let apply: fn(HWND, bool) = match label {
+        "context-menu" => super::main_glass::set_context_menu_glass,
+        _ => super::main_glass::set_main_glass,
+    };
+    if let Err(error) = app.run_on_main_thread(move || {
+        if is_app_exiting() {
+            return;
+        }
+        match window.hwnd() {
+            Ok(hwnd) => apply(HWND(hwnd.0 as _), enabled),
+            Err(error) => tracing::warn!(%error, label, "获取窗口句柄以更新玻璃层失败"),
+        }
+    }) {
+        tracing::warn!(%error, label, "提交窗口玻璃层更新失败");
+    }
 }
 
 /// 程序启动以来的毫秒数（单调时钟，用于 grace period 计算）。
@@ -837,6 +875,12 @@ pub fn show_main_window_with_placement(
     };
     let t_show = Instant::now();
     let clipboard_mode = matches!(placement, super::MainWindowPlacement::Clipboard { .. });
+    if let Err(error) = win.run_on_main_thread(|| {
+        // 剪贴板会预摆上次的窗口高度，收到当前 DOM 测量前只绘制输入区的磨砂。
+        super::main_glass::set_main_glass_height(BASE_H_LOGICAL);
+    }) {
+        tracing::debug!(%error, "准备主窗口磨砂裁剪失败");
+    }
     let clipboard = match placement {
         super::MainWindowPlacement::Clipboard { owner_hwnd, cursor } => {
             win.hwnd().ok().and_then(|hwnd| {
@@ -1829,7 +1873,7 @@ fn isolated_webview_data_directory(
 }
 
 /// 主窗口保留 tauri.conf.json 的属性，在 setup 中显式指定独立浏览器环境。
-pub fn create_main_window(app: &AppHandle) -> Result<(), String> {
+pub fn create_main_window(app: &AppHandle, window_opacity: f64) -> Result<(), String> {
     use tauri::WebviewWindowBuilder;
 
     let config = app
@@ -1842,6 +1886,7 @@ pub fn create_main_window(app: &AppHandle) -> Result<(), String> {
     get_or_create_window(app, "main", || {
         WebviewWindowBuilder::from_config(app, config)?
             .data_directory(isolated_webview_data_directory(app, "main")?)
+            .initialization_script(format!("window.__BLINK_WINDOW_OPACITY__ = {window_opacity};"))
             .build()
     })?;
     Ok(())
@@ -4557,7 +4602,7 @@ pub fn preheat_secondary_windows(app: AppHandle) {
             Err(e) => tracing::warn!(error = %e, "preheat: chord-screenshot 失败"),
         }
 
-        // --- context-menu（右键菜单，非透明小窗） ---
+        // --- context-menu（右键菜单，透明小窗：透出系统磨砂层） ---
         // 0.19：经 get_or_create_window 串行化创建。
         match get_or_create_context_menu_window(
             &app,

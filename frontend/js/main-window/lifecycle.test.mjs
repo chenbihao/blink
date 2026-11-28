@@ -5,12 +5,16 @@ import {createConfigRefresher} from '../shared/config-sync.js';
 
 const load = name => readFileSync(new URL(name, import.meta.url), 'utf8')
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*/gm, '').replace(/^export /gm, '');
+const page = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+const startupScript = page.match(/<script>\s*([\s\S]*?__BLINK_WINDOW_OPACITY__[\s\S]*?)<\/script>/);
+assert.ok(startupScript && startupScript.index < page.indexOf('href="css/entries/main.css"'));
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
-function setup() {
+function setup(startupOpacity) {
     const listeners = new Map();
     const calls = {enter: 0, reset: 0, search: 0, focus: 0, configs: []};
     const reads = [];
+    const styles = new Map();
     let active = false, resolveSnapshot;
     const snapshot = new Promise(resolve => { resolveSnapshot = resolve; });
     const noop = () => {};
@@ -22,12 +26,18 @@ function setup() {
         listen: (name, callback) => { listeners.set(name, callback); return Promise.resolve(noop); },
         invoke: name => name === 'get_main_window_layout_state' ? snapshot : new Promise((resolve, reject) => reads.push({resolve, reject})),
         createConfigRefresher,
-        applyThemeFromConfigData: noop, applyGlassOpacityFromConfigData: noop, applyI18nFromConfigData: noop,
+        applyThemeFromConfigData: noop, applyI18nFromConfigData: noop,
+        window: {__BLINK_WINDOW_OPACITY__: startupOpacity},
         autosuggestConfig: {refreshFromConfigData: noop},
         chord: {refreshFromConfigData: () => Promise.resolve()},
         resetSuggestionSession: () => Promise.resolve(),
         resizeWindow: () => Promise.resolve(), requestAnimationFrame: () => 1, cancelAnimationFrame: noop,
-        document: {addEventListener: noop},
+        document: {
+            addEventListener: noop,
+            documentElement: {
+                style: {setProperty: (key, value) => styles.set(key, value)},
+            },
+        },
         clipboardMode: {
             enter: () => { if (!active) { active = true; calls.enter++; } },
             reset: () => { if (active) { active = false; calls.reset++; } },
@@ -39,9 +49,10 @@ function setup() {
         search: {reset: noop, fetchContextSuggestions: () => calls.search++},
         results: {clear: noop, refreshMaxResultsFromConfigData: noop},
     });
+    vm.runInContext(startupScript[1], context);
     vm.runInContext(load('./window-size.js') + '\n' + load('./lifecycle.js'), context);
     context.init();
-    return {calls, reads, resolveSnapshot, emit: (name, payload) => listeners.get(name)({payload})};
+    return {calls, reads, styles, resolveSnapshot, emit: (name, payload) => listeners.get(name)({payload})};
 }
 
 {
@@ -79,30 +90,43 @@ function setup() {
 }
 
 {
-    const h = setup();
+    const h = setup(0.55);
+    assert.equal(h.styles.get('--glass-opacity'), 0.55, '首帧直接使用原生启动快照');
     await flush();
     assert.equal(h.reads.length, 1, '先订阅配置广播，再做启动读取');
     h.emit('SHOWN', {revision: 1, clipboard: true});
     h.emit('CONFIG_CHANGED', {key: 'app.search'});
-    h.reads[0].resolve({wheel_mode: 'page'});
+    h.reads[0].resolve({wheel_mode: 'page', window_opacity: 0.2, window_acrylic: true});
     await flush();
     assert.deepEqual(h.calls.configs, [], '配置广播前的旧读取不能覆盖新设置');
+    assert.equal(h.styles.get('--glass-opacity'), 0.55, '最新 IPC 返回前保留首帧透明度');
     assert.equal(h.reads.length, 2, '并发失效合并为一次最新读取');
-    h.reads[1].resolve({wheel_mode: 'step'});
+    h.reads[1].resolve({wheel_mode: 'step', window_opacity: 0.7, window_acrylic: true});
     await flush();
     assert.deepEqual(h.calls.configs, ['step'], '剪贴板 SHOWN 也刷新配置');
+    assert.equal(h.styles.get('--glass-opacity'), 0.7);
     h.emit('CONFIG_CHANGED', {key: 'app.search'});
     await flush();
-    h.reads[2].resolve({wheel_mode: 'page'});
+    h.reads[2].resolve({wheel_mode: 'page', window_opacity: 1, window_acrylic: true});
     await flush();
     assert.deepEqual(h.calls.configs, ['step', 'page'], '可见会话无需重开即响应配置');
+    assert.equal(h.styles.get('--glass-opacity'), 1);
     assert.equal(h.calls.enter, 1, '热刷新不重建剪贴板会话');
     h.emit('HIDDEN', {revision: 2});
     h.emit('CONFIG_CHANGED', {key: 'app.search'});
     await flush();
-    h.reads[3].resolve({wheel_mode: 'step'});
+    h.reads[3].resolve({wheel_mode: 'step', window_opacity: 0.65, window_acrylic: false});
     await flush();
     assert.equal(h.calls.configs.at(-1), 'step', '隐藏期间配置仍同步');
+    assert.equal(h.styles.get('--glass-opacity'), 0.65);
+
+    for (const enabled of [true, false]) {
+        h.emit('CONFIG_CHANGED', {key: 'app.appearance'});
+        await flush();
+        h.reads.at(-1).resolve({window_opacity: 0.65, window_acrylic: enabled});
+        await flush();
+        assert.equal(h.styles.get('--glass-opacity'), 0.65, '切换磨砂质感不改变窗口透明度');
+    }
 }
 
 console.log('main-window lifecycle snapshots, revisions and live configuration passed');

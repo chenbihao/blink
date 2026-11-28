@@ -228,6 +228,8 @@ fn resize(
     }
     // 首搜未完成时保留首帧尺寸，不把空列表的一次测量当成布局完成。
     if request.clipboard && !request.ready {
+        drop(state);
+        super::main_glass::set_main_glass_height(height);
         return Ok(());
     }
     let placement = placement_for_layout(session, hwnd, width, height)?;
@@ -235,6 +237,7 @@ fn resize(
     let cache_size = request.clipboard && session.cache_size && !session.gate.interacted;
     session.cache_size = false;
     drop(state);
+    super::main_glass::set_main_glass_height(height);
     let applied = apply_geometry(
         hwnd,
         placement.0,

@@ -39,7 +39,7 @@ pub async fn get_config(app: tauri::AppHandle) -> Result<serde_json::Value, Stri
 /// **AppConfig 分片**：`language` / `log_level` / `auto_start` / `onboarding_version` / `hotkey` /
 /// `tap_threshold` / `grace_period` / `general_config` / `wheel_mode` / `autosuggest` /
 /// `chord_toggles` / `clipboard_enabled` / `disabled_builtin_actions` /
-/// `disabled_context_bindings` / `disabled_chord_actions` / `window_opacity`
+/// `disabled_context_bindings` / `disabled_chord_actions` / `window_opacity` / `window_acrylic`
 ///
 /// **引擎配置**：`file_search` / `start_menu_config` / `calc_config`
 ///
@@ -387,6 +387,14 @@ async fn set_config_value(
             let opacity = opacity.clamp(0.2, 1.0);
             crate::app::setting_service::apply_window_opacity(&app, opacity).await?;
             tracing::info!(opacity, "主窗口透明度已更新");
+        }
+        "window_acrylic" => {
+            let enabled = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let expected = expected
+                .map(serde_json::from_value::<bool>)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            crate::app::setting_service::apply_window_acrylic(&app, enabled, expected).await?;
         }
 
         // ── 引擎配置 ──────────────────────────────────────────────────────
@@ -857,8 +865,7 @@ async fn set_config_value(
 #[tauri::command]
 pub async fn reset_config(app: tauri::AppHandle) -> Result<(), String> {
     let _bindings_guard = INPUT_BINDING_UPDATE_LOCK.lock().await;
-    let config = crate::app::config::AppConfig::default();
-    crate::app::autostart::reset(&app, &config).await?;
+    crate::app::setting_service::reset_app_config(&app).await?;
     crate::app::config::refresh_input_config(&app).await;
     for key in [
         "app.appearance",

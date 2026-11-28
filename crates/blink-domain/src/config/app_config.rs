@@ -75,6 +75,8 @@ pub struct AppConfig {
     pub disabled_chord_actions: Vec<String>,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f64,
+    #[serde(default)]
+    pub window_acrylic: bool,
     /// AI HTTP 请求/响应体日志开关（0.21.16，默认关）。
     #[serde(default = "default_false")]
     pub ai_http_body_log: bool,
@@ -118,6 +120,7 @@ impl Default for AppConfig {
             chord_bindings: crate::chord::ChordBindings::default(),
             disabled_chord_actions: Vec::new(),
             window_opacity: default_window_opacity(),
+            window_acrylic: false,
             ai_http_body_log: false,
             onboarding_version: 0,
         }
@@ -497,6 +500,7 @@ pub async fn get_config(pool: &SqlitePool) -> AppConfig {
         auto_start: appearance.auto_start,
         log_level: appearance.log_level,
         window_opacity: appearance.window_opacity,
+        window_acrylic: appearance.window_acrylic,
         ai_http_body_log: appearance.ai_http_body_log,
         onboarding_version: appearance.onboarding_version.unwrap_or(0),
         surface_takeover_enabled: search.surface_takeover_enabled,
@@ -543,6 +547,7 @@ pub async fn save_config(pool: &SqlitePool, config: &AppConfig) -> Result<(), St
         auto_start: config.auto_start,
         log_level: config.log_level.clone(),
         window_opacity: config.window_opacity,
+        window_acrylic: config.window_acrylic,
         ai_http_body_log: config.ai_http_body_log,
         onboarding_version: Some(config.onboarding_version),
     })?);
@@ -1236,6 +1241,7 @@ mod tests {
         let mut cfg = AppConfig {
             theme: "light".to_string(),
             language: "en".to_string(),
+            window_acrylic: true,
             max_results: 42,
             autosuggest_min_score: 0.85,
             chord_enabled: true,
@@ -1249,6 +1255,7 @@ mod tests {
         let loaded = get_config(&pool).await;
         assert_eq!(loaded.theme, "light");
         assert_eq!(loaded.language, "en");
+        assert!(loaded.window_acrylic);
         assert_eq!(loaded.max_results, 42);
         assert!((loaded.autosuggest_min_score - 0.85).abs() < 1e-9);
         assert!(loaded.chord_enabled);

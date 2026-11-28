@@ -140,6 +140,7 @@ export function initGeneralTab(cfg) {
     // 主题切换
     const themeSelect = document.getElementById("theme");
     if (themeSelect) {
+        const supportsOpen = globalThis.CSS?.supports("selector(:open)");
         themeSelect.addEventListener("change", async (e) => {
             const mode = e.target.value;
             applyTheme(mode); // 即时预览
@@ -153,8 +154,9 @@ export function initGeneralTab(cfg) {
             }
         });
 
-        // 滚轮切换主题
+        // 收起时滚轮切换主题，展开时交给列表滚动。
         themeSelect.addEventListener("wheel", (e) => {
+            if (supportsOpen && themeSelect.matches(":open")) return;
             e.preventDefault();
             const options = themeSelect.options;
             const currentIndex = themeSelect.selectedIndex;
@@ -169,7 +171,7 @@ export function initGeneralTab(cfg) {
             if (newIndex === currentIndex) return;
             themeSelect.selectedIndex = newIndex;
             themeSelect.dispatchEvent(new Event("change"));
-        });
+        }, {passive: false});
     }
 
     // 窗口透明度
@@ -188,6 +190,29 @@ export function initGeneralTab(cfg) {
                 if (currentConfig) currentConfig.window_opacity = opacity;
             } catch (err) {
                 console.error("update_window_opacity failed:", err);
+            }
+        });
+    }
+
+    const acrylicCheckbox = document.getElementById("window-acrylic");
+    if (acrylicCheckbox) {
+        const status = document.getElementById("window-acrylic-status");
+        acrylicCheckbox.addEventListener("change", async () => {
+            const enabled = acrylicCheckbox.checked;
+            const expected = getCurrentConfig()?.window_acrylic === true;
+            acrylicCheckbox.disabled = true;
+            status.classList.add("hidden");
+            try {
+                await saveConfig("window_acrylic", enabled, {expected});
+                const currentConfig = getCurrentConfig();
+                if (currentConfig) currentConfig.window_acrylic = enabled;
+            } catch (error) {
+                acrylicCheckbox.checked = expected;
+                status.textContent = commandErrorText(error, t("config.save_failed"));
+                status.classList.remove("hidden");
+                console.error("update_window_acrylic failed:", error);
+            } finally {
+                acrylicCheckbox.disabled = false;
             }
         });
     }
@@ -468,6 +493,8 @@ export function applyGeneralConfig(cfg) {
         opacitySlider.value = percent;
         if (opacityValue) opacityValue.textContent = `${percent}%`;
     }
+    const acrylicCheckbox = document.getElementById("window-acrylic");
+    if (acrylicCheckbox) acrylicCheckbox.checked = cfg.window_acrylic === true;
 
     // Autosuggestion（默认开：!== false）
     const autoEnabled = document.getElementById("autosuggest-enabled");

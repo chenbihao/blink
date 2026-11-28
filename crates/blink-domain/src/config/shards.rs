@@ -57,7 +57,7 @@ fn default_grace_period() -> u64 {
 /// 0.25.28：v2——第 4 步新增「丝滑小妙招」入口（等同完成引导并直达设置页指南 tab）。
 pub const ONBOARDING_VERSION: u32 = 2;
 
-/// 外观配置分片。theme / language / auto_start + log_level + ai_http_body_log + window_opacity + onboarding_version。
+/// 外观配置分片，包含主窗口底色与本机磨砂偏好。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppearanceConfig {
     #[serde(default = "default_theme")]
@@ -74,6 +74,8 @@ pub struct AppearanceConfig {
     pub ai_http_body_log: bool,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f64,
+    #[serde(default)]
+    pub window_acrylic: bool,
     /// 0.22.13：已完成/看过的最新引导版本。None = 0.22.13 前的存量记录
     /// （见 `app_config::get_config` 一次性迁移）；Some(n) = 已完成至第 n 版。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +91,7 @@ impl Default for AppearanceConfig {
             log_level: default_log_level(),
             ai_http_body_log: false,
             window_opacity: default_window_opacity(),
+            window_acrylic: false,
             onboarding_version: None,
         }
     }

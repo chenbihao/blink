@@ -17,7 +17,7 @@ import * as cmdMode from "./command-mode.js";
 import * as clipboardMode from "./clipboard-mode.js";
 import * as inputState from "./input-state.js";
 import * as dictation from "./dictation.js";
-import {applyGlassOpacityFromConfig, applyThemeFromConfig} from "../shared/theme.js";
+import {applyThemeFromConfig} from "../shared/theme.js";
 import {applyI18nFromConfig} from "../i18n/index.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
 
@@ -27,7 +27,6 @@ ensureSpriteLoaded();
 
 // 启动应用主题（设置页改 theme 后，lifecycle 在 shown 时重新读取刷新）
 applyThemeFromConfig();
-applyGlassOpacityFromConfig(); // 启动时应用毛玻璃透明度
 // 启动界面语言（静态文本如搜索框 placeholder；shown 时刷新）
 applyI18nFromConfig();
 ghost.init();

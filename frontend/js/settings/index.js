@@ -736,11 +736,13 @@ document.getElementById("close-btn")?.addEventListener("click", hideSettingsWind
 
 // ESC 隐藏窗口（与主窗口一致）
 // 优先级降级：
-//   1. 有可见 modal（cleanup / log / AI provider / model edit / context picker 等）→ 交给 modal 内部处理器关闭
-//   2. 正在录制热键 → 录制流程会 preventDefault 吞键，此处不处理
-//   3. 否则调用 hide_settings_window
+//   1. 下拉框展开 → 交给浏览器关闭
+//   2. 有可见 modal（cleanup / log / AI provider / model edit / context picker 等）→ 交给 modal 内部处理器关闭
+//   3. 正在录制热键 → 录制流程会 preventDefault 吞键，此处不处理
+//   4. 否则调用 hide_settings_window
 document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
+    if (CSS.supports("selector(:open)") && e.target?.closest?.(".settings-select:open")) return;
     // 有 modal 打开：让 modal 内部的 Escape 处理器负责关闭
     // 检查 cleanup modal / log modal / 其他 modal-overlay
     const cleanupModalOpen = document.getElementById("le-cleanup-modal")?.hasAttribute("hidden") === false;

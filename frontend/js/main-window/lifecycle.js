@@ -16,7 +16,7 @@ import * as clipboardMode from "./clipboard-mode.js";
 import * as inputState from "./input-state.js";
 import * as autosuggestConfig from "./autosuggest-config.js";
 import * as dictation from "./dictation.js";
-import {applyGlassOpacityFromConfigData, applyThemeFromConfigData} from "../shared/theme.js";
+import {applyThemeFromConfigData} from "../shared/theme.js";
 import {applyI18nFromConfigData} from "../i18n/index.js";
 import {createConfigRefresher} from "../shared/config-sync.js";
 
@@ -26,7 +26,7 @@ const configRefresher = createConfigRefresher({
     apply: (cfg) => {
         if (!cfg) return;
         applyThemeFromConfigData(cfg);
-        applyGlassOpacityFromConfigData(cfg);
+        document.documentElement.style.setProperty("--glass-opacity", cfg.window_opacity ?? 1);
         applyI18nFromConfigData(cfg);
         listNavigation.refreshFromConfigData(cfg);
         results.refreshMaxResultsFromConfigData(cfg);

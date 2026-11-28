@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "blink"
-version = "0.29.8"
+version = "0.29.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -814,6 +814,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows",
+ "windows-numerics",
  "winreg 0.55.0",
  "zeroize",
  "zip 2.4.2",

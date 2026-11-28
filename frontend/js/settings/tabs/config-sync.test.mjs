@@ -19,6 +19,10 @@ function element() {
 }
 const checkbox = element();
 nodes.set("auto-start", checkbox);
+const acrylicCheckbox = element(), acrylicStatus = element();
+acrylicStatus.classList = {add() {}, remove() {}};
+nodes.set("window-acrylic", acrylicCheckbox);
+nodes.set("window-acrylic-status", acrylicStatus);
 const chordEnabled = element(), chordHint = element();
 nodes.set("chord-enabled", chordEnabled);
 nodes.set("chord-hint-visible", chordHint);
@@ -79,6 +83,31 @@ test("冲突失败解除等待、显示错误并读取另一窗口已保存的�
     assert.equal(checkbox.checked, true);
     assert.match(nodes.get("auto-start-status").textContent, /配置已变化/);
     assert.equal(getCurrentConfig().auto_start, true);
+});
+
+test("磨砂玻璃独立保存，冲突时回填已确认状态", async () => {
+    persisted.window_opacity = 0.7;
+    await refresh.refresh();
+    assert.equal(acrylicCheckbox.checked, false);
+    const changeAcrylic = acrylicCheckbox.listeners.get("change")[0];
+    performSave = async (args) => {
+        assert.deepEqual(args, {key: "window_acrylic", value: true, expected: false});
+        assert.equal(acrylicCheckbox.disabled, true);
+        persisted.window_acrylic = true;
+    };
+    acrylicCheckbox.checked = true;
+    await changeAcrylic();
+    await tick();
+    assert.equal(getCurrentConfig().window_acrylic, true);
+    assert.equal(getCurrentConfig().window_opacity, 0.7);
+
+    performSave = async () => { throw {code: "config_conflict", message: "配置已变化"}; };
+    acrylicCheckbox.checked = false;
+    await changeAcrylic();
+    await tick();
+    assert.equal(acrylicCheckbox.checked, true);
+    assert.equal(acrylicCheckbox.disabled, false);
+    assert.match(acrylicStatus.textContent, /配置已变化/);
 });
 
 test("连续切换 Chord 两个字段串行使用确认基线，最后意图保留", async () => {

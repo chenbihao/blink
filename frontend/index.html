@@ -4,6 +4,11 @@
     <meta charset="UTF-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
     <title>Blink</title>
+    <script>
+        if (Number.isFinite(window.__BLINK_WINDOW_OPACITY__)) {
+            document.documentElement.style.setProperty("--glass-opacity", window.__BLINK_WINDOW_OPACITY__);
+        }
+    </script>
     <link href="css/entries/main.css" rel="stylesheet"/>
     <!-- 0.17.6: Cherry Markdown Stream 版（主窗口 AI 展示区渲染） -->
     <link href="vendor/cherry-markdown.min.css" rel="stylesheet"/>

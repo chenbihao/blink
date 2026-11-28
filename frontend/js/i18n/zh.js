@@ -324,6 +324,9 @@ export const zh = {
     "about.lede": "版本、技术栈与源码仓库。",
 
     // ── 通用 Tab ──
+    "general.section.app": "应用",
+    "general.section.appearance": "外观",
+    "general.section.search": "搜索",
     "general.auto_start.label": "开机自启",
     "general.auto_start.hint": "开机自动启动",
     "general.prefer_cn_mirror.label": "优先使用国内镜像下载",
@@ -354,6 +357,8 @@ export const zh = {
 
     "general.window_opacity.label": "窗口透明度",
     "general.window_opacity.hint": "调整主窗口的不透明程度，20%~100%",
+    "general.window_acrylic.label": "磨砂质感",
+    "general.window_acrylic.hint": "模糊主窗口和右键菜单后方的真实画面。适用于 Windows 11，窗口透明度低于 100% 时生效。",
 
     "general.history_enabled.label": "记录搜索历史",
     "general.history_enabled.hint": "关闭后不再记录频率权重",

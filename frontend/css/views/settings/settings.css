@@ -209,6 +209,14 @@ body {
     max-width: 640px;
 }
 
+.section-heading {
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+    color: var(--text);
+    margin: 1.5rem 0 0.5rem;
+    font-style: normal;
+}
+
 .section-label {
     position: relative;
     margin: 28px 0 10px;
@@ -511,6 +519,11 @@ settings-components.css — 通用 UI 组件：setting-row、按钮、表单控�
     border-bottom: 1px solid var(--surface);
 }
 
+/* 通用页的分割线只放在组内，状态提示也属于上一行。 */
+#general > .setting-row:is(:last-child, :has(+ .section-heading, + .panel-hint + .section-heading)) {
+    border-bottom: 0;
+}
+
 /* 含 hint-line（换行说明文字）的行增加垂直内边距，避免内容紧贴上下边线 */
 .setting-row:has(.hint-line) {
     padding: 8px 0;
@@ -571,6 +584,12 @@ a.external-link:hover {
     line-height: var(--leading-normal);
 }
 
+#auto-start-status {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
 #auto-start-status.is-error,
 #chord-save-error,
 #wheel-mode-status {
@@ -610,6 +629,59 @@ a.external-link:hover {
     background-repeat: no-repeat;
     background-position: right 8px center;
     cursor: pointer;
+}
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+    .setting-row .settings-select,
+    .settings-select::picker(select) {
+        appearance: base-select;
+    }
+
+    .setting-row .settings-select {
+        inline-size: min(15rem, 100%);
+        align-items: center;
+        padding-block: 0;
+        padding-inline-end: var(--space-sm);
+        background-image: none;
+        line-height: var(--leading-snug);
+    }
+
+    .settings-select::picker-icon {
+        color: var(--text-sub);
+    }
+
+    .settings-select::picker(select) {
+        max-block-size: min(20rem, 45dvh);
+        margin-block: var(--space-xs);
+        padding: var(--space-xs);
+        overflow: auto;
+        overscroll-behavior: contain;
+        background: var(--bg);
+        color: var(--text);
+        line-height: var(--leading-normal);
+        border: 1px solid var(--surface-2);
+        border-radius: var(--radius-md);
+        scrollbar-width: thin;
+        scrollbar-color: var(--surface-2) transparent;
+    }
+
+    #theme::picker(select) {
+        overflow-y: scroll;
+    }
+
+    .settings-select option {
+        padding: var(--space-xs) var(--space-sm);
+        border-radius: var(--radius-sm);
+        cursor: pointer;
+    }
+
+    .settings-select option:checked {
+        background: var(--accent-bg);
+    }
+
+    .settings-select option:is(:hover, :focus-visible) {
+        background: var(--surface);
+    }
 }
 
 .setting-row textarea {

@@ -427,6 +427,7 @@ fn main() {
                 // 0.16.11：标记应用正在退出——便签窗口的 CloseRequested handler
                 // 据此跳过 set_visible(false)，保证退出不把所有便签写成 hidden
                 crate::infra::platform::window::set_app_exiting();
+                crate::infra::platform::window::shutdown_main_glass();
                 crate::app::gif_draft::flush_all_drafts(_app);
                 tauri::async_runtime::block_on(crate::app::media_service::shutdown());
                 tauri::async_runtime::block_on(crate::app::commands::shutdown_ffmpeg_runtime());
@@ -718,11 +719,6 @@ struct StartupUi {
 fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Error>> {
     // 启动总耗时（setup 结束时手动记录，因为 setup 在同步上下文，没有 runtime 句柄）
     let startup_start = std::time::Instant::now();
-    tracing::info!("startup: creating main window");
-
-    #[cfg(windows)]
-    infra::platform::window::create_main_window(app.handle())?;
-
     // 初始化 DB 四层拆分（0.12.0 §2.2）——config/history/ai/cache 各独立 pool
     tracing::info!("startup: initializing database pools");
     let pools = tauri::async_runtime::block_on(infra::data::pools::init_all())
@@ -750,6 +746,13 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
 
     // 读取应用配置(快照)（配置库）
     let app_config = tauri::async_runtime::block_on(app::config::get_config(&pools.config));
+    // WebView 可以在创建期间发起配置 IPC，建窗前先注册数据库。
+    app.manage(pools.clone());
+    #[cfg(windows)]
+    {
+        tracing::info!("startup: creating main window");
+        infra::platform::window::create_main_window(app.handle(), app_config.window_opacity)?;
+    }
 
     app.manage(StartupUi {
         show_welcome: app_config.onboarding_version < crate::domain::config::ONBOARDING_VERSION,
@@ -772,9 +775,6 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     }
     // 0.28.27：镜像优先偏好快照（本机 network 分片，不随 WebDAV 同步）
     infra::utils::mirrors::set_prefer_cn_mirror(network_config.prefer_cn_mirror);
-
-    // pools 交给 Tauri 管理(command 层用 app.state::<DbPools>() 取)
-    app.manage(pools.clone());
 
     // 0.14.6 §2.2：创建 DomainEnv 桥接器（TauriDomainEnv）
     // 各 service 构造后通过 set_* 注入（OnceLock 解决构造顺序倒挂）
@@ -814,10 +814,21 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
             let hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
             infra::platform::window::install_sysmenu_blocker(hwnd);
             infra::platform::window::enable_rounded_corners(hwnd);
+            if app::setting_service::window_glass_enabled(
+                app_config.window_acrylic,
+                app_config.window_opacity,
+            ) {
+                infra::platform::window::set_main_glass(hwnd, true);
+            }
         }
         w.on_window_event(move |event| {
-            if let WindowEvent::Focused(focused) = event {
-                infra::platform::window::on_focused(*focused);
+            match event {
+                WindowEvent::Focused(focused) => infra::platform::window::on_focused(*focused),
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    infra::platform::window::resize_main_glass();
+                }
+                WindowEvent::Destroyed => infra::platform::window::release_main_glass(),
+                _ => {}
             }
         });
     }

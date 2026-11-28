@@ -203,6 +203,29 @@ pub async fn apply_window_opacity(app: &tauri::AppHandle, opacity: f64) -> Resul
     .await
 }
 
+pub async fn apply_window_acrylic(
+    app: &tauri::AppHandle,
+    enabled: bool,
+    expected: Option<bool>,
+) -> Result<(), String> {
+    let _guard = SETTING_UPDATE_LOCK.lock().await;
+    update_appearance(app, |cfg| {
+        if expected.is_some_and(|previous| previous != cfg.window_acrylic) {
+            return Err("config_conflict: 磨砂玻璃设置已变化，请重新读取".into());
+        }
+        cfg.window_acrylic = enabled;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn reset_app_config(app: &tauri::AppHandle) -> Result<(), String> {
+    let _guard = SETTING_UPDATE_LOCK.lock().await;
+    crate::app::autostart::reset(app, &crate::app::config::AppConfig::default()).await?;
+    queue_app_glass(app, false);
+    Ok(())
+}
+
 pub async fn apply_autosuggest(
     app: &tauri::AppHandle,
     update: &crate::domain::config::AutosuggestUpdate,
@@ -247,9 +270,34 @@ async fn update_appearance(
     edit: impl Fn(&mut AppearanceConfig) -> Result<(), String>,
 ) -> Result<(), String> {
     let pool = &app.state::<crate::infra::data::DbPools>().config;
-    ConfigStore::update(pool, edit).await?;
+    let appearance = ConfigStore::update(pool, edit).await?;
+    queue_app_glass(
+        app,
+        window_glass_enabled(appearance.window_acrylic, appearance.window_opacity),
+    );
     emit_changed(app, "app.appearance");
     Ok(())
+}
+
+/// 「磨砂质感」只在窗口透明度低于 100% 时生效；主窗口与右键菜单共用这条判定。
+pub fn window_glass_enabled(window_acrylic: bool, window_opacity: f64) -> bool {
+    window_acrylic && window_opacity < 1.0
+}
+
+/// 交给前端绘制的底色不透明度：磨砂生效时沿用窗口透明度，否则保持不透明。
+pub fn window_glass_opacity(window_acrylic: bool, window_opacity: f64) -> f64 {
+    if window_glass_enabled(window_acrylic, window_opacity) {
+        window_opacity
+    } else {
+        1.0
+    }
+}
+
+/// 主窗口与右键菜单一起切换；尚未创建的窗口由右键菜单的显示路径幂等补挂。
+fn queue_app_glass(app: &tauri::AppHandle, enabled: bool) {
+    for label in ["main", "context-menu"] {
+        crate::infra::platform::window::queue_window_glass(app, label, enabled);
+    }
 }
 
 async fn save_search(app: &tauri::AppHandle, cfg: &SearchConfig) -> Result<(), String> {
@@ -377,5 +425,26 @@ fn current_value(
         // 旧 alias 的 current_value 不在 list 中出现（filter 掉了）；
         // 但 get_managed_setting 可能单独查询——返回 display_pages 值以避免暴露旧字段。
         ManagedSettingId::ClipboardDisplayCount => json!(clipboard.display_pages),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{window_glass_enabled, window_glass_opacity};
+
+    #[test]
+    fn glass_needs_acrylic_and_translucent_window() {
+        assert!(window_glass_enabled(true, 0.6));
+        for (acrylic, opacity) in [(false, 0.6), (true, 1.0), (false, 1.0)] {
+            assert!(!window_glass_enabled(acrylic, opacity));
+        }
+    }
+
+    #[test]
+    fn frontend_opacity_follows_window_only_while_glass_is_on() {
+        assert_eq!(window_glass_opacity(true, 0.6), 0.6);
+        // 磨砂关闭或窗口实色时，右键菜单不能跟着变透明。
+        assert_eq!(window_glass_opacity(false, 0.6), 1.0);
+        assert_eq!(window_glass_opacity(true, 1.0), 1.0);
     }
 }

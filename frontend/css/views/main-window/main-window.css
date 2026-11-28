@@ -5,9 +5,11 @@
 
 /* ── 卡片容器 ─────────────────────────────────────────────────────────────────
    #app 四周 padding 即「呼吸空间」+ 拖动手柄（data-tauri-drag-region="deep"）。
-   高度由内容撑开，JS 测真实高度回传 resize_window，不再硬编码。
-   Step 7: 毛玻璃效果 + 双层阴影 + 内描边高光。
-   毛玻璃默认开启，可通过 body.no-glass 禁用（集显/虚拟机/远程桌面性能兜底）。 */
+   高度由内容撑开，JS 测真实高度回传 resize_window，不再硬编码。 */
+:root {
+    --glass-opacity: 1;
+}
+
 #app {
     display: flex;
     flex-direction: column;
@@ -20,18 +22,8 @@
     overflow: hidden;
     box-shadow: var(--shadow-card);
     cursor: default;
-    /* 毛玻璃效果（Windows 11 亚克力） */
-    backdrop-filter: var(--blur-glass);
-    -webkit-backdrop-filter: var(--blur-glass);
-    /* 内描边高光（模拟光源从顶部照射） */
     position: relative;
-}
-
-/* 毛玻璃禁用态（性能兜底） */
-body.no-glass #app {
-    background: var(--bg);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
+    isolation: isolate;
 }
 
 #app::before {
@@ -50,10 +42,6 @@ body.no-glass #app {
     );
     pointer-events: none;
     z-index: var(--z-base);
-}
-
-body.no-glass #app::before {
-    display: none;
 }
 
 /* ── 输入区 ───────────────────────────────────────────────────────────────────

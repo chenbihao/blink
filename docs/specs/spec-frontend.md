@@ -153,6 +153,7 @@
 > **跨版本重复踩坑**：0.12.8 对话窗口踩过，0.17.7 便签管理界面又踩——分数缩放（125%/150%）下透明背景窗口的 GPU 光栅化 tile 边界会产生斜线伪影，肉眼看着像 italic 但根因不是 `font-style`。
 
 - **次级窗口 `background_color` 必须设不透明色**（`windows.rs` 的 `create_*_window` 已统一设置；新建窗口勿漏）
+- **例外仅限需要透出系统磨砂层的窗口**（主窗口 `main`、右键菜单 `context-menu`）：建窗 `transparent(true)` + `shadow(false)`，页面背景保持透明、用 `var(--bg-glass)` 绘制底色。系统阴影会让无边框窗口的客户区内缩，玻璃层与页面内容错位。页面须显式声明 `--glass-opacity: 1`（token 层默认 0.85），由脚本按「磨砂质感」与窗口透明度写入。设置页、便签、对话窗等其他次级内容窗口仍须不透明
 - **避免 `opacity:0` + `transform` 创建合成层**做显隐——用 `visibility:hidden` 或 `.hidden` class 替代
 - **中文文本容器补 `font-style: normal` 作防御**——即便没显式写 italic，防止继承链意外触发
 - 若怀疑出现斜线，先查窗口透明背景 + DPI 缩放，**别先归因为 italic**
@@ -386,7 +387,7 @@
 - [ ] 程序化整串写入输入框后显式滚到末尾？假设浏览器跟随光标 → ❌（§5.8）
 - [ ] 跨屏浮层明确区分物理像素与 CSS 像素，并从实际 Canvas/DOM 尺寸求 `renderScale`？直接套 `devicePixelRatio` → ❌
 - [ ] 浮动 UI 的定位/钳制使用缩放后的视觉尺寸？内容可越界时仍保留可见控制面和拖拽入口？（§5.6）
-- [ ] 新窗口 `background_color` 设了不透明色？透明背景 + 分数 DPI 缩放 → tile seam 斜线（§3.4）
+- [ ] 新窗口 `background_color` 设了不透明色？透明背景 + 分数 DPI 缩放 → tile seam 斜线（§3.4；透出磨砂层的主窗口与右键菜单除外）
 - [ ] 显隐用 `opacity:0 + transform` 创建合成层？→ 改 `visibility:hidden` 或 `.hidden` class（§3.4）
 - [ ] 屏蔽了不该出现的原生浏览器右键菜单？需要自定义右键时用 CSS 弹层 + `preventDefault`，不裸留原生菜单
 - [ ] 持久化内容失焦/隐藏/关闭前 flush 了？退出与用户关窗口用 `IS_APP_EXITING` 区分了？（§5.4）
