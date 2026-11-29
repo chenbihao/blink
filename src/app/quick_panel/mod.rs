@@ -1,7 +1,10 @@
+pub(crate) mod drop_input;
+pub(crate) mod pin;
 mod position;
+pub(crate) mod search;
 mod store;
 
-use blink_domain::quick_panel::{Edit, Target};
+use blink_domain::quick_panel::{Edit, Target, display_title, shell_app_path};
 use serde::Serialize;
 use std::{
     collections::HashSet,
@@ -43,6 +46,9 @@ struct Session {
     picking: bool,
     dom_focused: bool,
     opening: HashSet<u32>,
+    search: search::PanelSearch,
+    intent: Option<ShowIntent>,
+    external: drop_input::PendingDrop,
 }
 
 pub(crate) struct Panel {
@@ -61,6 +67,29 @@ pub(crate) struct Selection {
     title: String,
 }
 
+enum ShowIntent {
+    Focus {
+        id: u32,
+    },
+    Place {
+        target: Target,
+        title: String,
+        duplicate: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ShowPayload {
+    Focus {
+        id: u32,
+    },
+    Place {
+        selection: Selection,
+        duplicate: bool,
+    },
+}
+
 impl Panel {
     pub(crate) fn new() -> Arc<Self> {
         let directory = blink_infra::utils::paths::app_data_dir().join("quick-panel");
@@ -72,6 +101,9 @@ impl Panel {
                 picking: false,
                 dom_focused: false,
                 opening: HashSet::new(),
+                search: search::PanelSearch::default(),
+                intent: None,
+                external: drop_input::PendingDrop::default(),
             }),
             ready: AtomicBool::new(false),
             geometry_revision: AtomicU64::new(0),
@@ -81,13 +113,18 @@ impl Panel {
         })
     }
 
-    fn begin(&self) -> u64 {
+    fn begin(&self, intent: Option<ShowIntent>) -> u64 {
         let mut session = self.session.lock().unwrap();
         session.epoch += 1;
         session.stage = Stage::Queued;
         session.dom_focused = false;
         session.selection = None;
+        session.picking = false;
         session.opening.clear();
+        session.search.cancel(u64::MAX);
+        session.search = search::PanelSearch::default();
+        session.intent = intent;
+        session.external = drop_input::PendingDrop::default();
         session.epoch
     }
 
@@ -110,7 +147,20 @@ impl Panel {
         session.stage = Stage::Hidden;
         session.selection = None;
         session.opening.clear();
+        session.search.cancel(u64::MAX);
+        session.intent = None;
+        session.external = drop_input::PendingDrop::default();
         Some(session.epoch)
+    }
+
+    fn select(&self, session: &mut Session, target: Target, title: String) -> Selection {
+        let selection = Selection {
+            id: (self.selection_serial.fetch_add(1, Ordering::Relaxed) + 1) as u32,
+            target,
+            title,
+        };
+        session.selection = Some(selection.clone());
+        selection
     }
 }
 
@@ -130,8 +180,12 @@ pub(crate) fn loading(app: &AppHandle) {
 
 /// All host entries queue here. The hotkey receiver stays available while the page initializes.
 pub(crate) fn request(app: &AppHandle) {
+    request_with(app, None);
+}
+
+fn request_with(app: &AppHandle, intent: Option<ShowIntent>) {
     let state = panel(app);
-    let epoch = state.begin();
+    let epoch = state.begin(intent);
     let anchor = position::source_anchor();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -208,6 +262,9 @@ async fn show(
             window.show().map_err(|e| e.to_string())?;
             state.positions.place(&window, anchor, false);
         }
+        if let Err(error) = window.set_always_on_top(false) {
+            tracing::warn!(epoch, %error, "quick panel failed to reset temporary foreground");
+        }
         if window.is_minimized().unwrap_or(false) {
             window.unminimize().map_err(|e| e.to_string())?;
         }
@@ -237,8 +294,21 @@ async fn show(
                     .map_err(|e| e.to_string())?;
                 return Ok(false);
             }
+            let payload = match session.intent.take() {
+                Some(ShowIntent::Focus { id }) => Some(ShowPayload::Focus { id }),
+                Some(ShowIntent::Place {
+                    target,
+                    title,
+                    duplicate,
+                }) => Some(ShowPayload::Place {
+                    selection: state.select(&mut session, target, title),
+                    duplicate,
+                }),
+                None => None,
+            };
+            let payload = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
             window
-                .eval(format!("window.showQuickPanel?.({epoch})"))
+                .eval(format!("window.showQuickPanel?.({epoch}, {payload})"))
                 .map_err(|e| e.to_string())?;
             session.stage = Stage::Shown;
             if crate::infra::platform::window::is_visible() {
@@ -280,8 +350,10 @@ fn create(app: &AppHandle) -> Result<(), String> {
             hwnd.0 as _,
         ));
     }
+    drop_input::install(&window);
     let app = app.clone();
     window.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => drop_input::uninstall(),
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             let _ = hide_now(&app, None);
@@ -340,6 +412,9 @@ fn hide_window(app: &AppHandle) {
     crate::app::commands::hide_context_menu_for_owner(app, LABEL);
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.hide();
+        if let Err(error) = window.set_always_on_top(false) {
+            tracing::warn!(%error, "quick panel failed to clear temporary foreground");
+        }
         let _ = window.eval("window.hideQuickPanel?.()");
     }
 }
@@ -478,14 +553,25 @@ pub async fn quick_panel_edit(
             .and_then(|id| session.selection.as_ref().filter(|item| item.id == id))
             .map(|item| item.target.clone());
         drop(session);
-        state.store.edit(revision, edit, target).map_err(|e| {
-            if matches!(e, store::StoreError::Io(_) | store::StoreError::Json(_)) {
-                tracing::warn!(?e, "quick panel layout write failed");
-            }
-            e.to_string()
-        })
+        state
+            .store
+            .edit(revision, edit, target)
+            .map_err(layout_error)
     })
     .await
+}
+
+fn layout_error(error: store::StoreError) -> String {
+    match &error {
+        store::StoreError::Io(io) => {
+            tracing::warn!(kind = ?io.kind(), "quick panel layout file operation failed");
+        }
+        store::StoreError::Json(json) => {
+            tracing::warn!(category = ?json.classify(), "quick panel layout serialization failed");
+        }
+        _ => {}
+    }
+    error.to_string()
 }
 
 #[tauri::command]
@@ -529,40 +615,33 @@ pub async fn quick_panel_pick(
         let Some(FilePath::Path(path)) = rx.await.ok().flatten() else {
             return Ok(None);
         };
-        blocking(move || {
-            let target = Target::from_path(&path).map_err(|e| e.to_string())?;
-            let name = match target {
-                Target::Application { .. } => path.file_stem(),
-                _ => path.file_name(),
-            };
-            let title = name
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or(target.path())
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(128)
-                .collect::<String>();
-            Ok(Some((target, title)))
-        })
-        .await
+        blocking(move || resolve_path(&path).map(Some)).await
     }
     .await;
     let mut session = state.session.lock().unwrap();
-    session.picking = false;
     if session.epoch != epoch || session.stage != Stage::Shown {
         return Ok(None);
     }
+    session.picking = false;
     let Some((target, title)) = result? else {
         return Ok(None);
     };
-    let selection = Selection {
-        id: (state.selection_serial.fetch_add(1, Ordering::Relaxed) + 1) as u32,
-        target,
-        title,
+    Ok(Some(state.select(&mut session, target, title)))
+}
+
+fn resolve_path(path: &std::path::Path) -> Result<(Target, String), String> {
+    let target = Target::from_path(path).map_err(|error| error.to_string())?;
+    let name = match target {
+        Target::Application { .. } | Target::Web { .. } => path.file_stem(),
+        _ => path.file_name(),
     };
-    session.selection = Some(selection.clone());
-    Ok(Some(selection))
+    let title = display_title(name.and_then(|name| name.to_str()).unwrap_or_default());
+    let title = if title.is_empty() {
+        display_title(&path.to_string_lossy())
+    } else {
+        title
+    };
+    Ok((target, title))
 }
 
 #[tauri::command]
@@ -590,26 +669,39 @@ pub async fn quick_panel_open(
             .store
             .target(revision, id)
             .map_err(|e| e.to_string())?;
-        let actual =
-            Target::from_path(std::path::Path::new(target.path())).map_err(|e| e.to_string())?;
-        if actual != target {
+        if !target.available() {
             return Err("invalid_target".into());
         }
         if !in_flight.shown(epoch) {
             return Err("old_session".into());
         }
-        let capability = if reveal {
-            "reveal_in_explorer"
-        } else {
-            "open_path"
+        let (capability, args) = match (&target, reveal) {
+            (_, true) => (
+                "reveal_in_explorer",
+                serde_json::json!({"path": target.path().ok_or("invalid_target")?}),
+            ),
+            (Target::Web { url }, false) => ("open_url", serde_json::json!({"url": url})),
+            (Target::ShellApplication { app_id }, false) => (
+                "open_path",
+                serde_json::json!({"path": shell_app_path(app_id)}),
+            ),
+            (Target::File { path }, false)
+                if std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("url")) =>
+            {
+                // Layouts from 0.30.0 could contain .url files saved by the picker.
+                let Target::Web { url } = Target::from_path(std::path::Path::new(path))
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Err("invalid_target".into());
+                };
+                ("open_url", serde_json::json!({"url": url}))
+            }
+            _ => ("open_path", serde_json::json!({"path": target.path()})),
         };
-        tauri::async_runtime::block_on(invoke_local(
-            &handle,
-            capability,
-            serde_json::json!({"path": target.path()}),
-        ))
-        .map_err(|error| {
-            tracing::debug!(id, %error, "quick panel target open failed");
+        tauri::async_runtime::block_on(invoke_local(&handle, capability, args)).map_err(|_| {
+            tracing::debug!(id, capability, "quick panel target open failed");
             "open_failed".to_owned()
         })
     })
@@ -631,13 +723,13 @@ mod tests {
     #[test]
     fn canceled_focus_and_previous_launch_cannot_end_a_later_session() {
         let panel = Panel::new();
-        let first = panel.begin();
+        let first = panel.begin(None);
         panel.session.lock().unwrap().stage = Stage::Focusing;
         assert!(!panel.shown(first));
         assert!(panel.end(None).is_some());
         assert!(!panel.current(first));
 
-        let second = panel.begin();
+        let second = panel.begin(None);
         panel.session.lock().unwrap().stage = Stage::Shown;
         assert!(panel.end(Some(first)).is_none());
         assert!(panel.shown(second));

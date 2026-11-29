@@ -2,6 +2,41 @@ import * as view from "./view.js";
 import {CELL, dockCards, dockPlace, gridPlace, previewCard, validGroup} from "./layout.js";
 import {tr} from "./strings.js";
 
+function gridAt(x, y) {
+    const area = view.workspace.getBoundingClientRect();
+    if (x < area.left || y < area.top || x >= area.right || y >= area.bottom) return null;
+    const grid = view.grid.getBoundingClientRect();
+    return {col: Math.floor((x - grid.left) / CELL), row: Math.floor((y - grid.top) / CELL)};
+}
+
+export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}) {
+    const rect = view.dock.parentElement.getBoundingClientRect();
+    const over = document.elementFromPoint(x, y);
+    const overflowSlot = over?.closest("#overflow .qp-dock-slot");
+    if (overflowSlot) {
+        const slot = overflowSlot.getBoundingClientRect();
+        return dockPlace(Number(overflowSlot.dataset.index) + Number(y > slot.top + slot.height / 2));
+    }
+    if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
+        const slots = [...view.dock.children];
+        const next = slots.find(slot => {
+            const bounds = slot.getBoundingClientRect();
+            return x < bounds.left + bounds.width / 2;
+        });
+        if (over?.closest("#more") && !view.more.hidden && !view.overflow.matches(":popover-open")) {
+            view.overflow.showPopover();
+        }
+        return dockPlace(next ? Number(next.dataset.index) : Math.min(dockCards(layout).length, slots.length));
+    }
+    const cell = gridAt(x, y);
+    if (!cell) return null;
+    const {col, row} = cell;
+    const group = layout.groups.find(({rect}) => col >= rect.x && col < rect.x + rect.w
+        && row >= rect.y + 1 && row < rect.y + rect.h);
+    return gridPlace(group?.id ?? null, col - (group?.rect.x ?? 0) - offset.x,
+        row - (group ? group.rect.y + 1 : 0) - offset.y);
+}
+
 export function attachDrag({state, commit, busy, feedback}) {
     let drag;
     let suppressClick = false;
@@ -32,41 +67,17 @@ export function attachDrag({state, commit, busy, feedback}) {
     }
 
     function destination(x, y) {
-        const rect = view.dock.parentElement.getBoundingClientRect();
-        const over = document.elementFromPoint(x, y);
-        const overflowSlot = over?.closest("#overflow .qp-dock-slot");
-        if (drag.card && overflowSlot) {
-            const slot = overflowSlot.getBoundingClientRect();
-            return {place: dockPlace(Number(overflowSlot.dataset.index) + Number(y > slot.top + slot.height / 2))};
+        if (drag.card) {
+            const place = dropPlaceAt(drag.layout, x, y, drag.offset);
+            return place ? {place} : null;
         }
-        if (drag.card && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
-            const slots = [...view.dock.children];
-            const next = slots.find(slot => {
-                const bounds = slot.getBoundingClientRect();
-                return x < bounds.left + bounds.width / 2;
-            });
-            const count = dockCards(drag.layout).length;
-            if (over?.closest("#more") && view.more.hidden === false && !view.overflow.matches(":popover-open")) {
-                view.overflow.showPopover();
-            }
-            return {place: dockPlace(next ? Number(next.dataset.index) : Math.min(count, slots.length))};
-        }
-        const area = workspace.getBoundingClientRect();
-        if (x < area.left || y < area.top || x >= area.right || y >= area.bottom) return null;
-        const grid = view.grid.getBoundingClientRect();
-        const col = Math.floor((x - grid.left) / CELL);
-        const row = Math.floor((y - grid.top) / CELL);
-        if (drag.group) {
-            const original = drag.group.rect;
-            const target = drag.resize ? {...original, w: col - original.x + 1, h: row - original.y + 1}
-                : {...original, x: col - drag.offset.x, y: row};
-            return {rect: target};
-        }
-        const inside = drag.layout.groups.find(({rect}) => col >= rect.x && col < rect.x + rect.w
-            && row >= rect.y + 1 && row < rect.y + rect.h);
-        return {place: gridPlace(inside?.id ?? null,
-            col - (inside?.rect.x ?? 0) - drag.offset.x,
-            row - (inside ? inside.rect.y + 1 : 0) - drag.offset.y)};
+        const cell = gridAt(x, y);
+        if (!cell) return null;
+        const {col, row} = cell;
+        const original = drag.group.rect;
+        const target = drag.resize ? {...original, w: col - original.x + 1, h: row - original.y + 1}
+            : {...original, x: col - drag.offset.x, y: row};
+        return {rect: target};
     }
 
     function preview() {

@@ -22,7 +22,7 @@ export function init() {
 /**
  * 显示一条瞬态反馈。
  * @param {string} message 已本地化的消息文本
- * @param {{type?: "info"|"success"|"error", durationMs?: number}} [opts]
+ * @param {{type?: "info"|"success"|"error", durationMs?: number, actions?: {label: string, run: Function}[]}} [opts]
  *   type 影响配色（error 走 accent 强调色）；durationMs=0 表示持续显示直到被替换
  */
 export function show(message, opts = {}) {
@@ -32,6 +32,20 @@ export function show(message, opts = {}) {
         timer = null;
     }
     el.textContent = message;
+    for (const {label, run} of opts.actions ?? []) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "feedback-action";
+        button.textContent = label;
+        button.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+        });
+        button.addEventListener("click", () => {
+            dismiss();
+            run();
+        });
+        el.append(button);
+    }
     el.classList.remove("hidden", "feedback-info", "feedback-success", "feedback-error");
     el.classList.add(opts.type === "error" ? "feedback-error" : opts.type === "success" ? "feedback-success" : "feedback-info");
     el.setAttribute("role", opts.type === "error" ? "alert" : "status");
@@ -45,10 +59,12 @@ export function show(message, opts = {}) {
 /** 立即消失（loading 被 success/error 接替前由调用方使用）。 */
 export function dismiss() {
     if (!el) return;
+    const restoreFocus = el.contains(document.activeElement);
     if (timer) {
         clearTimeout(timer);
         timer = null;
     }
     el.classList.add("hidden");
     el.textContent = "";
+    if (restoreFocus) document.getElementById("query")?.focus({preventScroll: true});
 }

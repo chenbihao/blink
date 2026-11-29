@@ -18,13 +18,13 @@ const textActions = [
 // 该 fixture 同时由 Rust 测试比对真实派生结果的 serde wire 形态。
 const rustActions = JSON.parse(readFileSync(new URL('./fixtures/clipboard-item-actions.json', import.meta.url), 'utf8'));
 
-function setup({refs = [{kind: 'text', id: 't1'}], itemActions = null} = {}) {
+function setup({refs = [{kind: 'text', id: 't1'}], itemActions = null, inClipboard = true} = {}) {
     let currentRefs = refs;
     let selectionRevision = 1;
     const events = new Map(), ipc = [], calls = [], telemetry = [];
     let pendingResolve;
     const clipboardMode = {
-        isActive: () => true,
+        isActive: () => inClipboard,
         hasSelection: () => currentRefs.length > 0,
         prepareContextMenu(li) {
             const ref = entryModel.refFromLi(li);
@@ -55,8 +55,14 @@ function setup({refs = [{kind: 'text', id: 't1'}], itemActions = null} = {}) {
         t: (key, values) => key + (values?.text !== undefined ? ':' + values.text : values?.count ? ':' + values.count : ''),
         getLang: () => 'zh', parseColor: () => null, resultsEl: {contains: () => true}, queryEl: {},
         activateItem: data => calls.push({id: 'activate', data}),
+        pinQuickPanelResult: async result => {
+            calls.push({id: 'pin', result});
+            return {kind:'added', id:42, place:{kind:'grid', group:null, x:1, y:2}};
+        },
+        showQuickPanelPin: async options => calls.push({id: 'showPin', options}),
+        showFeedback: (message, options) => calls.push({id: 'feedback', message, options}),
         showActionError: () => calls.push({id: 'error'}),
-        hideWindow: () => {},
+        hideWindow: () => calls.push({id: 'hide'}),
         console, Promise, Math, Date, JSON, setTimeout, clearTimeout,
     });
     vm.runInContext(source, context);
@@ -99,6 +105,28 @@ test('快速识别只弹出一次最终菜单，省去 loading 闪动', async ()
     assert.equal(updated[1].icon, 'folder-search');
     // 基础菜单保留且同步代次
     assert.equal(updated.find(item => item.label === 'menu.copy').generation, 1);
+});
+
+test('主窗固定保留当前结果，显式查看才请求打开并定位', async () => {
+    const h = setup({refs: [], inClipboard: false});
+    await h.flush();
+    const li = {
+        dataset: {source: 'start_menu', lnkPath: 'C:\\Apps\\Demo.lnk', actions: '[{"kind":"open"}]'},
+        closest(selector) {return selector === 'li' ? this : null;},
+        querySelector(selector) {return selector === '.item-name' ? {textContent:'Demo'} : null;},
+        isConnected: true,
+    };
+    h.events.get('contextmenu')({target:li, preventDefault() {}});
+    const menu = h.menus().at(-1);
+    const index = menu.findIndex(item => item.label === 'menu.quickPanelPin');
+    assert.notEqual(index, -1);
+    h.events.get('action')({payload:{menuId:menu[index].menuId, actionId:index}});
+    await h.flush();
+    assert.deepEqual(h.calls.map(call => call.id), ['pin', 'feedback']);
+    assert.equal(h.calls[0].result.lnk_path, li.dataset.lnkPath);
+    h.calls[1].options.actions[0].run();
+    assert.equal(h.calls.at(-1).id, 'showPin');
+    assert.equal(h.calls.at(-1).options.id, 42);
 });
 
 test('慢识别 32ms 后提供基础菜单，结果仍更新同一会话', async t => {

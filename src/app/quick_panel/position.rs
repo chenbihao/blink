@@ -1,3 +1,4 @@
+use blink_domain::quick_panel::Rect;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 use tauri::{Monitor, WebviewWindow};
@@ -30,8 +31,15 @@ struct Geometry {
 
 pub(super) struct Positions {
     path: PathBuf,
-    entries: Mutex<Option<HashMap<String, Geometry>>>,
+    entries: Mutex<Option<WindowPreferences>>,
+    viewport: Mutex<Option<Rect>>,
     saved_revisions: Mutex<HashMap<String, u64>>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct WindowPreferences {
+    monitors: HashMap<String, Geometry>,
+    last_viewport: Option<Rect>,
 }
 
 impl Positions {
@@ -39,6 +47,7 @@ impl Positions {
         Self {
             path,
             entries: Mutex::new(None),
+            viewport: Mutex::new(None),
             saved_revisions: Mutex::new(HashMap::new()),
         }
     }
@@ -47,9 +56,36 @@ impl Positions {
         self.entries.lock().unwrap().get_or_insert_with(|| {
             std::fs::read(&self.path)
                 .ok()
-                .and_then(|data| serde_json::from_slice(&data).ok())
+                .and_then(|data| {
+                    serde_json::from_slice(&data).ok().or_else(|| {
+                        let monitors = serde_json::from_slice(&data).ok()?;
+                        Some(WindowPreferences {
+                            monitors,
+                            last_viewport: None,
+                        })
+                    })
+                })
                 .unwrap_or_default()
         });
+    }
+
+    pub(super) fn note_viewport(&self, rect: Rect) {
+        if rect.w > 0 && rect.h > 0 {
+            *self.viewport.lock().unwrap() = Some(rect);
+        }
+    }
+
+    pub(super) fn last_viewport(&self) -> Rect {
+        self.load();
+        let current = *self.viewport.lock().unwrap();
+        current
+            .or_else(|| self.entries.lock().unwrap().as_ref()?.last_viewport)
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                w: DEFAULT_GRID.0,
+                h: DEFAULT_GRID.1 - 2,
+            })
     }
 
     fn get(&self, screen: &Monitor) -> Option<Geometry> {
@@ -57,6 +93,7 @@ impl Positions {
             .lock()
             .unwrap()
             .as_ref()?
+            .monitors
             .get(&monitor_key(screen))
             .copied()
     }
@@ -141,10 +178,12 @@ impl Positions {
         }
         saved.insert(key.clone(), revision);
         let mut next = self.entries.lock().unwrap().clone().unwrap_or_default();
-        if next.get(&key) == Some(&geometry) {
+        let viewport = *self.viewport.lock().unwrap();
+        if next.monitors.get(&key) == Some(&geometry) && viewport == next.last_viewport {
             return;
         }
-        next.insert(key, geometry);
+        next.monitors.insert(key, geometry);
+        next.last_viewport = viewport.or(next.last_viewport);
         match super::store::write_json(&self.path, &next) {
             Ok(()) => *self.entries.lock().unwrap() = Some(next),
             Err(error) => tracing::warn!(%error, "quick panel window position save failed"),

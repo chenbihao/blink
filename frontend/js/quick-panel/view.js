@@ -2,6 +2,7 @@ import {getCurrentWindow} from "../shared/tauri.js";
 import {renderIcon} from "../shared/icon.js";
 import {canvasSize, CELL, dockCards, positionRect} from "./layout.js";
 import {tr} from "./strings.js";
+import {iconUrl, targetLocation} from "./targets.js";
 
 export const byId = id => document.getElementById(id);
 export const workspace = byId("workspace");
@@ -155,7 +156,8 @@ function cardButton(card, target, failed, opening) {
     control.draggable = false;
     control.title = missing ? card.title + " · " + tr("targetMissing") : card.title;
     if (opening.has(card.id)) control.setAttribute("aria-busy", "true");
-    const fallback = renderIcon({application: "app-window", directory: "folder", file: "file-text"}[target.kind]);
+    const fallback = renderIcon({application: "app-window", shell_application: "app-window",
+        directory: "folder", file: "file-text", web: "globe"}[target.kind]);
     fallback.classList.add("qp-card-icon");
     const img = new Image();
     img.alt = "";
@@ -165,8 +167,11 @@ function cardButton(card, target, failed, opening) {
     artwork.className = "qp-card-art";
     img.onload = () => { artwork.dataset.loaded = ""; };
     img.onerror = () => img.remove();
-    img.src = "http://blink-icon.localhost/" + encodeURIComponent(target.path);
-    artwork.append(fallback, img);
+    artwork.append(fallback);
+    if (target.kind !== "web") {
+        img.src = iconUrl(targetLocation(target));
+        artwork.append(img);
+    }
     const name = document.createElement("span");
     name.className = "qp-card-name";
     name.textContent = card.title;

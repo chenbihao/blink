@@ -4,6 +4,9 @@ import {
     positionRect, previewCard, SINGLE, validGroup,
 } from "./layout.js";
 import {tr} from "./strings.js";
+import {sameTarget, targetLocation} from "./targets.js";
+import {mountSearch} from "./search-picker.js";
+import {chooseQuickPanelTarget} from "../shared/api.js";
 
 const dialog = view.byId("dialog");
 const form = view.byId("form");
@@ -12,6 +15,13 @@ const actions = view.byId("dialog-actions");
 const message = view.byId("dialog-message");
 let submit;
 let pending = false;
+let cleanup = () => {};
+
+function clearDialogContent() {
+    cleanup();
+    cleanup = () => {};
+    clearPlacementPreview();
+}
 
 form.addEventListener("submit", async event => {
     event.preventDefault();
@@ -20,7 +30,7 @@ form.addEventListener("submit", async event => {
     try { await submit(); } finally { pending = false; }
 });
 dialog.addEventListener("close", () => {
-    if (!dialog.open) clearPlacementPreview();
+    if (!dialog.open) clearDialogContent();
 });
 dialog.addEventListener("cancel", event => {
     event.preventDefault();
@@ -30,7 +40,7 @@ dialog.addEventListener("cancel", event => {
 export const isOpen = () => dialog.open;
 export function close() {
     if (dialog.open) dialog.close();
-    clearPlacementPreview();
+    clearDialogContent();
 }
 function clearPlacementPreview() {
     view.clearPreview();
@@ -69,7 +79,7 @@ function action(label, run, parent = actions) {
 }
 
 function setup(label) {
-    clearPlacementPreview();
+    clearDialogContent();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     view.byId("dialog-title").textContent = label;
     body.replaceChildren();
@@ -101,36 +111,105 @@ export function placeLabel(layout, place) {
     return tr("gridPlace", {area, x: place.x + 1, y: place.y + 1});
 }
 
-const sameTarget = (a, b) => a.kind === b.kind && a.path === b.path;
-
 export function createDialogs({state, commit, pick, isCurrent, busy}) {
-    function pickTarget({group = null, card = null, preferred = null} = {}) {
+    function previewDrop(plan, apply) {
+        setup(tr("confirmDrop"));
+        const {layout} = state();
+        const list = document.createElement("ul");
+        list.className = "qp-drop-list";
+        body.append(list);
+        const checks = new Map();
+        const locations = new Map();
+        for (const [index, row] of plan.rows.entries()) {
+            const entry = document.createElement("li");
+            const details = document.createElement("span");
+            details.className = "qp-drop-details";
+            const title = document.createElement("strong");
+            title.textContent = row.title ?? row.source;
+            title.title = row.source;
+            const location = document.createElement("small");
+            const status = {duplicate: "dropDuplicate", invalid_target: "dropInvalid", no_space: "dropNoSpace"};
+            location.textContent = row.place ? placeLabel(layout, row.place) : tr(status[row.status]);
+            details.append(title, location);
+            if (row.status === "ready") {
+                const check = document.createElement("input");
+                check.type = "checkbox";
+                check.checked = true;
+                const label = document.createElement("label");
+                label.append(check, details);
+                entry.append(label);
+                checks.set(index, check);
+                locations.set(index, location);
+                check.addEventListener("change", update);
+            } else entry.append(details);
+            list.append(entry);
+        }
+        if (plan.omitted) text(tr("dropOmitted", {count: plan.omitted}));
+        if (plan.suggestPaste) text(tr("dropPaste"));
+        const choices = () => [...checks].filter(([, check]) => check.checked).map(([index]) => index);
+        const save = checks.size ? confirm(() => apply(choices()), tr("addSelected")) : null;
+        function update() {
+            const selected = choices();
+            if (save) save.disabled = !selected.length;
+            if (plan.anchor.kind === "dock") {
+                view.clearPreview();
+                if (selected.length) view.showPlace(layout, plan.anchor, SINGLE, {valid: true});
+                let index = plan.anchor.index;
+                for (const [row, location] of locations) {
+                    location.textContent = checks.get(row).checked ? placeLabel(layout, dockPlace(index++)) : tr("dropSkipped");
+                }
+            } else {
+                for (const [index, location] of locations) {
+                    location.textContent = checks.get(index).checked ? placeLabel(layout, plan.rows[index].place) : tr("dropSkipped");
+                }
+                view.showRects(selected.map(index => positionRect(layout, plan.rows[index].place, SINGLE)), true);
+            }
+        }
+        update();
+        (save ?? actions.querySelector("button")).focus();
+    }
+
+    function offerSelection(selection, {group = null, preferred = null, duplicate = false} = {}) {
+        choosePlace({
+            group, preferred, title: tr("add"), span: SINGLE, itemName: selection.title,
+            apply: (place, title) => commit({kind: "add", selection: selection.id, title, place, duplicate}),
+        });
+    }
+
+    function pickTarget({group = null, card = null, preferred = null, initial = ""} = {}) {
         setup(tr(card ? "rebind" : "add"));
         if (card) text(card.title);
-        text(tr("choose"));
+        const start = state();
+        const position = preferred ?? firstFree(start.layout, group, SINGLE, group == null ? view.viewport() : null);
+        if (!card && position && previewCard(start.layout, position, SINGLE).valid) {
+            text(tr("searchPlacement", {place: placeLabel(start.layout, position)}));
+            view.showPlace(start.layout, position, SINGLE, {valid: true});
+        }
+        const search = document.createElement("div");
+        search.className = "qp-search-picker";
+        body.append(search);
         const row = document.createElement("div");
         row.className = "qp-picker-options";
+        row.setAttribute("aria-label", tr("choose"));
         body.append(row);
         let selecting = false;
-        for (const kind of ["application", "file", "directory"]) {
-            action(tr(kind), async () => {
-                if (selecting || busy()) return;
-                const epoch = state().epoch;
-                selecting = true;
-                try {
-                    const selection = await pick(epoch, kind);
-                    if (!selection || !isCurrent(epoch) || !dialog.open || !row.isConnected) return;
-                    const layout = state().layout;
-                    if (card) {
-                        await commit({kind: "rebind", id: card.id, selection: selection.id});
-                        return;
-                    }
-                    const existing = layout.cards.find(item => sameTarget(layout.bindings[item.id], selection.target));
-                    const proceed = duplicate => choosePlace({
-                        group, preferred, title: tr("add"), span: SINGLE, itemName: selection.title,
-                        apply: (place, title) => commit({kind: "add", selection: selection.id, title, place, duplicate}),
-                    });
-                    if (!existing) { proceed(false); return; }
+
+        async function select(resolve, choosePosition) {
+            if (selecting || busy()) return;
+            const epoch = state().epoch;
+            selecting = true;
+            error("");
+            try {
+                const selection = await resolve(epoch);
+                if (!selection || !isCurrent(epoch) || !dialog.open || !row.isConnected) return;
+                const layout = state().layout;
+                if (card) {
+                    await commit({kind: "rebind", id: card.id, selection: selection.id});
+                    return;
+                }
+                const existing = layout.cards.find(item => sameTarget(layout.bindings[item.id], selection.target));
+                const proceed = duplicate => offerSelection(selection, {group, preferred, duplicate});
+                if (existing) {
                     setup(tr("add"));
                     text(selection.title);
                     text(tr("duplicate"));
@@ -138,12 +217,22 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
                     const choice = action(tr("showExisting"), () => { close(); view.focusObject(existing.id); });
                     choice.classList.add("qp-primary");
                     choice.focus();
-                } catch {
-                    if (isCurrent(epoch) && row.isConnected) error(tr("invalidTarget"));
-                } finally { selecting = false; }
-            }, row);
+                } else if (!choosePosition && position && previewCard(layout, position, SINGLE).valid) {
+                    await commit({kind: "add", selection: selection.id, title: selection.title,
+                        place: position, duplicate: false});
+                } else proceed(false);
+            } catch {
+                if (isCurrent(epoch) && row.isConnected) error(tr("invalidTarget"));
+            } finally { selecting = false; }
         }
-        row.querySelector("button").focus();
+
+        for (const kind of ["application", "file", "directory"]) {
+            action(tr(kind), () => select(epoch => pick(epoch, kind), true), row);
+        }
+        cleanup = mountSearch({
+            container: search, epoch: start.epoch, initial, allowPlace: !card,
+            choose: (choice, choosePosition) => select(epoch => chooseQuickPanelTarget(epoch, choice), choosePosition),
+        });
     }
 
     function choosePlace({group = null, title, span, card = null, preferred = null, itemName, apply, notice}) {
@@ -319,9 +408,9 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
 
     function showSource(target) {
         setup(tr("source"));
-        text(target.path);
+        text(targetLocation(target));
         actions.firstElementChild.focus();
     }
 
-    return {pickTarget, choosePlace, rename, resizeCard, groupRect, dissolve, showSource};
+    return {pickTarget, offerSelection, previewDrop, choosePlace, rename, resizeCard, groupRect, dissolve, showSource};
 }

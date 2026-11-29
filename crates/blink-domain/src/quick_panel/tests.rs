@@ -14,6 +14,101 @@ fn target() -> Target {
     }
 }
 
+fn web_drop(host: &str) -> DropItem {
+    let url = format!("https://{host}.example");
+    DropItem {
+        source: url.clone(),
+        resolution: Some((Target::from_url(&url).unwrap(), host.into())),
+    }
+}
+
+#[test]
+fn drop_preview_reports_each_item_and_leaves_layout_unchanged_until_commit() {
+    let layout = add(&Layout::default(), grid(0, 0, None));
+    let viewport = Rect {
+        x: 0,
+        y: 0,
+        w: 3,
+        h: 1,
+    };
+    let anchor = grid(0, 0, None);
+    let rows = layout
+        .plan_drop(
+            viewport,
+            anchor,
+            vec![
+                DropItem {
+                    source: "missing".into(),
+                    resolution: None,
+                },
+                DropItem {
+                    source: "already pinned".into(),
+                    resolution: Some((target(), "duplicate".into())),
+                },
+                web_drop("first"),
+                web_drop("second"),
+                web_drop("full"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.status).collect::<Vec<_>>(),
+        [
+            DropStatus::InvalidTarget,
+            DropStatus::Duplicate,
+            DropStatus::Ready,
+            DropStatus::Ready,
+            DropStatus::NoSpace,
+        ]
+    );
+    assert_eq!(rows[2].place, Some(grid(1, 0, None)));
+    assert_eq!(rows[3].place, Some(grid(2, 0, None)));
+    assert_eq!(layout.cards.len(), 1);
+    let selected = vec![rows[3].placement.clone().unwrap()];
+    assert_eq!(
+        layout.commit_drop(0, selected.clone(), anchor).unwrap_err(),
+        LayoutError::Conflict
+    );
+    let (next, id) = layout.commit_drop(1, selected, anchor).unwrap();
+    assert_eq!((next.revision, next.cards.len()), (2, 2));
+    assert_eq!(
+        next.cards.iter().find(|card| card.id == id).unwrap().place,
+        grid(2, 0, None)
+    );
+}
+
+#[test]
+fn confirmed_dock_items_compact_at_the_original_insertion_point_in_order() {
+    let layout = add(
+        &add(&Layout::default(), Place::Dock { index: 0 }),
+        Place::Dock { index: 1 },
+    );
+    let anchor = Place::Dock { index: 1 };
+    let rows = layout
+        .plan_drop(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            anchor,
+            vec![web_drop("unchecked"), web_drop("a"), web_drop("b")],
+        )
+        .unwrap();
+    let selected = rows
+        .into_iter()
+        .skip(1)
+        .filter_map(|row| row.placement)
+        .collect();
+    let (next, focus) = layout.commit_drop(2, selected, anchor).unwrap();
+    assert_eq!(next.revision, 3);
+    assert_eq!(next.cards[2].id, focus);
+    assert_eq!(next.cards[2].place, Place::Dock { index: 1 });
+    assert_eq!(next.cards[3].place, Place::Dock { index: 2 });
+    assert_eq!(next.cards[1].place, Place::Dock { index: 3 });
+}
+
 fn add(layout: &Layout, place: Place) -> Layout {
     layout
         .edit(

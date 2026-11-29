@@ -1,6 +1,7 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
-    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize,
+    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, updateQuickPanelViewport,
+    commitQuickPanelDrop, receiveQuickPanelDrop,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
@@ -9,15 +10,19 @@ import {ensureSpriteLoaded} from "../shared/icon.js";
 import {applyI18n} from "../i18n/index.js";
 import {createDialogs, placeLabel, isOpen, close, error as dialogError} from "./dialogs.js";
 import {attachDrag} from "./drag.js";
+import {attachExternalDrop} from "./external-drop.js";
 import {CELL, gridPlace} from "./layout.js";
 import {attachMenu} from "./menu.js";
 import {tr} from "./strings.js";
+import {targetLocation} from "./targets.js";
 import * as view from "./view.js";
 
 let epoch = 0;
 let layout = null;
 let recovery = null;
 let busy = false;
+let receiving = false;
+let settingReceive = false;
 let appearanceRevision = 0;
 const failed = new Set();
 const opening = new Set();
@@ -26,10 +31,36 @@ const current = value => value !== 0 && value === epoch;
 const editable = () => !!layout && !layout.locked && !recovery;
 const dialogs = createDialogs({state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy});
 const cancelDrag = attachDrag({state, commit, busy: () => busy, feedback: view.feedback});
+const external = attachExternalDrop({
+    state, allowed: () => !!epoch && !isOpen() && !busy,
+    preview: plan => dialogs.previewDrop(plan, selected => commitLayout(
+        request => commitQuickPanelDrop(request, plan.id, selected), {kind: "drop", count: selected.length})),
+    onError: async error => {
+        const request = epoch;
+        if (normalizeError(error).message === "layout_conflict") await refresh(request);
+        if (current(request)) showError(error);
+    },
+});
 let closeMenu = () => false;
+let viewportFrame;
+
+function noteViewport() {
+    if (viewportFrame != null) return;
+    viewportFrame = requestAnimationFrame(() => {
+        viewportFrame = null;
+        if (epoch) void updateQuickPanelViewport(epoch, view.viewport()).catch(() => {});
+    });
+}
 
 function render() {
     view.render(layout, !editable(), failed, opening);
+    renderReceive();
+}
+
+function renderReceive() {
+    const button = view.button(tr("receiveDrop"), "download", true, view.byId("receive-drop"));
+    button.setAttribute("aria-pressed", String(receiving));
+    button.disabled = settingReceive || (!receiving && !editable());
 }
 
 async function appearance() {
@@ -76,12 +107,16 @@ async function refresh(showEpoch, restore = false) {
     }
 }
 
-async function commit(edit, {focus = null, onCollision} = {}) {
+function commit(edit, options) {
+    return commitLayout((epoch, revision) => editQuickPanel(epoch, revision, edit), edit, options);
+}
+
+async function commitLayout(apply, edit, {focus = null, onCollision} = {}) {
     if (!layout || !epoch || busy) return false;
     const request = epoch;
     busy = true;
     try {
-        const result = await editQuickPanel(request, layout.revision, edit);
+        const result = await apply(request, layout.revision);
         if (!current(request)) return false;
         layout = result.layout;
         if (edit.kind === "rebind" || edit.kind === "remove") failed.delete(edit.id);
@@ -96,6 +131,8 @@ async function commit(edit, {focus = null, onCollision} = {}) {
         } else if (edit.kind === "add") {
             const card = layout.cards.find(card => card.id === result.focus);
             view.feedback(tr("placed", {place: placeLabel(layout, card.place)}));
+        } else if (edit.kind === "drop") {
+            view.feedback(tr("dropAdded", {count: edit.count}));
         } else view.feedback("");
         return true;
     } catch (error) {
@@ -162,12 +199,14 @@ function menuItems(id, event) {
             item(failed.has(id) ? "retry" : "open", () => activate(card)),
             ...(failed.has(id) ? [item("rebind", () => dialogs.pickTarget({card})),
                 item("viewSource", () => dialogs.showSource(target))]
-                : [item("reveal", () => activate(card, true)), item("rebind", () => dialogs.pickTarget({card}))]),
-            item("copy", async () => {
+                : [...(target.path ? [item("reveal", () => activate(card, true))] : []),
+                    item(target.kind === "web" ? "editUrl" : "rebind",
+                        () => dialogs.pickTarget({card, initial: target.url}))]),
+            item(target.kind === "web" ? "copyUrl" : "copy", async () => {
                 const request = epoch;
                 try {
-                    await copyToClipboard(target.path);
-                    if (current(request)) view.feedback(tr("copied"));
+                    await copyToClipboard(targetLocation(target));
+                    if (current(request)) view.feedback(tr(target.kind === "web" ? "urlCopied" : "copied"));
                 } catch {
                     if (current(request)) view.feedback(tr("copyFailed"), [], true);
                 }
@@ -210,11 +249,13 @@ function menuItems(id, event) {
 
 function dismiss() {
     cancelDrag();
+    external.cancel();
     closeMenu();
     close();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     epoch = 0;
     busy = false;
+    receiving = settingReceive = false;
     opening.clear();
     view.feedback("");
 }
@@ -227,23 +268,53 @@ window.prepareQuickPanelFocus = session => {
         void quickPanelFocused(session).catch(error => console.warn("quick panel focus:", error));
     }
 };
-window.showQuickPanel = async session => {
+window.showQuickPanel = async (session, intent) => {
     dismiss();
     epoch = session;
     view.focusObject();
     await refresh(session);
-    if (current(session) && (!document.activeElement || document.activeElement === document.body)) view.focusObject();
+    if (!current(session)) return;
+    noteViewport();
+    if (intent?.kind === "focus" && layout?.cards.some(card => card.id === intent.id)) {
+        view.focusObject(intent.id);
+    } else if (intent?.kind === "place") {
+        if (editable()) dialogs.offerSelection(intent.selection, {duplicate: intent.duplicate});
+        else if (layout?.locked) view.feedback(tr("locked"), [], true);
+    } else if (!document.activeElement || document.activeElement === document.body) {
+        view.focusObject();
+    }
 };
 
 view.byId("add").addEventListener("click", () => dialogs.pickTarget());
+view.byId("receive-drop").addEventListener("click", async () => {
+    if (!epoch || settingReceive) return;
+    const request = epoch;
+    settingReceive = true;
+    renderReceive();
+    try {
+        await receiveQuickPanelDrop(request, !receiving);
+        if (current(request)) receiving = !receiving;
+    } catch (error) {
+        if (current(request)) showError(error, "dropReceiveFailed");
+    } finally {
+        if (current(request)) {
+            settingReceive = false;
+            renderReceive();
+        }
+    }
+});
 view.byId("group").addEventListener("click", () => dialogs.groupRect(null, "create"));
 view.byId("lock").addEventListener("click", lock);
 view.byId("close").addEventListener("click", () => hideQuickPanel(epoch).catch(error => showError(error)));
 view.byId("dismiss-status").addEventListener("click", () => view.feedback(""));
-view.workspace.addEventListener("scroll", view.updateOverflow, {passive: true});
+view.workspace.addEventListener("scroll", () => {
+    view.updateOverflow();
+    noteViewport();
+}, {passive: true});
 new ResizeObserver(() => {
     view.renderDock(layout, failed, opening);
     view.updateOverflow();
+    noteViewport();
 }).observe(view.workspace);
 
 document.addEventListener("click", event => {
@@ -252,10 +323,17 @@ document.addEventListener("click", event => {
     if (card) void activate(card);
 });
 
+// A WebView drop reaching the DOM must never navigate the panel away.
+document.addEventListener("dragover", event => event.preventDefault());
+document.addEventListener("drop", event => {
+    event.preventDefault();
+    if (epoch && !isOpen()) view.feedback(tr("dropPaste"), [], true);
+});
+
 document.addEventListener("keydown", event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
-        if (cancelDrag() || closeMenu()) { event.preventDefault(); return; }
+        if (cancelDrag() || external.cancel() || closeMenu()) { event.preventDefault(); return; }
         if (isOpen() || view.overflow.matches(":popover-open")) return;
         event.preventDefault();
         void hideQuickPanel(epoch).catch(error => showError(error));
@@ -269,6 +347,9 @@ await Promise.all([
     ensureSpriteLoaded().catch(() => {}),
     appearance(),
     refresh(0),
+    listen(EVENTS.QUICK_PANEL_DROP, ({payload}) => {
+        if (payload) void external.onPointer(payload);
+    }, {target: "quick-panel"}),
     listen(EVENTS.CONFIG_CHANGED, ({payload}) => {
         if (["language", "theme", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();
     }),

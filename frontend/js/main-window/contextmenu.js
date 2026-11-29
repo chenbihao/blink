@@ -21,6 +21,8 @@ import {
     saveClipboardFileAsImage,
     showStickyManager,
     showQuickPanel,
+    pinQuickPanelResult,
+    showQuickPanelPin,
     showStickyWindow,
     triggerChord,
     pinClipboardEntries,
@@ -29,12 +31,44 @@ import {retrigger} from "./search.js";
 import * as ghost from "./ghost.js";
 import {getLang, t} from "../i18n/index.js";
 import {showActionError} from "./action-error.js";
+import {show as showFeedback} from "./transient-feedback.js";
 import {normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
 import {parse as parseColor} from "../shared/color.js";
 import * as clipboardMode from "./clipboard-mode.js";
 import {refFromLi, refKey, selectionActions} from './clipboard-entry.js';
 import {getClipboardPreviewContext, holdClipboardPreview} from './clipboard-preview.js';
+
+let pinFeedbackGeneration = 0;
+
+async function pinSearchResult(result) {
+    const generation = ++pinFeedbackGeneration;
+    const open = options => {
+        if (generation === pinFeedbackGeneration) {
+            void showQuickPanelPin(options).catch(error => showActionError("quick_panel", error));
+        }
+    };
+    try {
+        const outcome = await pinQuickPanelResult(result);
+        if (generation !== pinFeedbackGeneration) return;
+        const actions = outcome.kind === "needs_place"
+            ? [{label: t("menu.quickPanelChoosePlace"), run: () => open({result})}]
+            : [{label: t("menu.quickPanelViewPin"), run: () => open({id: outcome.id})}];
+        if (outcome.kind === "existing") {
+            actions.push({label: t("menu.quickPanelAddAgain"), run: () => open({result, duplicate: true})});
+        }
+        const message = outcome.kind === "added" ? t("menu.quickPanelPinned")
+            .replace("{x}", String(outcome.place.x + 1)).replace("{y}", String(outcome.place.y + 1))
+            : t(outcome.kind === "existing" ? "menu.quickPanelAlreadyPinned" : "menu.quickPanelFull");
+        showFeedback(message, {type: outcome.kind === "added" ? "success" : "info", durationMs: 10000, actions});
+    } catch (error) {
+        if (generation !== pinFeedbackGeneration) return;
+        const reason = normalizeError(error).message;
+        const key = reason === "layout_locked" ? "menu.quickPanelLocked"
+            : reason === "invalid_target" ? "menu.quickPanelInvalidTarget" : "menu.quickPanelPinFailed";
+        showFeedback(t(key), {type: "error"});
+    }
+}
 
 /** 0.20.3：判断 shortcut 文本是否为颜色格式预览（#xxx / rgb(...) / hsl(...)）。 */
 function isColorShortcut(s) {
@@ -259,7 +293,7 @@ export function init() {
         listen(EVENTS.CONFIG_CHANGED, (event) => {
             if (event.payload?.key === "ai_config") void refreshAiHintsEnabled();
         });
-        listen(EVENTS.HIDDEN, close);
+        listen(EVENTS.HIDDEN, () => { ++pinFeedbackGeneration; close(); });
         listen(EVENTS.QUICK_PANEL_OPEN_FAILED, () => showActionError("quick_panel", t("menu.quickPanelFailed")), target);
     });
 }
@@ -666,6 +700,13 @@ function itemMenu(li, {selectedText = ""} = {}) {
             shortcut,
             run: copySelection ? () => copyText(selectedText) : () => activateItem({...data, actions: [action]}),
         });
+    }
+
+    if (!inClipboard && !clipboardRef && ["start_menu", "file", "file_local", "weblinks", "bookmarks"].includes(source)
+        && actions.some(action => (action.kind === "open" && lnkPath)
+            || (action.kind === "run" && ["open_path", "open_url"].includes(action.runId)))) {
+        const result = {name: li.querySelector(".item-name")?.textContent ?? "", source, lnk_path: lnkPath, actions};
+        items.push({label: t("menu.quickPanelPin"), icon: "pin", run: () => pinSearchResult(result)});
     }
 
     // P2-#18: edit/pin 已由后端 actions 声明（edit_text_item / pin_text_item），

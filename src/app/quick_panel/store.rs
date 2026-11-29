@@ -1,4 +1,7 @@
-use blink_domain::quick_panel::{Edit, Layout, LayoutError, SCHEMA_VERSION, Target};
+use blink_domain::quick_panel::{
+    DropItem, DropPlacement, DropRow, Edit, Layout, LayoutError, Place, Rect, SCHEMA_VERSION,
+    Target,
+};
 use serde::Serialize;
 use std::{
     io::{self, Write},
@@ -37,6 +40,14 @@ pub(crate) struct Snapshot {
 pub(crate) struct Commit {
     layout: Layout,
     focus: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PinOutcome {
+    Added { id: u32, place: Place },
+    Existing { id: u32 },
+    NeedsPlace,
 }
 
 enum Loaded {
@@ -112,20 +123,103 @@ impl Store {
             return Err(StoreError::RecoveryRequired);
         };
         let (candidate, focus) = layout.edit(revision, edit, target)?;
+        self.persist(layout, on_disk, &candidate)?;
+        Ok(Commit {
+            layout: candidate,
+            focus,
+        })
+    }
+
+    pub(super) fn pin_default(
+        &self,
+        viewport: Rect,
+        title: String,
+        target: Target,
+    ) -> Result<PinOutcome, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        if let Some(card) = layout
+            .cards
+            .iter()
+            .find(|card| layout.bindings.get(&card.id) == Some(&target))
+        {
+            return Ok(PinOutcome::Existing { id: card.id });
+        }
+        if layout.locked {
+            return Err(LayoutError::Locked.into());
+        }
+        let Some(place) = layout.first_visible_grid_place(viewport) else {
+            return Ok(PinOutcome::NeedsPlace);
+        };
+        let (candidate, focus) = layout.edit(
+            layout.revision,
+            Edit::Add {
+                selection: 0,
+                title,
+                place,
+                duplicate: false,
+            },
+            Some(target),
+        )?;
+        let id = focus.ok_or(LayoutError::Invalid)?;
+        self.persist(layout, on_disk, &candidate)?;
+        Ok(PinOutcome::Added { id, place })
+    }
+
+    pub(super) fn plan_drop(
+        &self,
+        revision: u64,
+        viewport: Rect,
+        anchor: Place,
+        items: Vec<DropItem>,
+    ) -> Result<Vec<DropRow>, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable { layout, .. } = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        if layout.revision != revision {
+            return Err(LayoutError::Conflict.into());
+        }
+        Ok(layout.plan_drop(viewport, anchor, items)?)
+    }
+
+    pub(super) fn commit_drop(
+        &self,
+        revision: u64,
+        anchor: Place,
+        placements: Vec<DropPlacement>,
+    ) -> Result<Commit, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        let (candidate, focus) = layout.commit_drop(revision, placements, anchor)?;
+        self.persist(layout, on_disk, &candidate)?;
+        Ok(Commit {
+            layout: candidate,
+            focus: Some(focus),
+        })
+    }
+
+    fn persist(
+        &self,
+        layout: &mut Layout,
+        on_disk: &mut bool,
+        candidate: &Layout,
+    ) -> Result<(), StoreError> {
         if *on_disk {
             write_json(&self.directory.join("state.previous.json"), layout)?;
         }
-        write_json(&self.directory.join("state.json"), &candidate)?;
+        write_json(&self.directory.join("state.json"), candidate)?;
         *layout = candidate.clone();
         *on_disk = true;
         tracing::debug!(
             revision = candidate.revision,
             "quick panel layout committed"
         );
-        Ok(Commit {
-            layout: candidate,
-            focus,
-        })
+        Ok(())
     }
 
     pub(super) fn recover(&self) -> Result<Snapshot, StoreError> {
@@ -184,7 +278,10 @@ fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
 }
 
 fn valid_layout(value: serde_json::Value) -> Option<Layout> {
-    let layout: Layout = serde_json::from_value(value).ok()?;
+    let mut layout: Layout = serde_json::from_value(value).ok()?;
+    if layout.schema_version == 1 {
+        layout.schema_version = SCHEMA_VERSION;
+    }
     layout.validate().ok()?;
     Some(layout)
 }
@@ -261,7 +358,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         write_json(&root.join("state.previous.json"), &Layout::default()).unwrap();
-        let future = br#"{"schema_version":2}"#;
+        let future = br#"{"schema_version":3}"#;
         std::fs::write(root.join("state.json"), future).unwrap();
         let store = Store::new(root.into());
         assert!(matches!(

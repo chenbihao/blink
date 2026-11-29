@@ -2,7 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 1;
+mod drop_plan;
+mod target;
+pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
+pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
+
+pub const SCHEMA_VERSION: u32 = 2;
 pub const OPEN_CAPABILITY: &str = "open_quick_panel";
 pub const CHORD_ID: &str = "quick_panel";
 const MAX_COLUMNS: u32 = 128;
@@ -53,51 +58,6 @@ impl Span {
             w: self.w,
             h: self.h,
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Target {
-    Application { path: String },
-    File { path: String },
-    Directory { path: String },
-}
-
-impl Target {
-    pub fn path(&self) -> &str {
-        match self {
-            Self::Application { path } | Self::File { path } | Self::Directory { path } => path,
-        }
-    }
-
-    pub fn from_path(path: &std::path::Path) -> Result<Self, LayoutError> {
-        let value = path
-            .to_str()
-            .filter(|_| path.is_absolute())
-            .ok_or(LayoutError::Invalid)?;
-        let path = value.to_owned();
-        let metadata = std::fs::metadata(&path).map_err(|_| LayoutError::InvalidTarget)?;
-        if metadata.is_dir() {
-            Ok(Self::Directory { path })
-        } else if metadata.is_file() {
-            let extension = std::path::Path::new(&path)
-                .extension()
-                .and_then(|e| e.to_str());
-            if extension
-                .is_some_and(|ext| ["exe", "lnk"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
-            {
-                Ok(Self::Application { path })
-            } else {
-                Ok(Self::File { path })
-            }
-        } else {
-            Err(LayoutError::InvalidTarget)
-        }
-    }
-
-    fn valid(&self) -> bool {
-        std::path::Path::new(self.path()).is_absolute() && !self.path().contains('\0')
     }
 }
 
@@ -322,19 +282,7 @@ impl Layout {
                 ..
             } => {
                 let target = target.ok_or(LayoutError::InvalidTarget)?;
-                if !duplicate && next.bindings.values().any(|existing| existing == &target) {
-                    return Err(LayoutError::Duplicate);
-                }
-                let id = next.allocate()?;
-                let place = next.insert_place(place)?;
-                next.cards.push(Card {
-                    id,
-                    title,
-                    span: Span::SINGLE,
-                    place,
-                });
-                next.bindings.insert(id, target);
-                Some(id)
+                Some(next.add_card(target, title, place, duplicate)?)
             }
             Edit::Rebind { id, .. } => {
                 next.card_mut(id)?;
@@ -422,10 +370,36 @@ impl Layout {
                 None
             }
         };
-        next.include_occupied_cells();
-        next.revision = next.revision.checked_add(1).ok_or(LayoutError::Invalid)?;
-        next.validate()?;
+        next.finish_edit()?;
         Ok((next, focus))
+    }
+
+    fn add_card(
+        &mut self,
+        target: Target,
+        title: String,
+        place: Place,
+        duplicate: bool,
+    ) -> Result<u32, LayoutError> {
+        if !duplicate && self.bindings.values().any(|existing| existing == &target) {
+            return Err(LayoutError::Duplicate);
+        }
+        let id = self.allocate()?;
+        let place = self.insert_place(place)?;
+        self.cards.push(Card {
+            id,
+            title,
+            span: Span::SINGLE,
+            place,
+        });
+        self.bindings.insert(id, target);
+        Ok(id)
+    }
+
+    fn finish_edit(&mut self) -> Result<(), LayoutError> {
+        self.include_occupied_cells();
+        self.revision = self.revision.checked_add(1).ok_or(LayoutError::Invalid)?;
+        self.validate()
     }
 
     fn include_occupied_cells(&mut self) {

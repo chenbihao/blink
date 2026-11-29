@@ -931,6 +931,21 @@ export const resetQuickPanelSize = epoch => invoke("quick_panel_reset_size", {ep
 export const getQuickPanel = (recover = false, epoch = null) => invoke("quick_panel_snapshot", {recover, epoch});
 export const editQuickPanel = (epoch, revision, edit) => invoke("quick_panel_edit", {epoch, revision, edit});
 export const pickQuickPanelTarget = (epoch, kind) => invoke("quick_panel_pick", {epoch, kind});
+export function searchQuickPanel(epoch, seq, query, receive) {
+    const batch = new window.__TAURI__.core.Channel(receive);
+    return invoke("quick_panel_search", {epoch, seq, query, batch});
+}
+export const cancelQuickPanelSearch = (epoch, seq) => invoke("quick_panel_cancel_search", {epoch, seq});
+export const chooseQuickPanelTarget = (epoch, choice) => invoke("quick_panel_choose", {epoch, choice});
+export const updateQuickPanelViewport = (epoch, rect) => invoke("quick_panel_viewport", {epoch, rect});
+export const pinQuickPanelResult = result => invoke("quick_panel_pin_result", {result});
+export const showQuickPanelPin = ({id = null, result = null, duplicate = false}) =>
+    invoke("quick_panel_show_pin", {id, result, duplicate});
+export const receiveQuickPanelDrop = (epoch, enabled) => invoke("quick_panel_receive_drop", {epoch, enabled});
+export const planQuickPanelDrop = (epoch, id, revision, viewport, anchor) =>
+    invoke("quick_panel_plan_drop", {epoch, id, revision, viewport, anchor});
+export const commitQuickPanelDrop = (epoch, id, selected) =>
+    invoke("quick_panel_commit_drop", {epoch, id, selected});
 export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
     invoke("quick_panel_open", {epoch, revision, id, reveal});
 export const showQuickPanelMenu = (width, height, items, panelEpoch, anchor) =>

@@ -18,6 +18,7 @@ impl EventNames {
     // ── 窗口生命周期 ──
     pub const SHOWN: &str = "blink://shown";
     pub const QUICK_PANEL_OPEN_FAILED: &str = "blink://quick-panel-open-failed";
+    pub const QUICK_PANEL_DROP: &str = "blink://quick-panel-drop";
     pub const HIDDEN: &str = "blink://hidden";
 
     // ── 输入状态 ──

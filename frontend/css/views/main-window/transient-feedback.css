@@ -35,3 +35,13 @@
 #transient-feedback.feedback-error {
     color: var(--accent);
 }
+
+#transient-feedback .feedback-action {
+    margin-inline-start: var(--space-sm);
+    padding: var(--space-2xs) var(--space-xs);
+    color: var(--accent);
+    background: var(--accent-bg);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+}

@@ -621,6 +621,55 @@ impl SearchService {
         fuse_items(all, max_results)
     }
 
+    /// Search the existing indexes with a surface-specific allowlist. The caller owns
+    /// cancellation and result delivery independently of the main search sequence.
+    pub async fn search_quick_panel(
+        &self,
+        query: &str,
+        files: bool,
+    ) -> Vec<crate::quick_panel::PinCandidate> {
+        use crate::quick_panel::PinCandidate;
+
+        let query = query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let history = if files {
+            Default::default()
+        } else {
+            blink_infra::data::history::get_weights(&self.pool).await
+        };
+        let language = self.language.read().unwrap().clone();
+        let context = QueryContext {
+            history: &history,
+            snapshot: &ContextSnapshot::default(),
+            disabled_builtin_actions: &[],
+            disabled_context_bindings: &[],
+            language: &language,
+            takeover_keyword: None,
+        };
+        let engines = if files { &self.async_engines } else { &self.sync_engines };
+        let mut results = Vec::new();
+        for engine in engines {
+            match engine.id() {
+                "start_menu" | "weblinks" | "file" => {
+                    results.extend(engine.search(query, &context).await);
+                }
+                "bookmarks" => {
+                    if let Some(bookmarks) = engine.as_any().downcast_ref::<super::BookmarkEngine>() {
+                        results.extend(bookmarks.search_for_panel(query));
+                    }
+                }
+                _ => {}
+            }
+        }
+        fuse_items(results, 32)
+            .into_iter()
+            .filter_map(|item| PinCandidate::from_entry(item.into_app_entry()))
+            .take(16)
+            .collect()
+    }
+
     pub fn system_entries(&self) -> Option<super::system_entries::SystemEntries> {
         self.sync_engines.iter().find_map(|engine| {
             engine
