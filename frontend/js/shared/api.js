@@ -922,3 +922,17 @@ export function listTrashedStickyNotes() {
 export function clearTrashedStickyNotes() {
     return invoke("clear_trashed_sticky_notes");
 }
+
+export const showQuickPanel = () => invoke("quick_panel_show");
+export const quickPanelReady = () => invoke("quick_panel_ready");
+export const quickPanelFocused = epoch => invoke("quick_panel_focused", {epoch});
+export const hideQuickPanel = epoch => invoke("quick_panel_hide", {epoch});
+export const resetQuickPanelSize = epoch => invoke("quick_panel_reset_size", {epoch});
+export const getQuickPanel = (recover = false, epoch = null) => invoke("quick_panel_snapshot", {recover, epoch});
+export const editQuickPanel = (epoch, revision, edit) => invoke("quick_panel_edit", {epoch, revision, edit});
+export const pickQuickPanelTarget = (epoch, kind) => invoke("quick_panel_pick", {epoch, kind});
+export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
+    invoke("quick_panel_open", {epoch, revision, id, reveal});
+export const showQuickPanelMenu = (width, height, items, panelEpoch, anchor) =>
+    invoke("show_context_menu", {width, height, items: JSON.stringify(items), panelEpoch, anchor});
+export const hideQuickPanelMenu = menuId => invoke("hide_context_menu", {menuId});

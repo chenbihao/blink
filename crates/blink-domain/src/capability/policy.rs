@@ -310,6 +310,9 @@ impl<'a> RuntimeCapabilities<'a> {
 pub trait SurfacePort: Send + Sync {
     fn open_settings(&self) -> Result<(), SurfaceError>;
     fn open_sticky_manager(&self) -> Result<(), SurfaceError>;
+    fn open_quick_panel(&self) -> Result<(), SurfaceError> {
+        Err(SurfaceError::Unavailable { detail: "Quick Panel requires the desktop host".into() })
+    }
     fn open_chat(&self, draft: &crate::ai::attachment::OpenChatDraft) -> Result<(), SurfaceError>;
     fn open_clipboard_mode(&self) -> Result<(), SurfaceError>;
     /// 打开录制编辑器（有编辑会话原地激活，无会话进最近录制首页；

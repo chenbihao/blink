@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Quick Panel</title>
+    <link href="css/entries/quick-panel.css" rel="stylesheet">
+</head>
+<body>
+<div class="qp-window">
+    <header class="qp-toolbar" data-tauri-drag-region aria-label="Quick Panel">
+        <div class="qp-title" data-tauri-drag-region id="title"></div>
+        <button type="button" id="add"></button>
+        <button type="button" id="group"></button>
+        <button type="button" id="lock"></button>
+        <button type="button" id="close"></button>
+    </header>
+    <main class="qp-workspace" id="workspace" tabindex="-1">
+        <div class="qp-grid" id="grid"></div>
+    </main>
+    <div class="qp-feedback" id="feedback" hidden>
+        <span id="status" role="status"></span>
+        <div id="status-actions"></div>
+        <button type="button" id="dismiss-status"></button>
+    </div>
+    <footer class="qp-dock-row">
+        <div class="qp-dock" id="dock" aria-label="Dock"></div>
+        <button type="button" class="qp-more" id="more" popovertarget="overflow" hidden></button>
+        <div class="qp-overflow" id="overflow" popover="auto"></div>
+    </footer>
+</div>
+<dialog class="qp-dialog" id="dialog" aria-labelledby="dialog-title">
+    <form id="form">
+        <h2 id="dialog-title"></h2>
+        <div id="dialog-body"></div>
+        <p class="qp-dialog-message" id="dialog-message" aria-live="polite"></p>
+        <div class="qp-dialog-actions" id="dialog-actions"></div>
+    </form>
+</dialog>
+<script src="js/quick-panel/main.js" type="module"></script>
+</body>
+</html>

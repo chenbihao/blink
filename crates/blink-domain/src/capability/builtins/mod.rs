@@ -57,6 +57,7 @@ pub mod read_clipboard_history_image;
 pub mod read_sticky;
 pub mod read_text_file;
 pub mod reveal_in_explorer;
+mod quick_panel;
 pub mod save_clipboard_file_as_image;
 pub mod screenshot;
 pub mod search_apps;

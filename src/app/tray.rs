@@ -16,6 +16,7 @@ use tauri::menu::{Menu, MenuItem};
 #[derive(Clone, Copy)]
 pub enum TrayText {
     ShowMain,
+    QuickPanel,
     ChatWindow,
     StickyManager,
     Settings,
@@ -30,12 +31,14 @@ pub enum TrayText {
 pub fn text(lang: &str, key: TrayText) -> &'static str {
     match (lang.starts_with("zh"), key) {
         (true, TrayText::ShowMain) => "显示主窗口",
+        (true, TrayText::QuickPanel) => "快捷面板",
         (true, TrayText::ChatWindow) => "AI 对话窗口",
         (true, TrayText::StickyManager) => "便签管理",
         (true, TrayText::Settings) => "设置",
         (true, TrayText::CheckUpdate) => "检查更新",
         (true, TrayText::Quit) => "退出 Blink",
         (false, TrayText::ShowMain) => "Show Main Window",
+        (false, TrayText::QuickPanel) => "Quick Panel",
         (false, TrayText::ChatWindow) => "AI Chat Window",
         (false, TrayText::StickyManager) => "Sticky Manager",
         (false, TrayText::Settings) => "Settings",
@@ -77,6 +80,9 @@ pub fn build_menu(
         true,
         None::<&str>,
     )?;
+    let quick_panel = MenuItem::with_id(
+        app, "quick_panel", text(lang, TrayText::QuickPanel), true, None::<&str>,
+    )?;
     let sticky_manager = MenuItem::with_id(
         app,
         "sticky_manager",
@@ -104,6 +110,7 @@ pub fn build_menu(
         app,
         &[
             &show_main,
+            &quick_panel,
             &chat_window,
             &sticky_manager,
             &sep,

@@ -69,6 +69,9 @@ fn main() {
         .on_page_load(|window, payload| match payload.event() {
             tauri::webview::PageLoadEvent::Started => {
                 infra::platform::window::mark_window_page_loading(window.label());
+                if window.label() == app::quick_panel::LABEL {
+                    app::quick_panel::loading(window.app_handle());
+                }
             }
             tauri::webview::PageLoadEvent::Finished => {
                 infra::platform::window::mark_window_page_ready(window.app_handle(), window.label());
@@ -711,6 +714,7 @@ struct StartupUi {
 
 // 保持独立的增量检查边界，避免 Builder / IPC 注册改动重算完整初始化函数。
 fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Error>> {
+    app.manage(app::quick_panel::Panel::new());
     // 启动总耗时（setup 结束时手动记录，因为 setup 在同步上下文，没有 runtime 句柄）
     let startup_start = std::time::Instant::now();
     // 初始化 DB 四层拆分（0.12.0 §2.2）——config/history/ai/cache 各独立 pool
@@ -856,6 +860,16 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
         .on_menu_event(|app, event| match event.id().as_ref() {
             // 0.17.2：托盘菜单第一项"显示主窗口"，走 invoke 全流程拉起搜索框
             "show_main" => app::window_orchestrator::invoke(app),
+            "quick_panel" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = app::quick_panel::invoke_local(
+                        &app, app::quick_panel::OPEN_CAPABILITY, serde_json::json!({}),
+                    ).await {
+                        tracing::warn!(%error, "quick panel tray activation failed");
+                    }
+                });
+            }
             "settings" => open_settings(app),
             "sticky_manager" => {
                 let _ = crate::infra::platform::window::show_sticky_manager_window(app);
@@ -2066,6 +2080,15 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
 // 所有命令仍由同一个 handler 注册；独立函数便于复用未变化的检查结果。
 fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        app::quick_panel::quick_panel_show,
+        app::quick_panel::quick_panel_ready,
+        app::quick_panel::quick_panel_focused,
+        app::quick_panel::quick_panel_hide,
+        app::quick_panel::quick_panel_reset_size,
+        app::quick_panel::quick_panel_snapshot,
+        app::quick_panel::quick_panel_edit,
+        app::quick_panel::quick_panel_pick,
+        app::quick_panel::quick_panel_open,
         app::commands::hide_window,
         app::commands::hide_settings_window,
         app::commands::search_apps,

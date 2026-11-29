@@ -51,6 +51,7 @@ impl Drop for FileSelectionFlagGuard {
 /// infra 层 `show_main_window` 只负责定位 + show + focus + emit SHOWN，
 /// 本函数负责 domain state 定位 + context 采集 + SearchService 更新 + 异步选区回填。
 pub fn invoke(app: &AppHandle) {
+    crate::app::quick_panel::cancel_for_main(app);
     invoke_with_placement(app, window::MainWindowPlacement::Launcher);
 }
 
@@ -294,6 +295,20 @@ pub fn invoke_with_placement(app: &AppHandle, placement: window::MainWindowPlace
             });
         }
     }
+}
+
+/// Serialize native window operations on the UI thread and return their result.
+pub(crate) async fn on_ui<T: Send + 'static>(
+    app: &AppHandle,
+    action: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(action(&handle));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 /// 隐藏 chat 窗口编排：先中止 AI active request，再隐藏窗口。

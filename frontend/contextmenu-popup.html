@@ -7,7 +7,7 @@
     <link href="css/entries/contextmenu.css" rel="stylesheet"/>
 </head>
 <body>
-<div class="context-menu" id="menu"></div>
+<div class="context-menu" id="menu" role="menu"></div>
 
 <script type="module">
     import {invoke, listen} from "./js/shared/tauri.js";
@@ -31,17 +31,24 @@
         displayedMenuId = items.find(item => item.menuId)?.menuId || '';
         displayedGeneration = items.find(item => typeof item.generation === 'number')?.generation ?? null;
         const menuEl = document.getElementById('menu');
+        const focusIndex = menuEl.contains(document.activeElement)
+            ? Number(document.activeElement.dataset.action) : null;
         const fragment = document.createDocumentFragment();
         items.forEach((item, index) => {
             if (item.separator) {
                 const sep = document.createElement('div');
                 sep.className = 'context-menu-sep';
+                sep.setAttribute('role', 'separator');
                 fragment.appendChild(sep);
                 return;
             }
             const row = document.createElement('div');
             row.className = 'context-menu-item' + (item.danger ? ' danger' : '')
                 + (item.disabled ? ' disabled' : '');
+            row.setAttribute('role', 'menuitem');
+            row.setAttribute('aria-disabled', String(!!item.disabled));
+            row.tabIndex = -1;
+            row.dataset.action = index;
             // 0.26.10：智能操作项带 Lucide 图标（与 SuggestionBar 同图标集）
             if (item.icon) {
                 try { row.appendChild(renderIcon(item.icon)); } catch { /* sprite 未就绪时退化为纯文本 */ }
@@ -62,7 +69,7 @@
                     row.classList.add('has-subtext');
                 }
             } else {
-                row.textContent = item.label;
+                row.append(document.createTextNode(item.label));
             }
             row.addEventListener('mousedown', () => {
                 if (item.disabled) return;
@@ -78,7 +85,15 @@
             fragment.appendChild(row);
         });
         menuEl.replaceChildren(fragment);
+        if (items.some(item => item.keyboard) || focusIndex !== null) {
+            const rows = enabledRows();
+            (rows.find(row => Number(row.dataset.action) === focusIndex) ?? rows[0])?.focus();
+        }
         scheduleHeightFit();
+    }
+
+    function enabledRows() {
+        return [...document.querySelectorAll('.context-menu-item:not(.disabled)')];
     }
 
     /** 后端复用窗口时通过 eval 直接调用此入口（emit 在隐藏态会被 WebView2 丢弃）。 */
@@ -138,8 +153,9 @@
     // 预热与首次唤起可能并发：窗口对象已创建时模块脚本未必 ready。
     // 主动 pull 最新载荷，避免后端首次 eval 早于 __renderContextMenu 注册而显示空菜单。
     try {
+        const revision = renderRevision;
         const pending = await invoke('take_context_menu_payload');
-        if (pending) {
+        if (pending && revision === renderRevision) {
             applyTheme(pending.theme || 'dark');
             applyGlassOpacity(pending.glassOpacity);
             renderMenu(JSON.parse(pending.items || '[]'));
@@ -164,7 +180,22 @@
 
     // ESC 关闭
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && invoke) invoke('hide_context_menu', {menuId: displayedMenuId});
+        if (e.key === 'Escape' || e.key === 'Tab') {
+            e.preventDefault();
+            invoke('hide_context_menu', {menuId: displayedMenuId, restoreFocus: true});
+        } else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            document.activeElement?.closest('.context-menu-item:not(.disabled)')?.click();
+        } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+            const rows = enabledRows();
+            if (!rows.length) return;
+            e.preventDefault();
+            const index = rows.indexOf(document.activeElement);
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1
+                : (Math.max(index, e.key === 'ArrowUp' ? 0 : -1) + rows.length
+                    + (e.key === 'ArrowDown' ? 1 : -1)) % rows.length;
+            rows[next].focus();
+        }
     });
 
     // 失焦关闭：点击菜单项时不立即关闭（等 click 事件执行）

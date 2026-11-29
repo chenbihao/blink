@@ -188,7 +188,7 @@ function renderChordActions(data) {
  * 0.22.12：非 voice_input 动作的展开体追加「全局快捷键」块（binding.global + 注册状态）。
  */
 function renderActionRow(a, subtitle, clipboardCfg, screenshotCfg, binding) {
-    subtitle = subtitle || "";
+    subtitle = a.binding_conflict ? t("chord.binding.quickPanelConflict") : (subtitle || "");
     binding = binding || {};
     // 使用共享 kbd.js 规范渲染组合键（不再手拼 "Alt + X"）
     const combo = normalizeCombo(["alt"], a.key);

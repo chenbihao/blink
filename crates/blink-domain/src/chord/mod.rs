@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use crate::quick_panel::{CHORD_ID as QUICK_PANEL, OPEN_CAPABILITY as OPEN_QUICK_PANEL};
 use serde::{Deserialize, Serialize};
 
 // ── 0.10.7：chord 键位配置类型（域层定义，app/config 引用）────────────────────
@@ -128,6 +129,8 @@ pub struct ChordBindings {
     /// 0.16.9: 钉为便签（默认 Alt+S）。老配置缺字段时 serde default 兜底。
     #[serde(default)]
     pub sticky: ChordBinding,
+    #[serde(default)]
+    pub quick_panel: ChordBinding,
 }
 
 impl ChordBindings {
@@ -141,6 +144,7 @@ impl ChordBindings {
             "chat" => Some(&self.chat),
             "edit" => Some(&self.edit),
             "sticky" => Some(&self.sticky),
+            QUICK_PANEL => Some(&self.quick_panel),
             _ => None,
         }
     }
@@ -155,6 +159,7 @@ impl ChordBindings {
             "chat" => Some(&mut self.chat),
             "edit" => Some(&mut self.edit),
             "sticky" => Some(&mut self.sticky),
+            QUICK_PANEL => Some(&mut self.quick_panel),
             _ => None,
         }
     }
@@ -420,6 +425,9 @@ impl ChordRegistry {
                     bindings.get(a.id()).and_then(|b| b.global.as_ref()),
                     Some(GlobalBinding::FollowChord)
                 );
+                if a.id() == QUICK_PANEL && follow_chord && self.quick_panel_key_conflict(bindings) {
+                    return None;
+                }
                 let combo = bindings.effective_global_combo(a.id(), a.default_key())?;
                 Some(GlobalHotkeyBinding {
                     action_id: a.id().to_string(),
@@ -831,6 +839,23 @@ impl ChordAction for StickyAction {
     }
 }
 
+struct QuickPanelAction(crate::plugin::LocalizableText);
+
+impl ChordAction for QuickPanelAction {
+    fn id(&self) -> &str { QUICK_PANEL }
+    fn default_key(&self) -> char { 'w' }
+    fn label(&self) -> &crate::plugin::LocalizableText { &self.0 }
+    fn surface(&self) -> ChordSurface { ChordSurface::Default }
+    fn target(&self) -> ChordTarget {
+        ChordTarget::Capability {
+            capability_id: OPEN_QUICK_PANEL,
+            input_param: None,
+            extra_args: vec![],
+            hide_main_before: false,
+        }
+    }
+}
+
 // ── 便捷 helper ──────────────────────────────────────────────────────────────
 
 /// LocalizableText 便捷构造:zh/en 双语。
@@ -866,6 +891,14 @@ impl ChordRegistry {
         self.actions.push(action);
     }
 
+    fn quick_panel_key_conflict(&self, bindings: &ChordBindings) -> bool {
+        let key = bindings.effective_key(QUICK_PANEL, 'w');
+        self.actions.iter().any(|action| {
+            action.id() != QUICK_PANEL
+                && bindings.effective_key(action.id(), action.default_key()) == key
+        })
+    }
+
     /// 列出所有动作元数据（供前端 Ghost overlay 提示层渲染）。
     ///
     /// - `disabled`:被 disable 的 action id 列表,命中即跳过
@@ -880,6 +913,7 @@ impl ChordRegistry {
         self.actions
             .iter()
             .filter(|a| !disabled.iter().any(|d| d == a.id()))
+            .filter(|a| a.id() != QUICK_PANEL || !self.quick_panel_key_conflict(bindings))
             .map(|a| {
                 let key = bindings.effective_key(a.id(), a.default_key());
                 let semantic = bindings.effective_semantic(a.id(), a.default_semantic());
@@ -924,6 +958,7 @@ impl ChordRegistry {
                     "label": a.label().resolve(language),
                     "surface": a.surface().as_str(),
                     "enabled": is_enabled,
+                    "binding_conflict": a.id() == QUICK_PANEL && self.quick_panel_key_conflict(bindings),
                 })
             })
             .collect()
@@ -981,6 +1016,7 @@ impl ChordRegistry {
         self.actions
             .iter()
             .filter(|a| !disabled.iter().any(|d| d == a.id()))
+            .filter(|a| a.id() != QUICK_PANEL || !self.quick_panel_key_conflict(bindings))
             .filter(|a| {
                 bindings.effective_semantic(a.id(), a.default_semantic()) == ChordSemantic::Tap
             })
@@ -1204,6 +1240,7 @@ pub fn build_default_registry() -> ChordRegistry {
     reg.register(Arc::new(StickyAction {
         label: bilingual("钉为便签", "Sticky"),
     }));
+    reg.register(Arc::new(QuickPanelAction(bilingual("快捷面板", "Quick Panel"))));
     reg
 }
 
@@ -1220,6 +1257,23 @@ mod tests {
             ChordSemantic::Tap
         );
         assert_eq!(bindings.chat.modifiers, vec!["alt"]);
+    }
+
+    #[test]
+    fn quick_panel_preserves_existing_w_binding_and_can_be_reassigned() {
+        let registry = build_default_registry();
+        let mut bindings: ChordBindings = serde_json::from_value(serde_json::json!({
+            "screenshot": {"key": "w"}
+        })).unwrap();
+        assert_eq!(registry.action_id_for_key("w", &bindings), Some("screenshot"));
+        assert!(registry.list(&[], &bindings, "en").iter().all(|action| action["id"] != QUICK_PANEL));
+        assert!(registry.global_hotkey_bindings(&bindings, &[]).is_empty());
+        bindings.quick_panel.key = "p".into();
+        bindings.quick_panel.global = Some(GlobalBinding::FollowChord);
+        assert_eq!(registry.action_id_for_key("p", &bindings), Some(QUICK_PANEL));
+        let global = registry.global_hotkey_bindings(&bindings, &[]);
+        assert_eq!(global.len(), 1);
+        assert_eq!((global[0].action_id.as_str(), global[0].key.as_str()), (QUICK_PANEL, "p"));
     }
 
     #[test]
@@ -1471,7 +1525,7 @@ mod tests {
     #[test]
     fn six_chord_actions_registered() {
         let registry = build_default_registry();
-        assert_eq!(registry.actions.len(), 6);
+        assert_eq!(registry.actions.len(), 7);
     }
 
     #[test]

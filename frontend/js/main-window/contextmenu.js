@@ -20,6 +20,7 @@ import {
     runBuiltinAction,
     saveClipboardFileAsImage,
     showStickyManager,
+    showQuickPanel,
     showStickyWindow,
     triggerChord,
     pinClipboardEntries,
@@ -233,6 +234,7 @@ export function init() {
 
     // 监听来自 Popup 窗口的菜单项点击事件
     import("../shared/tauri.js").then(({listen}) => {
+        const target = {target: "main"};
         listen(EVENTS.CONTEXT_MENU_ACTION, (event) => {
             const {actionId, menuId, generation} = event.payload || {};
             if (!menuId || menuId !== currentMenuId) return;
@@ -243,10 +245,10 @@ export function init() {
             if (item && item.run && !item.separator && !item.disabled) {
                 item.run();
             }
-        });
+        }, target);
         listen(EVENTS.CONTEXT_MENU_CLOSED, (event) => {
             if (event.payload?.menuId === currentMenuId) clearCurrentMenu();
-        });
+        }, target);
 
         // 主窗 shown 时预拉取 chord 动作，右键时同步读缓存（无延迟）
         listen(EVENTS.SHOWN, refreshChordActions);
@@ -258,6 +260,7 @@ export function init() {
             if (event.payload?.key === "ai_config") void refreshAiHintsEnabled();
         });
         listen(EVENTS.HIDDEN, close);
+        listen(EVENTS.QUICK_PANEL_OPEN_FAILED, () => showActionError("quick_panel", t("menu.quickPanelFailed")), target);
     });
 }
 
@@ -571,6 +574,9 @@ function unifiedMenu() {
 
     // 0.18.4：新增便签管理入口（独立分组，在打开设置上方）
     items.push({separator: true});
+    items.push({label: t("menu.quickPanel"), run: () => {
+        showQuickPanel().catch(error => showActionError("quick_panel", error));
+    }});
     items.push({label: t("menu.stickyManager"), run: () => showStickyManager()});
     items.push({separator: true});
     items.push({label: t("menu.openSettings"), run: () => runBuiltinAction("open_settings")});

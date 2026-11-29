@@ -1,0 +1,280 @@
+import {
+    copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
+    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize,
+} from "../shared/api.js";
+import {listen, normalizeError} from "../shared/tauri.js";
+import {applyThemeFromConfigData} from "../shared/theme.js";
+import {EVENTS} from "../shared/event-names.js";
+import {ensureSpriteLoaded} from "../shared/icon.js";
+import {applyI18n} from "../i18n/index.js";
+import {createDialogs, placeLabel, isOpen, close, error as dialogError} from "./dialogs.js";
+import {attachDrag} from "./drag.js";
+import {CELL, gridPlace} from "./layout.js";
+import {attachMenu} from "./menu.js";
+import {tr} from "./strings.js";
+import * as view from "./view.js";
+
+let epoch = 0;
+let layout = null;
+let recovery = null;
+let busy = false;
+let appearanceRevision = 0;
+const failed = new Set();
+const opening = new Set();
+const state = () => ({epoch, layout: view.visibleLayout(layout), recovery});
+const current = value => value !== 0 && value === epoch;
+const editable = () => !!layout && !layout.locked && !recovery;
+const dialogs = createDialogs({state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy});
+const cancelDrag = attachDrag({state, commit, busy: () => busy, feedback: view.feedback});
+let closeMenu = () => false;
+
+function render() {
+    view.render(layout, !editable(), failed, opening);
+}
+
+async function appearance() {
+    const revision = ++appearanceRevision;
+    try {
+        const config = await invoke("get_config");
+        if (revision !== appearanceRevision) return;
+        applyThemeFromConfigData(config);
+        applyI18n(config?.language);
+        document.title = tr("title");
+        if (!isOpen()) render();
+    } catch (error) { console.warn("quick panel appearance:", error); }
+}
+
+function showError(error, fallback = "saveFailed") {
+    const message = normalizeError(error).message;
+    const key = {layout_conflict: "stale", layout_locked: "locked", no_space: "noSpace",
+        invalid_target: "invalidTarget", invalid_layout: "invalidLayout", open_failed: "openFailed"}[message];
+    if (message === "old_session") return;
+    const text = tr(key ?? fallback);
+    if (isOpen()) dialogError(text);
+    else view.feedback(text, [], true);
+}
+
+async function refresh(showEpoch, restore = false) {
+    if (restore && busy) return;
+    if (restore) busy = true;
+    try {
+        const result = await getQuickPanel(restore, showEpoch || null);
+        if (showEpoch !== epoch) return;
+        ({layout, recovery} = result);
+        if (recovery) {
+            const message = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
+            const actions = recovery === "backup" ? [[tr("restore"), () => refresh(epoch, true)]] : [];
+            view.feedback(tr(message), actions, true);
+        } else if (restore) view.feedback("");
+        render();
+    } catch (error) {
+        if (showEpoch !== epoch) return;
+        view.feedback(tr(restore ? "saveFailed" : "loadFailed"),
+            [[tr("retry"), () => refresh(epoch, restore)]], true);
+    } finally {
+        if (restore && showEpoch === epoch) busy = false;
+    }
+}
+
+async function commit(edit, {focus = null, onCollision} = {}) {
+    if (!layout || !epoch || busy) return false;
+    const request = epoch;
+    busy = true;
+    try {
+        const result = await editQuickPanel(request, layout.revision, edit);
+        if (!current(request)) return false;
+        layout = result.layout;
+        if (edit.kind === "rebind" || edit.kind === "remove") failed.delete(edit.id);
+        close();
+        render();
+        const object = result.focus ?? focus;
+        if (object) view.focusObject(object);
+        else if (edit.kind === "lock") view.byId("lock").focus();
+        else if (edit.kind === "remove" || edit.kind === "dissolve") view.focusObject(null);
+        if (edit.kind === "remove") {
+            view.feedback(tr("removed"), [[tr("undo"), undo]]);
+        } else if (edit.kind === "add") {
+            const card = layout.cards.find(card => card.id === result.focus);
+            view.feedback(tr("placed", {place: placeLabel(layout, card.place)}));
+        } else view.feedback("");
+        return true;
+    } catch (error) {
+        if (!current(request)) return false;
+        if (normalizeError(error).message === "layout_conflict") {
+            close();
+            await refresh(request);
+        }
+        if (onCollision && normalizeError(error).message === "no_space") onCollision();
+        else showError(error);
+        return false;
+    } finally {
+        if (current(request)) busy = false;
+    }
+}
+
+async function undo() {
+    if (!editable() || !layout.removed || busy) return;
+    const {card} = layout.removed;
+    await commit({kind: "undo", place: null}, {onCollision: () => {
+        dialogs.choosePlace({title: tr("undo"), span: card.span, notice: tr("restorePosition"),
+            apply: place => commit({kind: "undo", place})});
+    }});
+}
+
+async function activate(card, reveal = false) {
+    if (!epoch || recovery || opening.has(card.id)) return;
+    const request = epoch;
+    opening.add(card.id);
+    document.querySelector(`[data-object="${card.id}"]`)?.setAttribute("aria-busy", "true");
+    try {
+        await openQuickPanelTarget(request, layout.revision, card.id, reveal);
+        if (!current(request)) return;
+        failed.delete(card.id);
+    } catch (error) {
+        if (!current(request)) return;
+        const reason = normalizeError(error).message;
+        if (reason === "old_session") return;
+        if (reason !== "invalid_target" && reason !== "open_failed") { showError(error, "openFailed"); return; }
+        failed.add(card.id);
+        render();
+        view.focusObject(card.id);
+        view.feedback(tr(reason === "invalid_target" ? "invalidTarget" : "openFailed"), [
+            [tr("retry"), () => activate(card, reveal)], [tr("rebind"), () => dialogs.pickTarget({card})],
+        ], true);
+    } finally {
+        if (current(request)) {
+            opening.delete(card.id);
+            document.querySelector(`[data-object="${card.id}"]`)?.removeAttribute("aria-busy");
+        }
+    }
+}
+
+const item = (key, run, danger = false) => ({label: tr(key), run, danger});
+const reset = () => resetQuickPanelSize(epoch).catch(error => showError(error));
+const lock = () => layout && commit({kind: "lock", locked: !layout.locked});
+function menuItems(id, event) {
+    if (!layout || recovery) return [];
+    const card = layout.cards.find(card => card.id === id);
+    const group = layout.groups.find(group => group.id === id);
+    if (card) {
+        const target = layout.bindings[id];
+        return [
+            item(failed.has(id) ? "retry" : "open", () => activate(card)),
+            ...(failed.has(id) ? [item("rebind", () => dialogs.pickTarget({card})),
+                item("viewSource", () => dialogs.showSource(target))]
+                : [item("reveal", () => activate(card, true)), item("rebind", () => dialogs.pickTarget({card}))]),
+            item("copy", async () => {
+                const request = epoch;
+                try {
+                    await copyToClipboard(target.path);
+                    if (current(request)) view.feedback(tr("copied"));
+                } catch {
+                    if (current(request)) view.feedback(tr("copyFailed"), [], true);
+                }
+            }),
+            ...(!editable() ? [] : [
+                item("rename", () => dialogs.rename(card)),
+                item("resize", () => dialogs.resizeCard(card)),
+                item("move", () => dialogs.choosePlace({
+                    title: tr("move"), span: card.span, card, preferred: card.place,
+                    apply: place => commit({kind: "move", id, place}),
+                })),
+                item("remove", () => commit({kind: "remove", id}), true),
+            ]),
+        ];
+    }
+    if (group && editable()) {
+        return [
+            item("addToGroup", () => dialogs.pickTarget({group: id})),
+            item("rename", () => dialogs.rename(group)),
+            item("moveGroup", () => dialogs.groupRect(group, "move")),
+            item("resize", () => dialogs.groupRect(group, "resize")),
+            item("dissolve", () => dialogs.dissolve(group), true),
+        ];
+    }
+    const gridRect = view.grid.getBoundingClientRect();
+    const col = Math.floor((event.clientX - gridRect.x) / CELL);
+    const row = Math.floor((event.clientY - gridRect.y) / CELL);
+    const preferred = event.target.closest("#grid") && Number.isFinite(col) && Number.isFinite(row)
+        ? gridPlace(null, col, row) : null;
+    return [
+        ...(!editable() ? [] : [
+            item("add", () => dialogs.pickTarget({preferred})),
+            item("newGroup", () => dialogs.groupRect(null, "create")),
+            ...(layout.removed ? [item("undo", undo)] : []),
+        ]),
+        item(layout.locked ? "unlock" : "lock", lock),
+        item("reset", reset),
+    ];
+}
+
+function dismiss() {
+    cancelDrag();
+    closeMenu();
+    close();
+    if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
+    epoch = 0;
+    busy = false;
+    opening.clear();
+    view.feedback("");
+}
+
+window.hideQuickPanel = dismiss;
+window.prepareQuickPanelFocus = session => {
+    if (!document.hasFocus()) return;
+    view.focusObject();
+    if (document.activeElement !== document.body) {
+        void quickPanelFocused(session).catch(error => console.warn("quick panel focus:", error));
+    }
+};
+window.showQuickPanel = async session => {
+    dismiss();
+    epoch = session;
+    view.focusObject();
+    await refresh(session);
+    if (current(session) && (!document.activeElement || document.activeElement === document.body)) view.focusObject();
+};
+
+view.byId("add").addEventListener("click", () => dialogs.pickTarget());
+view.byId("group").addEventListener("click", () => dialogs.groupRect(null, "create"));
+view.byId("lock").addEventListener("click", lock);
+view.byId("close").addEventListener("click", () => hideQuickPanel(epoch).catch(error => showError(error)));
+view.byId("dismiss-status").addEventListener("click", () => view.feedback(""));
+view.workspace.addEventListener("scroll", view.updateOverflow, {passive: true});
+new ResizeObserver(() => {
+    view.renderDock(layout, failed, opening);
+    view.updateOverflow();
+}).observe(view.workspace);
+
+document.addEventListener("click", event => {
+    const id = Number(event.target.closest(".qp-card")?.dataset.object);
+    const card = layout?.cards.find(card => card.id === id);
+    if (card) void activate(card);
+});
+
+document.addEventListener("keydown", event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+        if (cancelDrag() || closeMenu()) { event.preventDefault(); return; }
+        if (isOpen() || view.overflow.matches(":popover-open")) return;
+        event.preventDefault();
+        void hideQuickPanel(epoch).catch(error => showError(error));
+        return;
+    }
+    if (event.key === "Tab" && cancelDrag()) event.preventDefault();
+    if (!isOpen()) view.navigate(event);
+});
+
+await Promise.all([
+    ensureSpriteLoaded().catch(() => {}),
+    appearance(),
+    refresh(0),
+    listen(EVENTS.CONFIG_CHANGED, ({payload}) => {
+        if (["language", "theme", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();
+    }),
+    attachMenu({
+        state, itemsFor: menuItems, isCurrent: current, onError: showError,
+        allowed: () => !!epoch && !isOpen() && !busy,
+    }).then(close => { closeMenu = close; }),
+]);
+await quickPanelReady();
