@@ -27,6 +27,7 @@ test("panel sync opt-in, incoming URL review and conflict confirmation", async (
     const card = {title: "<img src=x>", target, span: {w: 1, h: 1}, place: {kind: "dock"}};
     const remote = {...empty, cards: {remote: card}, dock: ["remote"]};
     let initial = true;
+    let geometryBlocked = false;
     globalThis.document = {getElementById: () => host, activeElement: {}};
     globalThis.window = {__TAURI__: {core: {async invoke(command, {request}) {
         assert.equal(command, "quick_panel_sync");
@@ -35,6 +36,10 @@ test("panel sync opt-in, incoming URL review and conflict confirmation", async (
             case "status": return {enabled: false};
             case "set_enabled": return {enabled: request.enabled};
             case "preview":
+                if (geometryBlocked) {
+                    return {first: false, token: "blocked", local: remote, remote, remote_revision: 2,
+                        conflicts: [{key: "geometry:layout", field: "geometry", local: false, remote: false}]};
+                }
                 return initial
                     ? {first: true, token: "first", conflicts: [], local: empty, remote, remote_revision: 1}
                     : {first: false, token: "conflict", local: remote, remote, remote_revision: 2,
@@ -77,6 +82,14 @@ test("panel sync opt-in, incoming URL review and conflict confirmation", async (
         await setImmediate();
         assert.deepEqual(calls.at(-1), {kind: "resolve", token: "conflict", choices: {"place:remote": "local"}});
         assert.equal(controls.has("commit"), true);
+
+        geometryBlocked = true;
+        controls.get("preview").run();
+        await setImmediate();
+        assert.equal(controls.has("resolve"), false);
+        assert.equal(controls.has("commit"), false);
+        assert.match(host.markup, /role="status"/);
+        assert.equal((host.markup.match(/value="(?:local|remote)"\s+disabled/g) ?? []).length, 2);
     } finally {
         delete globalThis.window;
         delete globalThis.document;

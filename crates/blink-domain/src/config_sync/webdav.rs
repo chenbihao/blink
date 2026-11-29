@@ -351,14 +351,14 @@ impl WebDavClient {
     }
 }
 
-/// 强 ETag 提取（`W/"..."` 弱标签不能作条件写依据，忽略）。
+/// 条件写只接受带引号的单个强 ETag。
 pub(crate) fn strong_etag(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("W/") || trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    let trimmed = raw.trim_matches([' ', '\t']);
+    let value = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+        .then(|| trimmed.to_owned())
 }
 
 fn validate_snapshot_name(name: &str) -> Result<(), SyncError> {
@@ -480,10 +480,13 @@ mod tests {
     }
 
     #[test]
-    fn strong_etag_filters_weak_tags() {
+    fn strong_etag_accepts_only_a_single_quoted_entity_tag() {
         assert_eq!(strong_etag("\"abc\""), Some("\"abc\"".into()));
-        assert_eq!(strong_etag(" W/\"abc\" "), None);
-        assert_eq!(strong_etag(""), None);
+        assert_eq!(strong_etag(" \"\"\t"), Some("\"\"".into()));
+        assert_eq!(strong_etag("\"*\""), Some("\"*\"".into()));
+        for invalid in ["*", " W/\"abc\" ", "", "\"", "abc", "\"a b\"", "\"a\", \"b\""] {
+            assert_eq!(strong_etag(invalid), None, "{invalid:?}");
+        }
     }
 
     #[test]

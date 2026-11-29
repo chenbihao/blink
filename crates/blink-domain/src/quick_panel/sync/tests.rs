@@ -257,6 +257,120 @@ fn merge_combines_independent_edits_and_previews_layout_collisions() {
 }
 
 #[test]
+fn choosing_geometry_keeps_unrelated_deletion_move_and_addition() {
+    let mut layout = Layout::default();
+    for (x, title) in ["A", "B", "Deleted", "Moved"].into_iter().enumerate() {
+        layout = add(&layout, file(title), title, grid(x as u32));
+    }
+    let base = PortableLayout::project(&layout, A).unwrap();
+    let id = |id| format!("{A}-{id}");
+    let place = |x| SharedPlace::Grid {
+        group: None,
+        x,
+        y: 0,
+    };
+    let mut local = base.clone();
+    local.cards.get_mut(&id(1)).unwrap().place = place(4);
+    let mut remote = base.clone();
+    remote.cards.get_mut(&id(2)).unwrap().place = place(4);
+    remote.cards.remove(&id(3));
+    remote.cards.get_mut(&id(4)).unwrap().place = place(5);
+    let extra = format!("{B}-1");
+    remote.cards.insert(
+        extra.clone(),
+        SharedCard {
+            title: "Added".into(),
+            place: place(6),
+            ..remote.cards[&id(1)].clone()
+        },
+    );
+
+    let choices = BTreeMap::from([("geometry:layout".into(), Choice::Local)]);
+    let merged = merge(&base, &local, &remote, &choices).layout.unwrap();
+    assert_eq!(merged.cards[&id(1)].place, place(4));
+    assert_eq!(merged.cards[&id(2)].place, place(1));
+    assert!(!merged.cards.contains_key(&id(3)));
+    assert_eq!(merged.cards[&id(4)].place, place(5));
+    assert_eq!(merged.cards[&extra].place, place(6));
+    merged.validate().unwrap();
+}
+
+#[test]
+fn geometry_relocates_a_displaced_addition_and_an_orphaned_card() {
+    let local = add(&Layout::default(), file("a.txt"), "A", grid(0));
+    let remote = add(&Layout::default(), file("b.txt"), "B", grid(0));
+    let local = PortableLayout::project(&local, A).unwrap();
+    let remote = PortableLayout::project(&remote, B).unwrap();
+    let local_id = format!("{A}-1");
+    let remote_id = format!("{B}-1");
+    let choices = BTreeMap::from([("geometry:layout".into(), Choice::Local)]);
+    let merged = merge(&PortableLayout::default(), &local, &remote, &choices)
+        .layout
+        .unwrap();
+    assert_eq!(merged.cards.len(), 2);
+    assert_eq!(merged.cards[&local_id].place, local.cards[&local_id].place);
+    assert_ne!(
+        merged.cards[&remote_id].place,
+        remote.cards[&remote_id].place
+    );
+
+    let group_id = format!("{A}-2");
+    let mut base = PortableLayout::default();
+    base.groups.insert(
+        group_id.clone(),
+        SharedGroup {
+            title: "Group".into(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 2,
+            },
+        },
+    );
+    let mut remote = base.clone();
+    let mut card = merged.cards[&remote_id].clone();
+    card.place = SharedPlace::Grid {
+        group: Some(group_id),
+        x: 0,
+        y: 0,
+    };
+    remote.cards.insert(remote_id.clone(), card);
+    let merged = merge(&base, &PortableLayout::default(), &remote, &choices)
+        .layout
+        .unwrap();
+    assert!(merged.groups.is_empty());
+    assert!(matches!(
+        merged.cards[&remote_id].place,
+        SharedPlace::Grid { group: None, .. }
+    ));
+    merged.validate().unwrap();
+}
+
+#[test]
+fn impossible_geometry_keeps_the_plan_uncommittable() {
+    let group = SharedGroup {
+        title: "Full board".into(),
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: super::super::MAX_COLUMNS,
+            h: super::super::MAX_ROWS,
+        },
+    };
+    let mut local = PortableLayout::default();
+    let mut remote = PortableLayout::default();
+    local.groups.insert(format!("{A}-1"), group.clone());
+    remote.groups.insert(format!("{B}-1"), group);
+    let choices = BTreeMap::from([("geometry:layout".into(), Choice::Local)]);
+    let plan = merge(&PortableLayout::default(), &local, &remote, &choices);
+    assert!(plan.layout.is_none());
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].local, serde_json::Value::Bool(false));
+    assert_eq!(plan.conflicts[0].remote, serde_json::Value::Bool(false));
+}
+
+#[test]
 fn same_device_counters_do_not_collide_and_dock_order_changes_conflict() {
     let left = add(
         &Layout::default(),

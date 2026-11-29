@@ -295,7 +295,7 @@ pub enum BindingConflictKind {
 }
 
 /// 一条绑定冲突：类型 + 组合键显示名 + 涉及动作 id。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingConflict {
     pub kind: BindingConflictKind,
     pub combo: String,
@@ -1004,6 +1004,23 @@ impl ChordRegistry {
             .collect()
     }
 
+    pub fn binding_conflicts_for_update(
+        &self,
+        current: &ChordBindings,
+        next: &ChordBindings,
+    ) -> Vec<BindingConflict> {
+        let mut conflicts = self.binding_conflicts(next);
+        if current.quick_panel.key.is_empty() && next.quick_panel.key.is_empty() {
+            // Older configs can already own W. Keep that exact conflict dormant
+            // while allowing users to change other bindings.
+            let existing = self.binding_conflicts(current);
+            conflicts.retain(|conflict| {
+                !conflict.actions.iter().any(|id| id == QUICK_PANEL) || !existing.contains(conflict)
+            });
+        }
+        conflicts
+    }
+
     /// 派生 native exclusive chord 可吞的键集合。
     ///
     /// 只含 enabled、Tap 语义、`requires_input=false`（空 query 可 native 触发）的键。
@@ -1274,6 +1291,35 @@ mod tests {
         let global = registry.global_hotkey_bindings(&bindings, &[]);
         assert_eq!(global.len(), 1);
         assert_eq!((global[0].action_id.as_str(), global[0].key.as_str()), (QUICK_PANEL, "p"));
+    }
+
+    #[test]
+    fn unrelated_updates_keep_legacy_default_w_conflicts_dormant() {
+        let registry = build_default_registry();
+        let mut current = ChordBindings::default();
+        current.screenshot.key = "w".into();
+
+        let mut next = current.clone();
+        next.chat.key = "p".into();
+        assert!(registry.binding_conflicts_for_update(&current, &next).is_empty());
+
+        next.chat.key = "w".into();
+        let conflicts = registry.binding_conflicts_for_update(&current, &next);
+        assert_eq!(conflicts.len(), 1);
+        let actions: std::collections::BTreeSet<_> =
+            conflicts[0].actions.iter().map(String::as_str).collect();
+        assert_eq!(
+            actions,
+            std::collections::BTreeSet::from(["screenshot", "chat", QUICK_PANEL])
+        );
+
+        next = current.clone();
+        next.quick_panel.key = "w".into();
+        assert!(!registry.binding_conflicts_for_update(&current, &next).is_empty());
+
+        next.quick_panel.key = "p".into();
+        assert!(registry.binding_conflicts_for_update(&current, &next).is_empty());
+        assert_eq!(registry.action_id_for_key("p", &next), Some(QUICK_PANEL));
     }
 
     #[test]

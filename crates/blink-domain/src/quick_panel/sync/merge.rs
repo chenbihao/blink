@@ -1,3 +1,5 @@
+mod geometry;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -206,6 +208,37 @@ pub fn merge(
         if selected == r { &r } else { &l }
     };
     let secondary = if std::ptr::eq(primary, &l) { &r } else { &l };
+    layout.dock = combine_dock_orders(primary, secondary);
+
+    if decisions.conflicts.is_empty() && layout.validate().is_err() {
+        let local = geometry::resolve(&layout, local);
+        let remote = geometry::resolve(&layout, remote);
+        let key = "geometry:layout";
+        let availability = (local.is_some(), remote.is_some());
+        let resolved = match choices.get(key) {
+            Some(Choice::Local) => local,
+            Some(Choice::Remote) => remote,
+            None => None,
+        };
+        if let Some(resolved) = resolved {
+            layout = resolved;
+        } else {
+            decisions.conflicts.push(Conflict {
+                key: key.into(),
+                field: Field::Geometry,
+                title: None,
+                local: serde_json::Value::Bool(availability.0),
+                remote: serde_json::Value::Bool(availability.1),
+            });
+        }
+    }
+    Merge {
+        layout: decisions.conflicts.is_empty().then_some(layout),
+        conflicts: decisions.conflicts,
+    }
+}
+
+fn combine_dock_orders(primary: &[String], secondary: &[String]) -> Vec<String> {
     let present: HashSet<_> = primary.iter().collect();
     let mut additions = BTreeMap::<_, Vec<_>>::new();
     let mut anchor = None;
@@ -216,47 +249,13 @@ pub fn merge(
             additions.entry(anchor).or_default().push(id.clone());
         }
     }
+    let mut order = Vec::new();
     for id in primary {
-        layout
-            .dock
-            .extend(additions.remove(&Some(id)).into_iter().flatten().rev());
-        layout.dock.push(id.clone());
+        order.extend(additions.remove(&Some(id)).into_iter().flatten().rev());
+        order.push(id.clone());
     }
-    layout
-        .dock
-        .extend(additions.remove(&None).into_iter().flatten().rev());
-
-    if decisions.conflicts.is_empty() && layout.validate().is_err() {
-        // Disjoint edits may jointly overlap or orphan a grouped card. Use the
-        // selected side's valid geometry and keep already merged non-layout fields.
-        let side = match decisions.choose(
-            "layout",
-            Field::Geometry,
-            None,
-            &Choice::Local,
-            &Choice::Remote,
-        ) {
-            Choice::Local => local,
-            Choice::Remote => remote,
-        };
-        let mut valid = side.clone();
-        for (id, group) in &mut valid.groups {
-            if let Some(merged) = layout.groups.get(id) {
-                group.title.clone_from(&merged.title);
-            }
-        }
-        for (id, card) in &mut valid.cards {
-            if let Some(merged) = layout.cards.get(id) {
-                card.title.clone_from(&merged.title);
-                card.target.clone_from(&merged.target);
-            }
-        }
-        layout = valid;
-    }
-    Merge {
-        layout: decisions.conflicts.is_empty().then_some(layout),
-        conflicts: decisions.conflicts,
-    }
+    order.extend(additions.remove(&None).into_iter().flatten().rev());
+    order
 }
 
 fn reordered<'a>(base: &[String], side: &'a [String]) -> HashSet<&'a String> {

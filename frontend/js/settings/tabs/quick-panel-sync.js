@@ -64,6 +64,7 @@ function statusText() {
 function renderPreview(preview, disabled) {
     const {local, remote, result, upload, conflicts} = preview;
     const changedTargets = incomingTargets(local, result ?? remote);
+    const blocked = conflicts.some(conflict => conflict.field === "geometry" && !conflict.local && !conflict.remote);
     return `
         <div class="sync-panel-preview">
             ${preview.recovered ? `<p class="extension-desc">${label("recovered")}</p>` : ""}
@@ -78,7 +79,8 @@ function renderPreview(preview, disabled) {
                     ${button("use_remote", disabled, preview.direction === "remote")}
                 </div>` : ""}
             ${conflicts.map((conflict, index) => renderConflict(conflict, index, preview, disabled)).join("")}
-            ${conflicts.length ? button("resolve", disabled) : ""}
+            ${blocked ? `<p role="status">${label("geometry_no_space")}</p>`
+                : conflicts.length ? button("resolve", disabled) : ""}
             ${upload ? layoutDetails("upload", upload, undefined, true)
                 : result && !preview.unchanged ? layoutDetails("result", result, undefined, true) : ""}
             ${changedTargets.length ? `
@@ -152,7 +154,8 @@ function renderConflict(conflict, index, preview, disabled) {
             <legend>${title ? html(title) + " · " : ""}${label(field === "title" ? "title_conflict" : field)}</legend>
             <div class="sync-panel-choices">
                 ${["local", "remote"].map(side => `
-                    <label><input type="radio" name="panel-sync-choice-${index}" value="${side}" ${disabled}>
+                    <label><input type="radio" name="panel-sync-choice-${index}" value="${side}"
+                        ${field === "geometry" && !conflict[side] ? "disabled" : disabled}>
                         ${label(side === "local" ? "keep_local" : "keep_remote")}
                         <span>${html(conflictText(field, conflict[side], preview[side]))}</span>
                     </label>`).join("")}
@@ -161,9 +164,9 @@ function renderConflict(conflict, index, preview, disabled) {
 }
 
 function conflictText(field, value, layout) {
+    if (field === "geometry") return label(value ? "geometry_side" : "geometry_unavailable");
     if (value === null) return label("deleted");
     switch (field) {
-        case "geometry": return label("geometry_side");
         case "group": return `${value.title} · ${rectText(value.rect)}`;
         case "card": return `${value.title} · ${cardText(value, layout)}`;
         case "group_rect": return rectText(value);
@@ -254,7 +257,7 @@ function focusNext(kind) {
     const action = kind === "set_enabled" ? "enabled"
         : preview?.first && !preview.direction ? "use_remote"
             : host.querySelector('[data-panel-sync="commit"]') ? "commit" : "preview";
-    const control = host.querySelector('input[name="panel-sync-choice-0"]')
+    const control = host.querySelector('input[name="panel-sync-choice-0"]:enabled')
         ?? host.querySelector(`[data-panel-sync="${action}"]`);
     control?.focus({preventScroll: true});
 }
