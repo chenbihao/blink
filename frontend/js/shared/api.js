@@ -948,6 +948,9 @@ export const commitQuickPanelDrop = (epoch, id, selected) =>
     invoke("quick_panel_commit_drop", {epoch, id, selected});
 export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
     invoke("quick_panel_open", {epoch, revision, id, reveal});
+export const approveQuickPanelTarget = (epoch, revision, id) =>
+    invoke("quick_panel_approve_target", {epoch, revision, id});
+export const syncQuickPanel = request => invoke("quick_panel_sync", {request});
 export const showQuickPanelMenu = (width, height, items, panelEpoch, anchor) =>
     invoke("show_context_menu", {width, height, items: JSON.stringify(items), panelEpoch, anchor});
 export const hideQuickPanelMenu = menuId => invoke("hide_context_menu", {menuId});

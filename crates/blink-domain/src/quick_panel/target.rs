@@ -110,7 +110,7 @@ pub fn shell_app_path(app_id: &str) -> String {
     format!("{APPS_FOLDER}{app_id}")
 }
 
-fn web_url(value: &str) -> Option<Url> {
+pub(super) fn web_url(value: &str) -> Option<Url> {
     let (scheme, authority) = value.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         || authority.starts_with(['/', '\\', '?', '#'])

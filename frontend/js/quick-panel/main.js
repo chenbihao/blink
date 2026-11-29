@@ -1,14 +1,14 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
     pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, updateQuickPanelViewport,
-    commitQuickPanelDrop, receiveQuickPanelDrop,
+    approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
 import {EVENTS} from "../shared/event-names.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
 import {applyI18n} from "../i18n/index.js";
-import {createDialogs, placeLabel, isOpen, close, error as dialogError} from "./dialogs.js";
+import {createDialogs, placeLabel, isOpen, close, error as dialogError, confirmPanelAction, editSharedUrl} from "./dialogs.js";
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
 import {CELL, gridPlace} from "./layout.js";
@@ -81,19 +81,28 @@ async function appearance() {
 function showError(error, fallback = "saveFailed") {
     const message = normalizeError(error).message;
     const key = {layout_conflict: "stale", layout_locked: "locked", no_space: "noSpace",
-        invalid_target: "invalidTarget", invalid_layout: "invalidLayout", open_failed: "openFailed"}[message];
+        invalid_target: fallback === "syncUrlInvalid" ? fallback : "invalidTarget",
+        invalid_layout: "invalidLayout", open_failed: "openFailed", target_pending: "sharedPending"}[message];
     if (message === "old_session") return;
     const text = tr(key ?? fallback);
     if (isOpen()) dialogError(text);
     else view.feedback(text, [], true);
 }
 
-async function refresh(showEpoch, restore = false) {
+async function refresh(showEpoch, restore = false, synchronized = false) {
     if (restore && busy) return;
     if (restore) busy = true;
     try {
         const result = await getQuickPanel(restore, showEpoch || null);
-        if (showEpoch !== epoch) return;
+        if (showEpoch !== epoch || (!restore && !result.recovery && result.layout?.revision < layout?.revision)) return;
+        if (synchronized) {
+            if (layout?.revision === result.layout?.revision && recovery === result.recovery) return;
+            cancelDrag();
+            external.cancel();
+            closeMenu();
+            close();
+            failed.clear();
+        }
         ({layout, recovery} = result);
         if (recovery) {
             const message = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
@@ -121,8 +130,9 @@ async function commitLayout(apply, edit, {focus = null, onCollision} = {}) {
     try {
         const result = await apply(request, layout.revision);
         if (!current(request)) return false;
+        if (result.layout.revision < layout.revision) return true;
         layout = result.layout;
-        if (edit.kind === "rebind" || edit.kind === "remove") failed.delete(edit.id);
+        if (["rebind", "remove", "approve_target", "restore_binding"].includes(edit.kind)) failed.delete(edit.id);
         close();
         render();
         const object = result.focus ?? focus;
@@ -145,7 +155,7 @@ async function commitLayout(apply, edit, {focus = null, onCollision} = {}) {
             await refresh(request);
         }
         if (onCollision && normalizeError(error).message === "no_space") onCollision();
-        else showError(error);
+        else showError(error, edit.kind === "share_url" ? "syncUrlInvalid" : "saveFailed");
         return false;
     } finally {
         if (current(request)) busy = false;
@@ -163,6 +173,14 @@ async function undo() {
 
 async function activate(card, reveal = false) {
     if (!epoch || recovery || opening.has(card.id)) return;
+    if (layout.sync?.targets?.[card.id]?.pending) {
+        reviewSharedTarget(card);
+        return;
+    }
+    if (!layout.bindings[card.id]) {
+        dialogs.pickTarget({card});
+        return;
+    }
     const request = epoch;
     opening.add(card.id);
     document.querySelector(`[data-object="${card.id}"]`)?.setAttribute("aria-busy", "true");
@@ -189,6 +207,15 @@ async function activate(card, reveal = false) {
     }
 }
 
+function reviewSharedTarget(card) {
+    const {shared} = layout.sync.targets[card.id];
+    const kind = {file: "sharedFile", directory: "sharedFolder", application: "sharedApplication", web: "sharedWebsite"}[shared.kind];
+    const description = [card.title, tr(kind), shared.url ?? shared.app_id].filter(Boolean).join("\n");
+    confirmPanelAction(tr("reviewShared"), description, tr("approveShared"), () =>
+        commitLayout((epoch, revision) => approveQuickPanelTarget(epoch, revision, card.id),
+            {kind: "approve_target", id: card.id}));
+}
+
 const item = (key, run, danger = false) => ({label: tr(key), run, danger});
 const reset = () => resetQuickPanelSize(epoch).catch(error => showError(error));
 const lock = () => layout && commit({kind: "lock", locked: !layout.locked});
@@ -201,7 +228,11 @@ function menuItems(id, event) {
     const group = layout.groups.find(group => group.id === id);
     if (card) {
         const target = layout.bindings[id];
-        return [
+        const shared = layout.sync?.targets?.[id];
+        const launchItems = !target ? [
+            ...(shared?.pending ? [item("reviewShared", () => reviewSharedTarget(card))] : []),
+            item("rebind", () => dialogs.pickTarget({card})),
+        ] : [
             item(failed.has(id) ? "retry" : "open", () => activate(card)),
             ...(failed.has(id) ? [item("rebind", () => dialogs.pickTarget({card})),
                 item("viewSource", () => dialogs.showSource(target))]
@@ -217,6 +248,13 @@ function menuItems(id, event) {
                     if (current(request)) view.feedback(tr("copyFailed"), [], true);
                 }
             }),
+        ];
+        return [
+            ...launchItems,
+            ...(!shared?.pending && (target?.kind === "web" || shared?.shared.kind === "web")
+                ? [item("syncUrl", () => editSharedUrl(target?.url, shared?.shared.url,
+                    url => commit({kind: "share_url", id, url})))] : []),
+            ...(layout.sync?.previous?.[id] ? [item("restoreBinding", () => commit({kind: "restore_binding", id}))] : []),
             ...(!editable() ? [] : [
                 item("rename", () => dialogs.rename(card)),
                 item("resize", () => dialogs.resizeCard(card)),
@@ -361,6 +399,9 @@ await Promise.all([
     sidebar.listen(),
     listen(EVENTS.QUICK_PANEL_DROP, ({payload}) => {
         if (payload) void external.onPointer(payload);
+    }, {target: "quick-panel"}),
+    listen(EVENTS.QUICK_PANEL_LAYOUT_CHANGED, () => {
+        if (epoch) void refresh(epoch, false, true);
     }, {target: "quick-panel"}),
     listen(EVENTS.CONFIG_CHANGED, ({payload}) => {
         if (["language", "theme", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();

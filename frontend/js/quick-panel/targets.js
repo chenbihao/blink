@@ -4,7 +4,7 @@ export function targetLocation(target) {
 }
 
 export function sameTarget(a, b) {
-    return a.kind === b.kind && targetLocation(a) === targetLocation(b);
+    return !!a && !!b && a.kind === b.kind && targetLocation(a) === targetLocation(b);
 }
 
 export function iconUrl(path) {

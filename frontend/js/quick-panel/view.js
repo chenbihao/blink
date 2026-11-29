@@ -137,7 +137,7 @@ export function render(layout, locked, failed, opening) {
         for (const card of layout.cards) {
             if (card.place.kind !== "grid") continue;
             const slot = position(document.createElement("div"), {...card.place, ...card.span});
-            slot.append(cardButton(card, layout.bindings[card.id], failed, opening));
+            slot.append(cardButton(card, layout, failed, opening));
             (groups.get(card.place.group) ?? grid).append(slot);
         }
     }
@@ -148,16 +148,19 @@ export function render(layout, locked, failed, opening) {
     if (restore) focusObject(restore);
 }
 
-function cardButton(card, target, failed, opening) {
-    const missing = failed.has(card.id);
+function cardButton(card, layout, failed, opening) {
+    const target = layout.bindings[card.id];
+    const shared = layout.sync?.targets?.[card.id];
+    const statusText = shared?.pending ? tr("sharedPending")
+        : !target ? tr("sharedUnbound") : failed.has(card.id) ? tr("targetMissing") : "";
     const control = button(card.title, null, false);
     control.className = "qp-card";
     control.dataset.object = card.id;
     control.draggable = false;
-    control.title = missing ? card.title + " · " + tr("targetMissing") : card.title;
+    control.title = statusText ? card.title + " · " + statusText : card.title;
     if (opening.has(card.id)) control.setAttribute("aria-busy", "true");
     const fallback = renderIcon({application: "app-window", shell_application: "app-window",
-        directory: "folder", file: "file-text", web: "globe"}[target.kind]);
+        directory: "folder", file: "file-text", web: "globe"}[target?.kind ?? shared?.shared.kind] ?? "file-text");
     fallback.classList.add("qp-card-icon");
     const img = new Image();
     img.alt = "";
@@ -168,7 +171,7 @@ function cardButton(card, target, failed, opening) {
     img.onload = () => { artwork.dataset.loaded = ""; };
     img.onerror = () => img.remove();
     artwork.append(fallback);
-    if (target.kind !== "web") {
+    if (target && target.kind !== "web") {
         img.src = iconUrl(targetLocation(target));
         artwork.append(img);
     }
@@ -176,12 +179,12 @@ function cardButton(card, target, failed, opening) {
     name.className = "qp-card-name";
     name.textContent = card.title;
     control.append(artwork, name);
-    if (missing) {
+    if (statusText) {
         control.dataset.missing = "";
         control.setAttribute("aria-label", control.title);
         const status = document.createElement("span");
         status.className = "qp-card-state";
-        status.textContent = tr("targetMissing");
+        status.textContent = statusText;
         control.append(status);
     }
     return control;
@@ -200,7 +203,7 @@ export function renderDock(layout, failed, opening) {
         const slot = document.createElement("div");
         slot.className = "qp-dock-slot";
         slot.dataset.index = card.place.index;
-        slot.append(cardButton(card, layout.bindings[card.id], failed, opening));
+        slot.append(cardButton(card, layout, failed, opening));
         (card.place.index < capacity ? dock : overflow).append(slot);
     }
     more.hidden = !overflow.childElementCount;

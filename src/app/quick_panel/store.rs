@@ -38,8 +38,8 @@ pub(crate) struct Snapshot {
 
 #[derive(Serialize)]
 pub(crate) struct Commit {
-    layout: Layout,
-    focus: Option<u32>,
+    pub(super) layout: Layout,
+    pub(super) focus: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +66,35 @@ impl Store {
             directory,
             loaded: Mutex::new(None),
         }
+    }
+
+    pub(super) fn sync_directory(&self) -> PathBuf {
+        self.directory.join("sync")
+    }
+
+    pub(super) fn writable_layout(&self) -> Result<Layout, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        match cell.get_or_insert_with(|| self.load()) {
+            Loaded::Writable { layout, .. } => Ok(layout.clone()),
+            _ => Err(StoreError::RecoveryRequired),
+        }
+    }
+
+    pub(super) fn replace_layout(
+        &self,
+        revision: u64,
+        replace: impl FnOnce(&Layout) -> Result<Layout, LayoutError>,
+    ) -> Result<Layout, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        if layout.revision != revision {
+            return Err(LayoutError::Conflict.into());
+        }
+        let candidate = replace(layout)?;
+        self.persist(layout, on_disk, &candidate)?;
+        Ok(candidate)
     }
 
     fn load(&self) -> Loaded {
@@ -261,11 +290,7 @@ impl Store {
         if layout.revision != revision {
             return Err(LayoutError::Conflict.into());
         }
-        layout
-            .bindings
-            .get(&id)
-            .cloned()
-            .ok_or(LayoutError::InvalidTarget.into())
+        Ok(layout.launch_target(id)?.clone())
     }
 }
 
@@ -279,7 +304,7 @@ fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
 
 fn valid_layout(value: serde_json::Value) -> Option<Layout> {
     let mut layout: Layout = serde_json::from_value(value).ok()?;
-    if layout.schema_version == 1 {
+    if matches!(layout.schema_version, 1 | 2) {
         layout.schema_version = SCHEMA_VERSION;
     }
     layout.validate().ok()?;
@@ -358,8 +383,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         write_json(&root.join("state.previous.json"), &Layout::default()).unwrap();
-        let future = br#"{"schema_version":3}"#;
-        std::fs::write(root.join("state.json"), future).unwrap();
+        let future = serde_json::to_vec(&serde_json::json!({"schema_version": SCHEMA_VERSION + 1})).unwrap();
+        std::fs::write(root.join("state.json"), &future).unwrap();
         let store = Store::new(root.into());
         assert!(matches!(
             store.snapshot().recovery,
@@ -367,5 +392,26 @@ mod tests {
         ));
         assert!(store.recover().is_err());
         assert_eq!(std::fs::read(root.join("state.json")).unwrap(), future);
+    }
+
+    #[test]
+    fn previous_layout_schema_keeps_targets_and_undo() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        let target = Target::from_url("https://example.test").unwrap();
+        store.edit(0, Edit::Add {
+            selection: 0,
+            title: "Website".into(),
+            place: Place::Dock { index: 0 },
+            duplicate: false,
+        }, Some(target.clone())).unwrap();
+        let layout = store.edit(1, Edit::Remove { id: 1 }, None).unwrap().layout;
+        let mut legacy = serde_json::to_value(layout).unwrap();
+        legacy["schema_version"] = serde_json::json!(2);
+        write_json(&directory.path().join("state.json"), &legacy).unwrap();
+        let reopened = Store::new(directory.path().into());
+        let restored = reopened.edit(2, Edit::Undo { place: None }, None).unwrap().layout;
+        assert_eq!(restored.schema_version, SCHEMA_VERSION);
+        assert_eq!(restored.launch_target(1), Ok(&target));
     }
 }

@@ -2098,6 +2098,8 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::quick_panel::drop_input::quick_panel_plan_drop,
         app::quick_panel::drop_input::quick_panel_commit_drop,
         app::quick_panel::quick_panel_open,
+        app::quick_panel::sync::quick_panel_sync,
+        app::quick_panel::sync::quick_panel_approve_target,
         app::quick_panel::image_shelf::quick_panel_stage_image,
         app::quick_panel::image_shelf::quick_panel_image,
         app::quick_panel::image_shelf::quick_panel_image_action,

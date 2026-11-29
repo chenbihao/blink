@@ -81,6 +81,7 @@ pub async fn save_sync_settings(
     // Some(非空) = 写入新密码；Some(空)/None = 保持不变。
     password: Option<String>,
 ) -> Result<SyncSettingsView, CommandError> {
+    let _guard = service::SYNC_RUN_LOCK.lock().await;
     let pool = &app.state::<blink_infra::data::DbPools>().config;
     let normalized = normalize_root_url(&url).map_err(sync_err)?;
     let settings = SyncSettingsConfig {
@@ -103,6 +104,7 @@ pub async fn save_sync_settings(
 
 #[tauri::command]
 pub async fn clear_sync_password(app: tauri::AppHandle) -> Result<SyncSettingsView, CommandError> {
+    let _guard = service::SYNC_RUN_LOCK.lock().await;
     service::clear_password().map_err(sync_err)?;
     get_sync_settings(app).await
 }

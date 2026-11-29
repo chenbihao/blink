@@ -351,6 +351,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 .qp-dialog::backdrop { background: color-mix(in srgb, var(--bg-deep) 22%, transparent); }
 .qp-dialog h2 { margin: 0 0 var(--space-sm); font-size: var(--text-lg); }
+.qp-dialog p { overflow-wrap: anywhere; }
 .qp-dialog label { display: flex; align-items: center; justify-content: space-between; gap: var(--space-xs); margin-bottom: var(--space-xs); }
 .qp-dialog :is(input, select) {
     width: min(58%, 168px);

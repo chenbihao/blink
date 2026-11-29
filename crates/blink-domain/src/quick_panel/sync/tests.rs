@@ -1,0 +1,304 @@
+use super::*;
+use crate::quick_panel::Edit;
+
+const A: &str = "11111111111111111111111111111111";
+const B: &str = "22222222222222222222222222222222";
+
+fn grid(x: u32) -> Place {
+    Place::Grid {
+        group: None,
+        x,
+        y: 0,
+    }
+}
+
+fn file(name: &str) -> Target {
+    Target::File {
+        path: std::env::temp_dir()
+            .join(name)
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+fn add(layout: &Layout, target: Target, title: &str, place: Place) -> Layout {
+    edit(
+        layout,
+        Edit::Add {
+            selection: 0,
+            title: title.into(),
+            place,
+            duplicate: false,
+        },
+        Some(target),
+    )
+}
+
+fn edit(layout: &Layout, edit: Edit, target: Option<Target>) -> Layout {
+    layout.edit(layout.revision, edit, target).unwrap().0
+}
+
+#[test]
+fn projection_keeps_only_shared_targets_and_safe_titles() {
+    let private_file = file("private-product-plan.txt");
+    let path = private_file.path().unwrap();
+    let local = add(&Layout::default(), private_file.clone(), path, grid(0));
+    let url = "https://user:password@example.test/private?token=123#secret";
+    let local = add(&local, Target::from_url(url).unwrap(), url, grid(1));
+    let dirty = [
+        "https://user@example.test/private",
+        "https://@example.test/private",
+        "https://example.test/private?",
+        "https://example.test/private#",
+        "file:///secret",
+    ];
+    for url in dirty {
+        assert_eq!(
+            local
+                .edit(
+                    local.revision,
+                    Edit::ShareUrl {
+                        id: 2,
+                        url: Some(url.into())
+                    },
+                    None
+                )
+                .unwrap_err(),
+            LayoutError::InvalidTarget
+        );
+    }
+    let local = edit(
+        &local,
+        Edit::ShareUrl {
+            id: 2,
+            url: Some("https://example.test/public".into()),
+        },
+        None,
+    );
+    let wire = PortableLayout::project(&local, A).unwrap();
+    wire.validate().unwrap();
+    let json = serde_json::to_string(&wire).unwrap();
+    for private in [
+        "path",
+        "private-product-plan",
+        "password",
+        "token=",
+        "secret",
+        "bindings",
+        "locked",
+    ] {
+        assert!(!json.contains(private), "{private} leaked");
+    }
+    assert!(json.contains("https://example.test/public"));
+    assert_eq!(
+        wire.into_local(&local, A, None).unwrap().cards[0].title,
+        path
+    );
+    assert_eq!(
+        local.launch_target(2).unwrap(),
+        &Target::from_url(url).unwrap()
+    );
+}
+
+#[test]
+fn device_bindings_survive_shared_moves_and_deletion() {
+    let local = add(&Layout::default(), file("a.txt"), "One", grid(0));
+    let base = PortableLayout::project(&local, A).unwrap();
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    assert_eq!(remote.launch_target(1), Err(LayoutError::InvalidTarget));
+    let remote = edit(
+        &remote,
+        Edit::Rebind {
+            id: 1,
+            selection: 0,
+        },
+        Some(file("b.txt")),
+    );
+    assert_eq!(PortableLayout::project(&remote, B).unwrap(), base);
+    let local = edit(
+        &local,
+        Edit::Move {
+            id: 1,
+            place: Place::Dock { index: 0 },
+        },
+        None,
+    );
+    let moved = PortableLayout::project(&local, A).unwrap();
+    let remote = moved.into_local(&remote, B, None).unwrap();
+    assert_eq!(remote.cards[0].place, Place::Dock { index: 0 });
+    assert_eq!(remote.launch_target(1).unwrap(), &file("b.txt"));
+    let remote = PortableLayout::default()
+        .into_local(&remote, B, None)
+        .unwrap();
+    assert!(remote.cards.is_empty());
+    let remote = moved.into_local(&remote, B, None).unwrap();
+    assert_eq!(remote.launch_target(1).unwrap(), &file("b.txt"));
+
+    let remote = add(&remote, file("another.txt"), "Another", grid(0));
+    let remote = edit(&remote, Edit::Remove { id: 1 }, None);
+    let remote = edit(&remote, Edit::Remove { id: 2 }, None);
+    let remote = moved.into_local(&remote, B, None).unwrap();
+    assert_eq!(remote.launch_target(1).unwrap(), &file("b.txt"));
+}
+
+#[test]
+fn shared_target_change_requires_confirmation_and_keeps_previous_binding() {
+    let original = Target::from_url("https://example.test/original").unwrap();
+    let local = add(&Layout::default(), original.clone(), "Web", grid(0));
+    let published = edit(
+        &local,
+        Edit::ShareUrl {
+            id: 1,
+            url: Some("https://example.test/other".into()),
+        },
+        None,
+    );
+    let remote = PortableLayout::project(&published, A)
+        .unwrap()
+        .into_local(&local, A, None)
+        .unwrap();
+    assert_eq!(remote.launch_target(1), Err(LayoutError::TargetPending));
+    let remote = remote.approve_shared_target(1, None).unwrap();
+    assert_eq!(
+        remote.launch_target(1).unwrap(),
+        &Target::from_url("https://example.test/other").unwrap()
+    );
+    let remote = edit(&remote, Edit::RestoreBinding { id: 1 }, None);
+    assert_eq!(remote.launch_target(1).unwrap(), &original);
+    assert_eq!(
+        PortableLayout::project(&remote, A).unwrap(),
+        PortableLayout::project(&published, A).unwrap()
+    );
+
+    let target = SharedTarget::Application {
+        app_id: Some("Microsoft.Calculator_8wekyb3d8bbwe!App".into()),
+    };
+    let path = super::super::shell_app_path("Microsoft.Calculator_8wekyb3d8bbwe!App");
+    assert!(target.resolve_application([path.as_str()]).is_some());
+    assert!(
+        target
+            .resolve_application([path.as_str(), path.as_str()])
+            .is_none()
+    );
+    assert!(
+        target
+            .resolve_application(["Microsoft.Calculator_8wekyb3d8bbwe!App"])
+            .is_none()
+    );
+}
+
+#[test]
+fn merge_combines_independent_edits_and_previews_layout_collisions() {
+    let first = add(&Layout::default(), file("a.txt"), "First", grid(0));
+    let base_local = add(&first, file("b.txt"), "Second", grid(1));
+    let base = PortableLayout::project(&base_local, A).unwrap();
+    let local = edit(
+        &base_local,
+        Edit::Rename {
+            id: 1,
+            title: "New name".into(),
+        },
+        None,
+    );
+    let remote = edit(
+        &base_local,
+        Edit::Move {
+            id: 1,
+            place: grid(2),
+        },
+        None,
+    );
+    let local = PortableLayout::project(&local, A).unwrap();
+    let remote = PortableLayout::project(&remote, A).unwrap();
+    let merged = merge(&base, &local, &remote, &BTreeMap::new())
+        .layout
+        .unwrap();
+    let id = format!("{A}-1");
+    assert_eq!(merged.cards[&id].title, "New name");
+    assert!(matches!(
+        merged.cards[&id].place,
+        SharedPlace::Grid { x: 2, .. }
+    ));
+
+    let local = edit(
+        &base_local,
+        Edit::Move {
+            id: 2,
+            place: grid(2),
+        },
+        None,
+    );
+    let local = PortableLayout::project(&local, A).unwrap();
+    let conflict = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(matches!(
+        conflict.conflicts.as_slice(),
+        [Conflict {
+            field: Field::Geometry,
+            ..
+        }]
+    ));
+    assert!(conflict.layout.is_none());
+    let choices = BTreeMap::from([(conflict.conflicts[0].key.clone(), Choice::Remote)]);
+    assert_eq!(
+        merge(&base, &local, &remote, &choices).layout.unwrap(),
+        remote
+    );
+
+    let local = edit(&base_local, Edit::Remove { id: 1 }, None);
+    let local = PortableLayout::project(&local, A).unwrap();
+    let conflict = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(matches!(
+        conflict.conflicts.as_slice(),
+        [Conflict {
+            field: Field::Card,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn same_device_counters_do_not_collide_and_dock_order_changes_conflict() {
+    let left = add(
+        &Layout::default(),
+        file("a.txt"),
+        "A",
+        Place::Dock { index: 0 },
+    );
+    let right = add(
+        &Layout::default(),
+        file("b.txt"),
+        "B",
+        Place::Dock { index: 0 },
+    );
+    let left = PortableLayout::project(&left, A).unwrap();
+    let right = PortableLayout::project(&right, B).unwrap();
+    let both = merge(&PortableLayout::default(), &left, &right, &BTreeMap::new())
+        .layout
+        .unwrap();
+    assert_eq!(both.cards.len(), 2);
+    assert_eq!(both.dock.len(), 2);
+    both.validate().unwrap();
+
+    let third = add(
+        &Layout::default(),
+        file("c.txt"),
+        "C",
+        Place::Dock { index: 0 },
+    );
+    let third = PortableLayout::project(&third, "33333333333333333333333333333333").unwrap();
+    let base = merge(&PortableLayout::default(), &both, &third, &BTreeMap::new())
+        .layout
+        .unwrap();
+    let mut left = base.clone();
+    let mut right = base.clone();
+    left.dock.swap(0, 1);
+    right.dock.swap(1, 2);
+    let conflict = merge(&base, &left, &right, &BTreeMap::new());
+    assert!(matches!(
+        conflict.conflicts.as_slice(),
+        [Conflict {
+            field: Field::Dock,
+            ..
+        }]
+    ));
+}

@@ -113,6 +113,29 @@ export function confirmPanelAction(title, description, label, run) {
     }, label);
 }
 
+export function editSharedUrl(original, shared, run) {
+    setup(tr("syncUrl"));
+    text(tr("syncUrlHint"));
+    const input = document.createElement("input");
+    Object.assign(input, {type: "text", inputMode: "url", required: true, maxLength: 8192});
+    // Prefill only the public portion. Unsafe or unsupported URLs stay local.
+    let suggestion = "";
+    try {
+        const url = new URL(original);
+        if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+            url.search = url.hash = "";
+            suggestion = url.href;
+        }
+    } catch { /* No usable local address. */ }
+    input.value = shared ?? suggestion;
+    control(tr("syncUrl"), input);
+    if (shared) action(tr("syncUrlDisable"), () => run(null));
+    confirm(() => run(input.value.trim()), tr("syncUrl"));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.scrollLeft = input.scrollWidth;
+}
+
 export function chooseSidebarNote(notes, run) {
     setup(tr("addExistingNote"));
     if (!notes.length) {

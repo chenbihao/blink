@@ -6,6 +6,7 @@ pub(crate) mod search;
 pub(crate) mod sidebar;
 mod sidebar_store;
 mod store;
+pub(crate) mod sync;
 
 use blink_domain::quick_panel::{Edit, Target, display_title, shell_app_path};
 use serde::Serialize;
@@ -59,7 +60,8 @@ pub(crate) struct Panel {
     ready: AtomicBool,
     geometry_revision: AtomicU64,
     selection_serial: AtomicU64,
-    store: Store,
+    store: Arc<Store>,
+    sync: sync::Controller,
     sidebar: sidebar_store::SidebarStore,
     image_shelf: image_shelf::ImageShelf,
     note_hides: sidebar::NoteHides,
@@ -118,7 +120,8 @@ impl Panel {
             ready: AtomicBool::new(false),
             geometry_revision: AtomicU64::new(0),
             selection_serial: AtomicU64::new(0),
-            store: Store::new(directory.clone()),
+            store: Arc::new(Store::new(directory.clone())),
+            sync: sync::Controller::default(),
             sidebar: sidebar_store::SidebarStore::new(directory.clone()),
             image_shelf: image_shelf::ImageShelf::default(),
             note_hides: sidebar::NoteHides::default(),

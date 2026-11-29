@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 mod drop_plan;
+pub mod sync;
 mod target;
 pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
 pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const OPEN_CAPABILITY: &str = "open_quick_panel";
 pub const CHORD_ID: &str = "quick_panel";
 const MAX_COLUMNS: u32 = 128;
@@ -86,7 +87,7 @@ pub struct Group {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Removed {
     pub card: Card,
-    pub target: Target,
+    pub target: Option<Target>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +101,8 @@ pub struct Layout {
     pub cards: Vec<Card>,
     pub bindings: HashMap<u32, Target>,
     pub removed: Option<Removed>,
+    #[serde(default, skip_serializing_if = "sync::LocalSync::is_empty")]
+    pub sync: sync::LocalSync,
     next_id: u32,
 }
 
@@ -115,6 +118,7 @@ impl Default for Layout {
             cards: Vec::new(),
             bindings: HashMap::new(),
             removed: None,
+            sync: sync::LocalSync::default(),
             next_id: 1,
         }
     }
@@ -134,6 +138,8 @@ pub enum LayoutError {
     InvalidTarget,
     #[error("target_exists")]
     Duplicate,
+    #[error("target_pending")]
+    TargetPending,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +157,13 @@ pub enum Edit {
     Rebind {
         id: u32,
         selection: u32,
+    },
+    ShareUrl {
+        id: u32,
+        url: Option<String>,
+    },
+    RestoreBinding {
+        id: u32,
     },
     Rename {
         id: u32,
@@ -191,7 +204,8 @@ impl Layout {
             || !(12..=MAX_COLUMNS).contains(&self.columns)
             || !(6..=MAX_ROWS).contains(&self.rows)
             || self.next_id == 0
-            || self.bindings.len() != self.cards.len()
+            || !self.sync.valid(self.next_id)
+            || self.bindings.len() > self.cards.len()
         {
             return Err(LayoutError::Invalid);
         }
@@ -218,7 +232,10 @@ impl Layout {
                 || !ids.insert(card.id)
                 || !valid_title(&card.title)
                 || !card.span.valid()
-                || !self.bindings.get(&card.id).is_some_and(Target::valid)
+                || self.bindings.get(&card.id).map_or_else(
+                    || !self.sync.targets.contains_key(&card.id),
+                    |target| !target.valid() || self.sync.is_pending(card.id),
+                )
             {
                 return Err(LayoutError::Invalid);
             }
@@ -244,12 +261,16 @@ impl Layout {
         if !(0..dock.len()).all(|i| dock.contains(&i)) {
             return Err(LayoutError::Invalid);
         }
+        if self.bindings.keys().any(|id| !ids.contains(id) || groups.contains_key(id)) {
+            return Err(LayoutError::Invalid);
+        }
         if let Some(removed) = &self.removed
             && (!valid_id(removed.card.id)
                 || ids.contains(&removed.card.id)
                 || !valid_title(&removed.card.title)
                 || !removed.card.span.valid()
-                || !removed.target.valid())
+                || removed.target.as_ref().is_some_and(|target| !target.valid())
+                || (removed.target.is_none() && !self.sync.targets.contains_key(&removed.card.id)))
         {
             return Err(LayoutError::Invalid);
         }
@@ -266,7 +287,8 @@ impl Layout {
         if self.revision != revision {
             return Err(LayoutError::Conflict);
         }
-        if self.locked && !matches!(edit, Edit::Lock { .. } | Edit::Rebind { .. }) {
+        if self.locked && !matches!(edit, Edit::Lock { .. } | Edit::Rebind { .. }
+            | Edit::ShareUrl { .. } | Edit::RestoreBinding { .. }) {
             return Err(LayoutError::Locked);
         }
         let mut next = self.clone();
@@ -286,8 +308,28 @@ impl Layout {
             }
             Edit::Rebind { id, .. } => {
                 next.card_mut(id)?;
+                next.remember_shared_target(id);
+                if let Some(shared) = next.sync.targets.get_mut(&id) {
+                    shared.pending = false;
+                }
                 next.bindings
                     .insert(id, target.ok_or(LayoutError::InvalidTarget)?);
+                Some(id)
+            }
+            Edit::ShareUrl { id, url } => {
+                next.card_mut(id)?;
+                next.set_shared_url(id, url)?;
+                Some(id)
+            }
+            Edit::RestoreBinding { id } => {
+                next.card_mut(id)?;
+                let previous = next.sync.previous.remove(&id).ok_or(LayoutError::InvalidTarget)?;
+                if let Some(current) = next.bindings.insert(id, previous) {
+                    next.sync.previous.insert(id, current);
+                }
+                if let Some(shared) = next.sync.targets.get_mut(&id) {
+                    shared.pending = false;
+                }
                 Some(id)
             }
             Edit::Rename { id, title } => {
@@ -314,7 +356,8 @@ impl Layout {
                     .ok_or(LayoutError::Invalid)?;
                 let card = next.cards.remove(index);
                 next.close_dock_gap(card.place);
-                let target = next.bindings.remove(&id).ok_or(LayoutError::Invalid)?;
+                next.archive_synced_binding(id);
+                let target = next.bindings.remove(&id);
                 next.removed = Some(Removed { card, target });
                 None
             }
@@ -330,7 +373,10 @@ impl Layout {
                 card.place = next.insert_place(place)?;
                 let id = card.id;
                 next.cards.push(card);
-                next.bindings.insert(id, target);
+                if let Some(target) = target {
+                    next.sync.clear_detached(id);
+                    next.bindings.insert(id, target);
+                }
                 Some(id)
             }
             Edit::CreateGroup { title, rect } => {

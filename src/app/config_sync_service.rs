@@ -70,12 +70,16 @@ pub fn clear_password() -> Result<(), SyncError> {
 
 /// 从当前设置构建 WebDAV 客户端（未配置/缺密码 → NotConfigured）。
 pub async fn build_client(pool: &sqlx::SqlitePool) -> Result<WebDavClient, SyncError> {
+    WebDavClient::new(connection_config(pool).await?)
+}
+
+pub(crate) async fn connection_config(pool: &sqlx::SqlitePool) -> Result<WebDavConfig, SyncError> {
     let settings = load_settings(pool).await;
     if settings.url.is_empty() || settings.username.is_empty() {
         return Err(SyncError::NotConfigured);
     }
     let password = load_password()?.ok_or(SyncError::NotConfigured)?;
-    WebDavClient::new(WebDavConfig {
+    Ok(WebDavConfig {
         root: settings.url,
         username: settings.username,
         password,
