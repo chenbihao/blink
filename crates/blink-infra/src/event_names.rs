@@ -100,6 +100,8 @@ impl EventNames {
 
     // ── 配置 ──
     pub const CONFIG_CHANGED: &str = "blink://config-changed";
+    /// 主窗口启动磨砂已提交，payload 为可直接绘制的底色不透明度。
+    pub const MAIN_WINDOW_GLASS_READY: &str = "blink://main-window-glass-ready";
 
     // ── 提示词库（0.27.5）──
     /// payload 含 scope，设置页/Chat/Editor 按需刷新缓存。

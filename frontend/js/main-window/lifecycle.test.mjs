@@ -123,17 +123,26 @@ function setup(startupOpacity) {
 
 {
     const h = setup(1);
+    await flush();
+    h.reads[0].resolve({window_opacity: 0.25, window_acrylic: true, main_window_opacity: 1});
+    await flush();
     h.emit('SHOWN', {revision: 1, clipboard: false});
-    await flush();
-    h.reads.at(-1).resolve({window_opacity: 0.25, window_acrylic: true, main_window_opacity: 1});
-    await flush();
     assert.equal(h.styles.get('--glass-opacity'), 1, '等待原生合成时使用实色底');
     assert.equal(h.calls.focus, 1, '等待合成期间仍可立即聚焦');
+    await flush();
+    const readCount = h.reads.length;
+    h.emit('MAIN_WINDOW_GLASS_READY', 0.25);
+    assert.equal(h.styles.get('--glass-opacity'), 0.25, '磨砂就绪后立即应用半透明底色');
+    h.reads.at(-1).resolve({wheel_mode: 'step', main_window_opacity: 1});
+    await flush();
+    assert.equal(h.styles.get('--glass-opacity'), 0.25, '在途配置快照不能覆盖就绪事件');
+    assert.equal(h.calls.configs.at(-1), 'step', '在途读取中的其他配置仍可提交');
+    assert.equal(h.reads.length, readCount, '磨砂就绪不触发完整配置读取');
     h.emit('CONFIG_CHANGED', {key: 'app.appearance'});
     await flush();
-    h.reads.at(-1).resolve({window_opacity: 0.25, window_acrylic: true, main_window_opacity: 0.25});
+    h.reads.at(-1).resolve({window_opacity: 0.45, window_acrylic: true, main_window_opacity: 0.45});
     await flush();
-    assert.equal(h.styles.get('--glass-opacity'), 0.25, '原生合成就绪后使用设定的半透明度');
+    assert.equal(h.styles.get('--glass-opacity'), 0.45, '后续外观变化继续生效');
 }
 
 console.log('main-window lifecycle snapshots, revisions and live configuration passed');

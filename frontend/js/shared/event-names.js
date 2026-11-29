@@ -105,6 +105,7 @@ export const EVENTS = Object.freeze({
 
     // ── 配置 ──
     CONFIG_CHANGED: 'blink://config-changed',
+    MAIN_WINDOW_GLASS_READY: 'blink://main-window-glass-ready',
     PROMPT_LIBRARY_CHANGED: 'blink://prompt-library-changed',
     CONFIG_SYNC_DONE: 'blink://config-sync-done',
 

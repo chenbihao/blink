@@ -253,7 +253,7 @@ async fn show(
     .await?;
     on_ui(app, move |app| {
         if panel(app).current(epoch) {
-            get_or_create(app)?;
+            get_or_create(app, anchor)?;
         }
         Ok(())
     })
@@ -278,10 +278,7 @@ async fn show(
         if window.is_visible().unwrap_or(false) {
             return Ok(None);
         }
-        let changed = state.positions.place(&window, anchor, false);
-        // 跨屏时 WM_DPICHANGED 可先调整尺寸，显示前再确认目标屏的实际边界。
-        let corrected = state.positions.place(&window, anchor, false);
-        Ok((changed || corrected).then_some(window))
+        Ok(state.positions.place_for_show(&window, anchor).then_some(window))
     })
     .await?;
     if let Some(window) = moved {
@@ -366,25 +363,36 @@ async fn show(
     }
 }
 
-pub(crate) fn preheat(app: &AppHandle) {
-    let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || {
-        if !crate::infra::platform::window::is_app_exiting()
-            && let Err(error) = get_or_create(&handle)
-        {
-            tracing::warn!(%error, "preheat: quick-panel failed");
+pub(crate) async fn preheat(app: AppHandle) {
+    let state = panel(&app);
+    if let Err(error) = blocking(move || {
+        state.positions.load();
+        Ok(())
+    })
+    .await
+    {
+        tracing::warn!(%error, "preheat: quick-panel could not load positions");
+        return;
+    }
+    if let Err(error) = on_ui(&app, |app| {
+        if !crate::infra::platform::window::is_app_exiting() {
+            get_or_create(app, position::source_anchor())?;
         }
-    }) {
-        tracing::warn!(%error, "preheat: quick-panel could not be scheduled");
+        Ok(())
+    })
+    .await
+    {
+        tracing::warn!(%error, "preheat: quick-panel failed");
     }
 }
 
-fn get_or_create(app: &AppHandle) -> Result<(), String> {
-    crate::infra::platform::window::get_or_create_window(app, LABEL, || build(app)).map(|_| ())
+fn get_or_create(app: &AppHandle, anchor: Option<(i32, i32)>) -> Result<(), String> {
+    crate::infra::platform::window::get_or_create_window(app, LABEL, || build(app, anchor)).map(|_| ())
 }
 
-fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    panel(app).ready.store(false, Ordering::Release);
+fn build(app: &AppHandle, anchor: Option<(i32, i32)>) -> tauri::Result<WebviewWindow> {
+    let state = panel(app);
+    state.ready.store(false, Ordering::Release);
     let (width, height) = position::default_size();
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("quick-panel.html".into()))
         .title("Blink · Quick Panel")
@@ -402,6 +410,7 @@ fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             hwnd.0 as _,
         ));
     }
+    state.positions.place_for_show(&window, anchor);
     drop_input::install(&window);
     let app = app.clone();
     window.on_window_event(move |event| match event {

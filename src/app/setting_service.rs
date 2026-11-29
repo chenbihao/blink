@@ -302,8 +302,14 @@ pub(crate) async fn initialize_main_glass(window: tauri::WebviewWindow) {
     let pool = &app.state::<crate::infra::data::DbPools>().config;
     let appearance = ConfigStore::get::<AppearanceConfig>(pool).await;
     let enabled = window_glass_enabled(appearance.window_acrylic, appearance.window_opacity);
-    if sync_main_glass(&window, enabled).await {
-        emit_changed(app, "app.appearance");
+    if sync_main_glass(&window, enabled).await
+        && let Err(error) = app.emit_to(
+            window.label(),
+            EventNames::MAIN_WINDOW_GLASS_READY,
+            appearance.window_opacity,
+        )
+    {
+        tracing::warn!(%error, "发送主窗口磨砂就绪通知失败");
     }
 }
 

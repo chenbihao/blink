@@ -101,6 +101,15 @@ impl Positions {
             .copied()
     }
 
+    pub(super) fn place_for_show(&self, window: &WebviewWindow, anchor: Option<(i32, i32)>) -> bool {
+        let changed = self.place(window, anchor, false);
+        if changed {
+            // 跨屏时 WM_DPICHANGED 可能调整尺寸，显示前校正目标屏的边界。
+            self.place(window, anchor, false);
+        }
+        changed
+    }
+
     pub(super) fn place(
         &self,
         window: &WebviewWindow,

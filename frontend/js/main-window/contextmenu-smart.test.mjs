@@ -120,6 +120,7 @@ test('主窗固定保留当前结果，显式查看才请求打开并定位', as
     const menu = h.menus().at(-1);
     const index = menu.findIndex(item => item.label === 'menu.quickPanelPin');
     assert.notEqual(index, -1);
+    assert.equal(menu[index].icon, undefined, '固定项沿用普通菜单项的纯文本布局');
     h.events.get('action')({payload:{menuId:menu[index].menuId, actionId:index}});
     await h.flush();
     assert.deepEqual(h.calls.map(call => call.id), ['pin', 'feedback']);

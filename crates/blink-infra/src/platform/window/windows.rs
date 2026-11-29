@@ -4635,14 +4635,18 @@ fn preplace_screenshot_overlay_for_dpi(app: &AppHandle) {
 /// sticky-manager 预热时注册 prevent_close + hide（show 函数复用路径不注册）。
 ///
 /// chord-ball 悬浮球预热已随划词翻译 chord 移除而删除。
-pub fn preheat_secondary_windows(
+pub fn preheat_secondary_windows<Fut>(
     app: AppHandle,
-    preheat_app_windows: impl FnOnce(&AppHandle) + Send + 'static,
-) {
+    preheat_app_windows: impl FnOnce(AppHandle) -> Fut + Send + 'static,
+)
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     tauri::async_runtime::spawn(async move {
         // 等主窗稳定 + 前端加载完毕，不与启动路径抢资源
         tokio::time::sleep(Duration::from_secs(1)).await;
         tracing::debug!("preheat: 开始预热次级窗口");
+        preheat_app_windows(app.clone()).await;
 
         // --- chord-screenshot（截图 overlay，透明全屏层） ---
         // 0.19：经 get_or_create_window 串行化创建。
@@ -4872,8 +4876,6 @@ pub fn preheat_secondary_windows(
         // --- sticky-spare（便签预热窗口，0.18.3 N+1） ---
         // 后台始终保留一个备用便签窗口，被借用后立即创建新的
         create_sticky_spare(&app);
-
-        preheat_app_windows(&app);
 
         // 0.20.x：延迟暖渲染编辑器窗口（chord-screenshot）。WebView2 的合成表面在窗口
         // 首次真正 show 时才建立，首次使用（pin 编辑 / 首次截图）会"慢半拍"。

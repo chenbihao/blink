@@ -20,13 +20,22 @@ import {applyThemeFromConfigData} from "../shared/theme.js";
 import {applyI18nFromConfigData} from "../i18n/index.js";
 import {createConfigRefresher} from "../shared/config-sync.js";
 
+let glassRevision = 0;
+
+function applyGlassOpacity(opacity) {
+    document.documentElement.style.setProperty("--glass-opacity", opacity);
+}
+
 // 启动、所有模式的 SHOWN 和配置广播共用单飞读取，失效前发出的响应不得回填。
 const configRefresher = createConfigRefresher({
-    read: () => invoke("get_config"),
-    apply: (cfg) => {
+    read: async () => {
+        const revision = glassRevision;
+        return {cfg: await invoke("get_config"), glassRevision: revision};
+    },
+    apply: ({cfg, glassRevision: revision}) => {
         if (!cfg) return;
         applyThemeFromConfigData(cfg);
-        document.documentElement.style.setProperty("--glass-opacity", cfg.main_window_opacity ?? 1);
+        if (revision === glassRevision) applyGlassOpacity(cfg.main_window_opacity ?? 1);
         applyI18nFromConfigData(cfg);
         listNavigation.refreshFromConfigData(cfg);
         results.refreshMaxResultsFromConfigData(cfg);
@@ -38,8 +47,13 @@ const configRefresher = createConfigRefresher({
 
 /** 注册生命周期事件监听。 */
 export function init() {
+    const glassSubscription = listen(EVENTS.MAIN_WINDOW_GLASS_READY, ({payload: opacity}) => {
+        if (!Number.isFinite(opacity)) return;
+        glassRevision++;
+        applyGlassOpacity(opacity);
+    }, {target: "main"}).catch((error) => console.error("主窗口磨砂就绪监听失败", error));
     // 先订阅再首读，覆盖预热后直接唤起剪贴板、以及隐藏期间的设置变更。
-    listen(EVENTS.CONFIG_CHANGED, () => configRefresher.refresh())
+    Promise.all([glassSubscription, listen(EVENTS.CONFIG_CHANGED, () => configRefresher.refresh())])
         .then(() => configRefresher.refresh())
         .catch((error) => console.error("主窗口配置监听失败", error));
     // 捕获输入、选择和滚动的起点，随后到达的 caret 不再移动窗口。

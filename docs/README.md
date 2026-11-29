@@ -65,7 +65,7 @@
 | **0.27** | [0.27-ai-interaction-enhancement.md](./phases/0.27-ai-interaction-enhancement.md) | AI 交互增强（提示词库、编辑器预设、斜杠命令、附件/Vision、文件感知、代理与路由、IME 隔离）；补充 rig 0.45 升级、方言适配与跨 Provider 思考语义 | 🚧 0.27.1–0.27.15 实现完成（13/14/15 自动化回归通过，真实厂商实发/GUI 待手动）；收尾清单见 phase §六 |
 | **0.28** | [0.28-plugin-platform-and-tools.md](./phases/0.28-plugin-platform-and-tools.md) | 官方插件/语言工具与同步、GIF/MP4；截图/录制增强；下载治理、主窗口 AI 交互与供应商同步修复；0.28.29 Alt+Space 菜单误触发治理 | ✅ 0.28.1–0.28.29 全部收口 |
 | **0.29** | [0.29-cloud-stt-and-detail-polish.md](./phases/0.29-cloud-stt-and-detail-polish.md) | 云端 STT 流式识别与回退、截图翻译与 OCR、系统入口排序、混合 DPI、贴图、录制光标、AI 设置与主窗口、右键菜单磨砂 | ✅ 0.29.1–0.29.9 完成 |
-| **0.30** | [0.30-quick-panel.md](./phases/0.30-quick-panel.md) | 快捷面板、网格分组与 Dock、本机绑定、搜索、暂存、可选同步、预热与磨砂 | 🚧 0.30.0–0.30.4 实现完成，Windows 实机与真实 WebDAV 双机验收待补 |
+| **0.30** | [0.30-quick-panel.md](./phases/0.30-quick-panel.md) | 快捷面板、网格分组与 Dock、本机绑定、搜索、暂存、可选同步、预热与磨砂 | 🚧 0.30.0–0.30.4 已实现，自动化与定向验证见 phase §六，剩余 Windows 实机与真实 WebDAV 双机待验 |
 
 > **非版本档案**：[roadmap.md](./roadmap.md)（近期优先、条件候选与远期观察；不预占版本号）；ADR-001（Agent 后端策略）已并入 [spec-architecture §A10](./specs/spec-architecture.md)。
 
@@ -101,7 +101,7 @@
 | 0.27.x | AI 交互增强；0.27.13 rig 0.45 升级、0.27.14 方言接线、0.27.15 跨 Provider 思考语义 | 🚧 0.27.1–0.27.15 已实现并过自动化回归；真实厂商实发、GUI 复验、完整 IME/资源矩阵与文档收尾待做（见 [phase 文档 §六](phases/0.27-ai-interaction-enhancement.md)） |
 | 0.28 | 插件/语言工具、同步与 GIF/MP4；截图/录制增强；下载治理、主窗口 AI 交互与供应商同步修复 | ✅ 0.28.1–0.28.29 完成 |
 | 0.29.x | 云端 STT Realtime WS 与 sensevoice-server 调优，截图和数位笔交互，译文配色与 OCR 过滤，系统入口排序，多屏 DPI、贴图与录制鼠标，AI 供应商与模型编辑，主窗口与右键菜单磨砂 | ✅ 0.29.1–0.29.9 完成（[验收结论与边界](phases/0.29-cloud-stt-and-detail-polish.md#六验收结论与边界)） |
-| 0.30.x | 快捷面板 Chord、独立窗口、系统选择器、分组与 Dock、本机布局、搜索添加与重绑、主窗固定、外部拖入、钉图暂存与便签、WebDAV 布局同步、预热与磨砂 | 🚧 0.30.0–0.30.4 实现完成（[剩余实机验收](phases/0.30-quick-panel.md#六验收)） |
+| 0.30.x | 快捷面板 Chord、独立窗口、系统选择器、分组与 Dock、本机布局、搜索添加与重绑、主窗固定、外部拖入、钉图暂存与便签、WebDAV 布局同步、预热与磨砂 | 🚧 0.30.0–0.30.4 已实现（[已通过项与剩余实机验收](phases/0.30-quick-panel.md#六验收)） |
 | 未立项 | 见 roadmap：subagent / proactivity / 词汇学习（记忆曲线与四六级等词包）/ 多类型 API（生图/TTS）/ 远期向量与 RAG 观察 | 🔮 候选池 |
 
 ---

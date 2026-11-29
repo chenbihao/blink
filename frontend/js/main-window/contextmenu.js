@@ -706,7 +706,7 @@ function itemMenu(li, {selectedText = ""} = {}) {
         && actions.some(action => (action.kind === "open" && lnkPath)
             || (action.kind === "run" && ["open_path", "open_url"].includes(action.runId)))) {
         const result = {name: li.querySelector(".item-name")?.textContent ?? "", source, lnk_path: lnkPath, actions};
-        items.push({label: t("menu.quickPanelPin"), icon: "pin", run: () => pinSearchResult(result)});
+        items.push({label: t("menu.quickPanelPin"), run: () => pinSearchResult(result)});
     }
 
     // P2-#18: edit/pin 已由后端 actions 声明（edit_text_item / pin_text_item），
