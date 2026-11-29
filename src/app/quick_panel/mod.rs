@@ -1,7 +1,10 @@
 pub(crate) mod drop_input;
+pub(crate) mod image_shelf;
 pub(crate) mod pin;
 mod position;
 pub(crate) mod search;
+pub(crate) mod sidebar;
+mod sidebar_store;
 mod store;
 
 use blink_domain::quick_panel::{Edit, Target, display_title, shell_app_path};
@@ -57,6 +60,9 @@ pub(crate) struct Panel {
     geometry_revision: AtomicU64,
     selection_serial: AtomicU64,
     store: Store,
+    sidebar: sidebar_store::SidebarStore,
+    image_shelf: image_shelf::ImageShelf,
+    note_hides: sidebar::NoteHides,
     positions: Positions,
 }
 
@@ -71,6 +77,8 @@ enum ShowIntent {
     Focus {
         id: u32,
     },
+    SidebarImage { id: u64 },
+    SidebarNote { id: String },
     Place {
         target: Target,
         title: String,
@@ -84,6 +92,8 @@ enum ShowPayload {
     Focus {
         id: u32,
     },
+    SidebarImage { id: u64 },
+    SidebarNote { id: String },
     Place {
         selection: Selection,
         duplicate: bool,
@@ -109,6 +119,9 @@ impl Panel {
             geometry_revision: AtomicU64::new(0),
             selection_serial: AtomicU64::new(0),
             store: Store::new(directory.clone()),
+            sidebar: sidebar_store::SidebarStore::new(directory.clone()),
+            image_shelf: image_shelf::ImageShelf::default(),
+            note_hides: sidebar::NoteHides::default(),
             positions: Positions::new(directory.join("windows.json")),
         })
     }
@@ -296,6 +309,8 @@ async fn show(
             }
             let payload = match session.intent.take() {
                 Some(ShowIntent::Focus { id }) => Some(ShowPayload::Focus { id }),
+                Some(ShowIntent::SidebarImage { id }) => Some(ShowPayload::SidebarImage { id }),
+                Some(ShowIntent::SidebarNote { id }) => Some(ShowPayload::SidebarNote { id }),
                 Some(ShowIntent::Place {
                     target,
                     title,

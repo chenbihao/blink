@@ -13,12 +13,30 @@
         <button type="button" id="add"></button>
         <button type="button" id="group"></button>
         <button type="button" id="receive-drop"></button>
+        <button type="button" id="sidebar-toggle" hidden aria-controls="sidebar"></button>
         <button type="button" id="lock"></button>
         <button type="button" id="close"></button>
     </header>
-    <main class="qp-workspace" id="workspace" tabindex="-1">
-        <div class="qp-grid" id="grid"></div>
-    </main>
+    <div class="qp-content">
+        <main class="qp-workspace" id="workspace" tabindex="-1">
+            <div class="qp-grid" id="grid"></div>
+        </main>
+        <aside class="qp-sidebar" id="sidebar">
+            <div class="qp-sidebar-tabs" role="group" id="sidebar-tabs">
+                <button type="button" id="sidebar-images"></button>
+                <button type="button" id="sidebar-notes"></button>
+            </div>
+            <div class="qp-sidebar-scroll" id="sidebar-scroll"></div>
+        </aside>
+        <section class="qp-image-preview" id="image-preview" hidden>
+            <header class="qp-image-header">
+                <strong id="preview-image-title"></strong>
+                <button type="button" id="preview-image-close"></button>
+            </header>
+            <div class="qp-image-frame" id="preview-image-frame" tabindex="0"></div>
+            <footer class="qp-preview-actions" id="preview-image-actions"></footer>
+        </section>
+    </div>
     <div class="qp-feedback" id="feedback" hidden>
         <span id="status" role="status"></span>
         <div id="status-actions"></div>

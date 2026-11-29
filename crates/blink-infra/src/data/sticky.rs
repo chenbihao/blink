@@ -532,21 +532,37 @@ pub async fn update_geometry(
 ///
 /// 返回新的 `updated_at`（P0-1：前端 mutation queue 需要 revision 跟踪）。
 pub async fn set_visible(pool: &SqlitePool, id: &str, visible: bool) -> Result<i64, String> {
+    match set_visible_checked(pool, id, visible, None).await? {
+        StickyWriteOutcome::Applied { updated_at } => Ok(updated_at),
+        _ => Err(format!("便签不存在或已回收: {id}")),
+    }
+}
+
+pub async fn set_visible_checked(
+    pool: &SqlitePool,
+    id: &str,
+    visible: bool,
+    expected_updated_at: Option<i64>,
+) -> Result<StickyWriteOutcome, String> {
     let now = chrono::Utc::now().timestamp();
     let updated_at = sqlx::query_scalar::<_, i64>(
         "UPDATE sticky_notes
          SET visible = ?1,
              updated_at = CASE WHEN updated_at >= ?2 THEN updated_at + 1 ELSE ?2 END
-         WHERE id = ?3 AND trashed = 0
+         WHERE id = ?3 AND trashed = 0 AND (?4 IS NULL OR updated_at = ?4)
          RETURNING updated_at",
     )
     .bind(visible as i64)
     .bind(now)
     .bind(id)
+    .bind(expected_updated_at)
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
-    updated_at.ok_or_else(|| format!("便签不存在或已回收: {id}"))
+    if let Some(updated_at) = updated_at {
+        return Ok(StickyWriteOutcome::Applied { updated_at });
+    }
+    classify_failed_write(pool, id, expected_updated_at).await
 }
 
 /// 将便签移入回收站（软删除）。
@@ -913,6 +929,30 @@ mod tests {
             set_trashed(&pool, "s2", true).await.unwrap(),
             StickyWriteOutcome::Trashed
         );
+    }
+
+    #[tokio::test]
+    async fn hiding_requires_the_saved_content_revision() {
+        let pool = test_pool().await;
+        let note = insert_note(&pool, "hide").await;
+        let StickyWriteOutcome::Applied { updated_at } =
+            update_content(&pool, &note.id, "newer body", Some(note.updated_at)).await.unwrap()
+        else {
+            panic!("expected content update");
+        };
+        assert_eq!(
+            set_visible_checked(&pool, &note.id, false, Some(note.updated_at)).await.unwrap(),
+            StickyWriteOutcome::Conflict { actual_updated_at: updated_at },
+        );
+        assert!(get(&pool, &note.id).await.unwrap().visible);
+        assert!(matches!(
+            set_visible_checked(&pool, &note.id, false, Some(updated_at)).await.unwrap(),
+            StickyWriteOutcome::Applied { .. }
+        ));
+        let hidden = get(&pool, &note.id).await.unwrap();
+        assert!(!hidden.visible);
+        assert!(!hidden.trashed);
+        assert_eq!(hidden.content, "newer body");
     }
 
     #[tokio::test]

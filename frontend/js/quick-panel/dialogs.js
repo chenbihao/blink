@@ -105,6 +105,38 @@ function text(value) {
     body.append(paragraph);
 }
 
+export function confirmPanelAction(title, description, label, run) {
+    setup(title);
+    text(description);
+    confirm(async () => {
+        if (await run()) close();
+    }, label);
+}
+
+export function chooseSidebarNote(notes, run) {
+    setup(tr("addExistingNote"));
+    if (!notes.length) {
+        text(tr("emptyNotes"));
+        return;
+    }
+    const list = document.createElement("div");
+    list.className = "qp-note-picker";
+    for (const note of notes) {
+        const control = action(note.title || tr("notes"), async () => {
+            if (pending) return;
+            pending = true;
+            try {
+                if (await run(note)) close();
+            } finally {
+                pending = false;
+            }
+        }, list);
+        control.classList.add("qp-note-choice");
+    }
+    body.append(list);
+    list.firstElementChild?.focus();
+}
+
 export function placeLabel(layout, place) {
     if (place.kind === "dock") return tr("dockPlace", {index: place.index + 1});
     const area = layout.groups.find(group => group.id === place.group)?.title ?? tr("grid");

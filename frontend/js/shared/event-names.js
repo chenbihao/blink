@@ -113,6 +113,9 @@ export const EVENTS = Object.freeze({
     CONTEXT_MENU_ACTION: 'blink://context-menu-action',
     QUICK_PANEL_OPEN_FAILED: 'blink://quick-panel-open-failed',
     QUICK_PANEL_DROP: 'blink://quick-panel-drop',
+    QUICK_PANEL_SIDEBAR_CHANGED: 'blink://quick-panel-sidebar-changed',
+    QUICK_PANEL_NOTE_HIDE: 'blink://quick-panel-note-hide',
+    PIN_WINDOW_CLOSED: 'blink://pin-window-closed',
     CONTEXT_MENU_CLOSED: 'blink://context-menu-closed',
 
     // ── 音频测试 ──

@@ -18,18 +18,20 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError})
 
     function open(event, keyboard) {
         if (!allowed()) return;
-        const object = event.target.closest("[data-object],[data-resize-group]");
+        const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item]");
         const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup) || null;
+        const shelf = object?.dataset.sidebarItem;
         const current = state();
         const items = itemsFor(id, event);
         if (!items.length) return;
         event.preventDefault();
         close();
         if (id && !keyboard) view.focusObject(id);
+        if (shelf && !keyboard) object.focus({preventScroll: true});
         const token = {
             id: `quick-panel:${current.epoch}:${++serial}`,
             epoch: current.epoch, revision: current.layout?.revision,
-            generation: serial, object: id, items,
+            generation: serial, object: id, shelf, shelfRevision: object?.dataset.sidebarRevision, items,
         };
         menu = token;
         const anchor = keyboard && object ? object.getBoundingClientRect() : null;
@@ -50,7 +52,12 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError})
             const token = menu;
             if (!token || payload?.menuId !== token.id || payload.generation !== token.generation) return;
             menu = null;
-            if (!isCurrent(token.epoch) || token.revision !== state().layout?.revision) return;
+            if (!isCurrent(token.epoch)) return;
+            if (token.shelf) {
+                const current = document.querySelector(`[data-sidebar-item="${CSS.escape(token.shelf)}"]`);
+                if (!current || current.dataset.sidebarRevision !== token.shelfRevision) return;
+                current.focus({preventScroll: true});
+            } else if (token.revision !== state().layout?.revision) return;
             const item = token.items[payload.actionId];
             if (!item) return;
             if (token.object) view.focusObject(token.object);

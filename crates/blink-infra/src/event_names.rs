@@ -19,6 +19,9 @@ impl EventNames {
     pub const SHOWN: &str = "blink://shown";
     pub const QUICK_PANEL_OPEN_FAILED: &str = "blink://quick-panel-open-failed";
     pub const QUICK_PANEL_DROP: &str = "blink://quick-panel-drop";
+    pub const QUICK_PANEL_SIDEBAR_CHANGED: &str = "blink://quick-panel-sidebar-changed";
+    pub const QUICK_PANEL_NOTE_HIDE: &str = "blink://quick-panel-note-hide";
+    pub const PIN_WINDOW_CLOSED: &str = "blink://pin-window-closed";
     pub const HIDDEN: &str = "blink://hidden";
 
     // ── 输入状态 ──

@@ -199,7 +199,8 @@ html, body {
 #ctx-menu.ctx-menu-mini #ctx-translate + .ctx-sep,
 #ctx-menu.ctx-menu-mini #ctx-copy,
 #ctx-menu.ctx-menu-mini #ctx-save-as,
-#ctx-menu.ctx-menu-mini #ctx-save-as + .ctx-sep {
+#ctx-menu.ctx-menu-mini #ctx-stage-image,
+#ctx-menu.ctx-menu-mini #ctx-stage-image + .ctx-sep {
     display: none;
 }
 

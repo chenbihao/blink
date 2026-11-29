@@ -43,6 +43,8 @@ const btnClearTrash = document.getElementById("btn-clear-trash");
 // ── 状态 ──────────────────────────────────────────────
 
 let currentTab = "active";
+let listRequest = 0;
+let focusTrashNote;
 
 // ── 初始化 ────────────────────────────────────────────
 
@@ -59,6 +61,10 @@ async function init() {
 
     // 注册窗口复用回调
     window.__stickyManagerReload = loadList;
+    if (window.__pendingStickyTrashNote) {
+        window.__showStickyTrashNote(window.__pendingStickyTrashNote);
+        delete window.__pendingStickyTrashNote;
+    }
 
     // 窗口显隐由 Rust 侧统一管理（show_sticky_manager_window：新窗
     // visible(true)、复用路径显式 show + eval reload）。init 不得调 win.show()
@@ -88,18 +94,28 @@ function switchTab(tab) {
 // ── 数据加载 ──────────────────────────────────────────
 
 async function loadList() {
+    const request = ++listRequest;
     try {
-        if (currentTab === "active") {
-            const notes = await listStickyNotes();
-            renderList(notes, false);
-        } else {
-            const notes = await listTrashedStickyNotes();
-            renderList(notes, true);
+        const isTrash = currentTab === "trash";
+        const notes = await (isTrash ? listTrashedStickyNotes() : listStickyNotes());
+        if (request !== listRequest) return;
+        renderList(notes, isTrash);
+        if (isTrash && focusTrashNote) {
+            const id = focusTrashNote;
+            focusTrashNote = null;
+            const item = trashListEl.querySelector(`[data-id="${CSS.escape(id)}"]`);
+            item?.scrollIntoView({block: "nearest"});
+            item?.querySelector("button")?.focus({preventScroll: true});
         }
     } catch (e) {
         console.error("[sticky-manager] 加载便签列表失败:", e);
     }
 }
+
+window.__showStickyTrashNote = id => {
+    focusTrashNote = id;
+    switchTab("trash");
+};
 
 function renderList(notes, isTrash) {
     const container = isTrash ? trashListEl : listEl;

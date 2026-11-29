@@ -13,6 +13,7 @@ const CELL: u32 = 56;
 const PADDING: u32 = 24;
 const DEFAULT_GRID: (u32, u32) = (14, 10);
 const MIN_GRID: (u32, u32) = (9, 6);
+const SIDEBAR_COLUMNS: u32 = 3;
 
 pub(super) fn default_size() -> (f64, f64) {
     (
@@ -83,7 +84,7 @@ impl Positions {
             .unwrap_or(Rect {
                 x: 0,
                 y: 0,
-                w: DEFAULT_GRID.0,
+                w: DEFAULT_GRID.0 - SIDEBAR_COLUMNS,
                 h: DEFAULT_GRID.1 - 2,
             })
     }

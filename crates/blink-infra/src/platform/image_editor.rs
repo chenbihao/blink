@@ -27,7 +27,12 @@ pub struct ImageEditorMeta {
     pub height: u32,
 }
 
-static SESSION: RwLock<Option<Arc<Vec<u8>>>> = RwLock::new(None);
+struct Session {
+    png: Arc<Vec<u8>>,
+    pin_version: Option<u64>,
+}
+
+static SESSION: RwLock<Option<Session>> = RwLock::new(None);
 
 /// 查询编辑会话是否活跃（0.20.4 单会话约束）。
 pub fn is_active() -> bool {
@@ -41,6 +46,13 @@ pub fn is_active() -> bool {
 /// - PNG 尺寸 width/height ≤ 16_384
 /// - 解码后 RGBA bytes ≤ 256 MiB
 pub fn begin_session(png_data: Vec<u8>) -> Result<ImageEditorMeta, String> {
+    begin_session_with_pin(png_data, None)
+}
+
+pub fn begin_session_with_pin(
+    png_data: Vec<u8>,
+    pin_version: Option<u64>,
+) -> Result<ImageEditorMeta, String> {
     // 0.20.4：单会话约束——已有活跃会话时拒绝
     if is_active() {
         return Err("AlreadyActive".to_string());
@@ -80,15 +92,30 @@ pub fn begin_session(png_data: Vec<u8>) -> Result<ImageEditorMeta, String> {
         }
     }
 
-    *SESSION
+    let mut session = SESSION
         .write()
-        .map_err(|e| format!("图片编辑 SESSION 写锁失败: {e}"))? = Some(Arc::new(png_data));
+        .map_err(|e| format!("图片编辑 SESSION 写锁失败: {e}"))?;
+    if session.is_some() {
+        return Err("AlreadyActive".to_string());
+    }
+    *session = Some(Session {
+        png: Arc::new(png_data),
+        pin_version,
+    });
     tracing::debug!(width, height, data_len, "用户图片编辑 SESSION 已建立");
     Ok(ImageEditorMeta { width, height })
 }
 
 pub fn session_png() -> Option<Arc<Vec<u8>>> {
-    SESSION.read().ok()?.as_ref().map(Arc::clone)
+    SESSION
+        .read()
+        .ok()?
+        .as_ref()
+        .map(|session| Arc::clone(&session.png))
+}
+
+pub fn source_pin_version() -> Option<u64> {
+    SESSION.read().ok()?.as_ref()?.pin_version
 }
 
 pub fn end_session() {
@@ -112,6 +139,20 @@ mod tests {
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
         0, 0, 0, 31, 21, 196, 137,
     ];
+
+    #[test]
+    fn editor_source_version_is_scoped_to_its_session() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        end_session();
+        begin_session_with_pin(ONE_PIXEL_PNG.to_vec(), Some(41)).unwrap();
+        assert_eq!(source_pin_version(), Some(41));
+        assert!(begin_session_with_pin(ONE_PIXEL_PNG.to_vec(), Some(42)).is_err());
+        assert_eq!(source_pin_version(), Some(41));
+        end_session();
+        begin_session(ONE_PIXEL_PNG.to_vec()).unwrap();
+        assert_eq!(source_pin_version(), None);
+        end_session();
+    }
 
     #[test]
     fn editor_session_is_independent_and_bounded() {

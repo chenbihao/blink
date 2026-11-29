@@ -291,7 +291,7 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Stor
     Ok(())
 }
 
-fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent"))?;

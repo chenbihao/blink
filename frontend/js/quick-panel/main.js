@@ -13,6 +13,7 @@ import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
 import {CELL, gridPlace} from "./layout.js";
 import {attachMenu} from "./menu.js";
+import {createSidebar} from "./sidebar.js";
 import {tr} from "./strings.js";
 import {targetLocation} from "./targets.js";
 import * as view from "./view.js";
@@ -43,6 +44,7 @@ const external = attachExternalDrop({
 });
 let closeMenu = () => false;
 let viewportFrame;
+const sidebar = createSidebar({epoch: () => epoch});
 
 function noteViewport() {
     if (viewportFrame != null) return;
@@ -55,6 +57,7 @@ function noteViewport() {
 function render() {
     view.render(layout, !editable(), failed, opening);
     renderReceive();
+    sidebar.render();
 }
 
 function renderReceive() {
@@ -190,6 +193,9 @@ const item = (key, run, danger = false) => ({label: tr(key), run, danger});
 const reset = () => resetQuickPanelSize(epoch).catch(error => showError(error));
 const lock = () => layout && commit({kind: "lock", locked: !layout.locked});
 function menuItems(id, event) {
+    if (event.target.closest("#sidebar, #image-preview")) {
+        return sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem);
+    }
     if (!layout || recovery) return [];
     const card = layout.cards.find(card => card.id === id);
     const group = layout.groups.find(group => group.id === id);
@@ -252,6 +258,7 @@ function dismiss() {
     external.cancel();
     closeMenu();
     close();
+    sidebar.hide();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     epoch = 0;
     busy = false;
@@ -272,10 +279,13 @@ window.showQuickPanel = async (session, intent) => {
     dismiss();
     epoch = session;
     view.focusObject();
+    const sidebarReady = sidebar.start(session, intent);
     await refresh(session);
     if (!current(session)) return;
     noteViewport();
-    if (intent?.kind === "focus" && layout?.cards.some(card => card.id === intent.id)) {
+    if (intent?.kind === "sidebar_image" || intent?.kind === "sidebar_note") {
+        await sidebarReady;
+    } else if (intent?.kind === "focus" && layout?.cards.some(card => card.id === intent.id)) {
         view.focusObject(intent.id);
     } else if (intent?.kind === "place") {
         if (editable()) dialogs.offerSelection(intent.selection, {duplicate: intent.duplicate});
@@ -336,6 +346,7 @@ document.addEventListener("keydown", event => {
         if (cancelDrag() || external.cancel() || closeMenu()) { event.preventDefault(); return; }
         if (isOpen() || view.overflow.matches(":popover-open")) return;
         event.preventDefault();
+        if (sidebar.escape()) return;
         void hideQuickPanel(epoch).catch(error => showError(error));
         return;
     }
@@ -347,6 +358,7 @@ await Promise.all([
     ensureSpriteLoaded().catch(() => {}),
     appearance(),
     refresh(0),
+    sidebar.listen(),
     listen(EVENTS.QUICK_PANEL_DROP, ({payload}) => {
         if (payload) void external.onPointer(payload);
     }, {target: "quick-panel"}),

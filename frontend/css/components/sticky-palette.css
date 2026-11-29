@@ -1,0 +1,51 @@
+/* ── 颜色色板（§3.11）── */
+/* 每种颜色定义背景和文字色配对 */
+/* P2-5：色板固定色值是便签产品功能色（跨主题固定），不替换为语义 token */
+:is(.sticky-root, .qp-note-card).color-theme {
+    --sticky-bg: var(--surface);
+    --sticky-text: var(--text);
+    --sticky-border: var(--surface-2);
+    --sticky-btn-hover: var(--accent-bg);
+}
+
+:is(.sticky-root, .qp-note-card).color-yellow {
+    --sticky-bg: #fff9c4;
+    --sticky-text: #5d4037;
+    --sticky-border: #fdd835;
+    --sticky-btn-hover: rgba(0, 0, 0, 0.08);
+}
+
+:is(.sticky-root, .qp-note-card).color-pink {
+    --sticky-bg: #fce4ec;
+    --sticky-text: #5d4037;
+    --sticky-border: #f48fb1;
+    --sticky-btn-hover: rgba(0, 0, 0, 0.08);
+}
+
+:is(.sticky-root, .qp-note-card).color-purple {
+    --sticky-bg: #f3e5f5;
+    --sticky-text: #4a148c;
+    --sticky-border: #ce93d8;
+    --sticky-btn-hover: rgba(0, 0, 0, 0.08);
+}
+
+:is(.sticky-root, .qp-note-card).color-blue {
+    --sticky-bg: #e3f2fd;
+    --sticky-text: #0d47a1;
+    --sticky-border: #90caf9;
+    --sticky-btn-hover: rgba(0, 0, 0, 0.08);
+}
+
+:is(.sticky-root, .qp-note-card).color-green {
+    --sticky-bg: #e8f5e9;
+    --sticky-text: #1b5e20;
+    --sticky-border: #a5d6a7;
+    --sticky-btn-hover: rgba(0, 0, 0, 0.08);
+}
+
+:is(.sticky-root, .qp-note-card).color-gray {
+    --sticky-bg: #f5f5f5;
+    --sticky-text: #424242;
+    --sticky-border: #bdbdbd;
+    --sticky-btn-hover: rgba(0, 0, 0, 0.08);
+}

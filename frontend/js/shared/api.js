@@ -951,3 +951,16 @@ export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
 export const showQuickPanelMenu = (width, height, items, panelEpoch, anchor) =>
     invoke("show_context_menu", {width, height, items: JSON.stringify(items), panelEpoch, anchor});
 export const hideQuickPanelMenu = menuId => invoke("hide_context_menu", {menuId});
+export const stageQuickPanelImage = (version, x, y, widthDip) =>
+    invoke("quick_panel_stage_image", {version, x, y, widthDip});
+export const getQuickPanelImage = (epoch, {id, version}, thumbnail) =>
+    invoke("quick_panel_image", {epoch, id, version, thumbnail});
+export const actOnQuickPanelImage = (epoch, {id, version}, action) =>
+    invoke("quick_panel_image_action", {epoch, id, version, action});
+export const quickPanelReceiptReady = () => invoke("quick_panel_receipt_ready");
+export const quickPanelReceiptAction = (version, action) =>
+    invoke("quick_panel_receipt_action", {version, action});
+export const getQuickPanelSidebar = epoch => invoke("quick_panel_sidebar", {epoch});
+export const editQuickPanelSidebar = (epoch, edit) => invoke("quick_panel_sidebar_edit", {epoch, edit});
+export const getQuickPanelNoteCandidates = epoch => invoke("quick_panel_note_candidates", {epoch});
+export const quickPanelDesktopNote = (id, action) => invoke("quick_panel_desktop_note", {id, action});

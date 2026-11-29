@@ -21,6 +21,7 @@ import {
     closeStickyNote,
     getStickyNote,
     openContentEditor,
+    quickPanelDesktopNote,
     setStickyAlwaysOnTop,
     setStickyVisible,
     showStickyManager,
@@ -30,6 +31,7 @@ import {
     updateStickyGeometry,
 } from "../shared/api.js";
 import {createSwatchRow} from "./palette.js";
+import {tr as panelText} from "../quick-panel/strings.js";
 
 // ── 状态 ──────────────────────────────────────────────
 
@@ -1072,6 +1074,58 @@ function bindContextMenu() {
             hideContextMenu();
         }
     });
+    void listen(EVENTS.QUICK_PANEL_NOTE_HIDE, ({payload}) => {
+        if (payload?.id === stickyId) void stashInQuickPanel(payload.id, payload.request);
+    }, {target: getCurrentWindow()?.label});
+}
+
+let panelHideBusy = false;
+
+async function stashInQuickPanel(id, request = null) {
+    if (panelHideBusy || id !== stickyId) {
+        if (request !== null) {
+            await quickPanelDesktopNote(id, {kind: "hide_reply", request, revision: null}).catch(() => {});
+        }
+        return;
+    }
+    panelHideBusy = true;
+    const generation = stickyGeneration;
+    const surface = tiptapEditor?.view.dom ?? textareaEl;
+    if (surface) surface.inert = true;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    try {
+        await enqueueMutation(async gen => {
+            if (gen !== stickyGeneration || id !== stickyId) return;
+            let revision = null;
+            try {
+                const note = await getStickyNote(id);
+                if (gen !== stickyGeneration || !note || note.trashed) throw new Error("note_save_failed");
+                const content = getContent();
+                revision = editorLeaseActive || note.content === content
+                    ? note.updatedAt
+                    : await updateStickyContent(id, content, stickyUpdatedAt);
+                if (gen !== stickyGeneration) return;
+                applyRevision(revision);
+                syncWindowTitle(content);
+            } catch {
+                if (request !== null) {
+                    await quickPanelDesktopNote(id, {kind: "hide_reply", request, revision: null}).catch(() => {});
+                }
+                throw new Error("note_save_failed");
+            }
+            const action = request === null ? {kind: "stash", revision} : {kind: "hide_reply", request, revision};
+            const result = await quickPanelDesktopNote(id, action);
+            if (gen === stickyGeneration) applyRevision(result.revision);
+        });
+    } catch (error) {
+        if (generation !== stickyGeneration) return;
+        const code = normalizeError(error).message;
+        showError(panelText(code === "note_save_failed" ? "noteSaveFailed" : "noteHideFailed"));
+    } finally {
+        panelHideBusy = false;
+        if (surface) surface.inert = false;
+    }
 }
 
 function showContextMenu(x, y) {
@@ -1142,6 +1196,42 @@ function showContextMenu(x, y) {
         }
     });
     menu.appendChild(itemManager);
+
+    const noteId = stickyId;
+    const fixed = document.createElement("button");
+    fixed.className = "ctx-item";
+    fixed.textContent = panelText("fixNote");
+    fixed.disabled = !noteId;
+    let pinned = false;
+    if (noteId) {
+        void quickPanelDesktopNote(noteId, {kind: "status"}).then(status => {
+            if (!menu.isConnected || noteId !== stickyId) return;
+            pinned = status.fixed;
+            fixed.textContent = pinned
+                ? `${panelText("fixedNote")} · ${panelText("viewInPanel")}`
+                : panelText("fixNote");
+        }).catch(() => {});
+    }
+    fixed.addEventListener("click", async () => {
+        hideContextMenu();
+        if (noteId !== stickyId) return;
+        try {
+            await quickPanelDesktopNote(noteId, {kind: pinned ? "locate" : "fix"});
+        } catch {
+            if (noteId === stickyId) showError(panelText("noteFixFailed"));
+        }
+    });
+    menu.appendChild(fixed);
+
+    const stash = document.createElement("button");
+    stash.className = "ctx-item";
+    stash.textContent = panelText("stashNote");
+    stash.disabled = !noteId || panelHideBusy;
+    stash.addEventListener("click", () => {
+        hideContextMenu();
+        void stashInQuickPanel(noteId);
+    });
+    menu.appendChild(stash);
 
     // 隐藏
     const itemHide = document.createElement("button");
