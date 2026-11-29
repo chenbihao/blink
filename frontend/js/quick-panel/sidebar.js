@@ -14,7 +14,7 @@ import {tr} from "./strings.js";
 const aside = byId("sidebar");
 const list = byId("sidebar-scroll");
 const toggle = byId("sidebar-toggle");
-const narrow = matchMedia("(max-width: 583.98px)");
+const narrow = matchMedia("(width < 672px)");
 const tabs = {images: byId("sidebar-images"), notes: byId("sidebar-notes")};
 const sidebarEvents = [
     EVENTS.QUICK_PANEL_SIDEBAR_CHANGED, EVENTS.PIN_WINDOW_CLOSED,

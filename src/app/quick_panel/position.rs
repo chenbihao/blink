@@ -3,16 +3,18 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 use tauri::{Monitor, WebviewWindow};
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
-        GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER,
+        SetWindowPos,
     },
 };
 
-const CELL: u32 = 56;
-const PADDING: u32 = 24;
-const DEFAULT_GRID: (u32, u32) = (14, 10);
-const MIN_GRID: (u32, u32) = (9, 6);
+// Keep in step with the panel CSS and layout.js. Saved positions count cells.
+const CELL: u32 = 64;
+const PADDING: u32 = 32;
+const DEFAULT_GRID: (u32, u32) = (13, 9);
+const MIN_GRID: (u32, u32) = (8, 5);
 const SIDEBAR_COLUMNS: u32 = 3;
 
 pub(super) fn default_size() -> (f64, f64) {
@@ -99,13 +101,18 @@ impl Positions {
             .copied()
     }
 
-    pub(super) fn place(&self, window: &WebviewWindow, anchor: Option<(i32, i32)>, reset: bool) {
+    pub(super) fn place(
+        &self,
+        window: &WebviewWindow,
+        anchor: Option<(i32, i32)>,
+        reset: bool,
+    ) -> bool {
         let Some(screen) = anchor
             .and_then(|(x, y)| window.monitor_from_point(x.into(), y.into()).ok().flatten())
             .or_else(|| window.current_monitor().ok().flatten())
             .or_else(|| window.primary_monitor().ok().flatten())
         else {
-            return;
+            return false;
         };
         let saved = self.get(&screen);
         let (columns, rows) = if reset {
@@ -129,7 +136,7 @@ impl Positions {
                 )
             },
         );
-        place(window, &screen, x, y, w, h);
+        place(window, &screen, x, y, w, h)
     }
 
     /// Snap the current physical bounds on the UI thread. Persist the result separately.
@@ -230,24 +237,39 @@ fn clamp(screen: &Monitor, x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
     )
 }
 
-fn place(window: &WebviewWindow, screen: &Monitor, x: i32, y: i32, w: u32, h: u32) {
+fn place(window: &WebviewWindow, screen: &Monitor, x: i32, y: i32, w: u32, h: u32) -> bool {
     let (x, y) = clamp(screen, x, y, w, h);
-    if let Ok(hwnd) = window.hwnd() {
-        let result = unsafe {
-            SetWindowPos(
-                HWND(hwnd.0 as _),
-                None,
-                x,
-                y,
-                w as i32,
-                h as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        };
-        if let Err(error) = result {
-            tracing::debug!(%error, "quick panel placement failed");
-        }
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = HWND(hwnd.0 as _);
+    let mut current = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut current) }.is_ok()
+        && (
+            current.left,
+            current.top,
+            current.right - current.left,
+            current.bottom - current.top,
+        ) == (x, y, w as i32, h as i32)
+    {
+        return false;
     }
+    let result = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w as i32,
+            h as i32,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "quick panel placement failed");
+        return false;
+    }
+    true
 }
 
 pub(super) fn is_dragging_window(window: &WebviewWindow) -> bool {

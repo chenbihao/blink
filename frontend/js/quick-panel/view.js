@@ -10,6 +10,8 @@ export const grid = byId("grid");
 export const dock = byId("dock");
 export const overflow = byId("overflow");
 export const more = byId("more");
+export const options = byId("options");
+export const optionsButton = byId("options-button");
 const add = byId("add");
 const toolbarGroup = byId("group");
 const lock = byId("lock");
@@ -96,12 +98,14 @@ export function render(layout, locked, failed, opening) {
     renderedLayout = layout;
     const restore = visibleObjects().includes(document.activeElement)
         ? Number(document.activeElement.dataset.object) : null;
-    byId("title").textContent = tr("title");
+    byId("title-text").textContent = tr("title");
     byId("title").title = tr("title");
     button(tr("add"), "plus", true, add).classList.add("qp-primary");
     button(tr("newGroup"), "folder", true, toolbarGroup);
-    button(tr(locked ? "unlock" : "lock"), locked ? "shield" : "lock", false, lock);
-    lock.setAttribute("aria-pressed", String(!!layout?.locked));
+    button(tr(layout?.locked ? "unlock" : "lock"), layout?.locked ? "shield" : "lock", true, lock);
+    button(tr(layout?.locked ? "optionsLocked" : "options"), layout?.locked ? "lock" : "ellipsis", false, optionsButton);
+    optionsButton.toggleAttribute("data-locked", !!layout?.locked);
+    optionsButton.disabled = !layout;
     workspace.toggleAttribute("data-locked", locked);
     button(tr("close"), "x", false, byId("close"));
     button(tr("more"), "ellipsis", false, more);
@@ -117,7 +121,7 @@ export function render(layout, locked, failed, opening) {
         for (const group of layout.groups) {
             const frame = position(document.createElement("section"), group.rect);
             frame.classList.add("qp-group");
-            const header = button(group.title, "folder");
+            const header = button(group.title, null);
             header.dataset.object = group.id;
             header.dataset.group = group.id;
             header.className = "qp-group-heading";
@@ -159,8 +163,9 @@ function cardButton(card, layout, failed, opening) {
     control.draggable = false;
     control.title = statusText ? card.title + " · " + statusText : card.title;
     if (opening.has(card.id)) control.setAttribute("aria-busy", "true");
+    const kind = target?.kind ?? shared?.shared.kind;
     const fallback = renderIcon({application: "app-window", shell_application: "app-window",
-        directory: "folder", file: "file-text", web: "globe"}[target?.kind ?? shared?.shared.kind] ?? "file-text");
+        directory: "folder", file: "file-text", web: "globe"}[kind] ?? "file-text");
     fallback.classList.add("qp-card-icon");
     const img = new Image();
     img.alt = "";
@@ -168,11 +173,12 @@ function cardButton(card, layout, failed, opening) {
     img.draggable = false;
     const artwork = document.createElement("span");
     artwork.className = "qp-card-art";
+    if (kind) artwork.dataset.kind = kind;
     img.onload = () => { artwork.dataset.loaded = ""; };
     img.onerror = () => img.remove();
     artwork.append(fallback);
     if (target && target.kind !== "web") {
-        img.src = iconUrl(targetLocation(target));
+        img.src = iconUrl(targetLocation(target)) + "?size=64";
         artwork.append(img);
     }
     const name = document.createElement("span");
@@ -203,8 +209,14 @@ export function renderDock(layout, failed, opening) {
         const slot = document.createElement("div");
         slot.className = "qp-dock-slot";
         slot.dataset.index = card.place.index;
-        slot.append(cardButton(card, layout, failed, opening));
-        (card.place.index < capacity ? dock : overflow).append(slot);
+        const area = card.place.index < capacity ? dock : overflow;
+        const control = cardButton(card, layout, failed, opening);
+        if (area === dock) {
+            control.dataset.dockLabel = control.title;
+            control.removeAttribute("title");
+        }
+        slot.append(control);
+        area.append(slot);
     }
     more.hidden = !overflow.childElementCount;
     if (more.hidden && overflow.matches(":popover-open")) overflow.hidePopover();
@@ -241,7 +253,7 @@ export function focusObject(id = lastFocus) {
         node.focus({preventScroll: true});
         node.scrollIntoView({block: "nearest", inline: "nearest"});
     } else {
-        (add.disabled ? (lock.disabled ? byId("close") : lock) : add).focus({preventScroll: true});
+        (add.disabled ? (optionsButton.disabled ? byId("close") : optionsButton) : add).focus({preventScroll: true});
     }
 }
 

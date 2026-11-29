@@ -95,6 +95,7 @@ fn main() {
             // path 段形如 "/C%3A%5C..."，去掉前导 '/' 后做 percent-decode 还原真实路径。
             let raw = request.uri().path().trim_start_matches('/').to_string();
             let path = percent_decode(&raw);
+            let large_icon = request.uri().query() == Some("size=64");
             // tracing::debug!(%path, "blink-icon: 收到图标请求");
             tauri::async_runtime::spawn(async move {
                 let path_for_log = path.clone();
@@ -112,6 +113,8 @@ fn main() {
                             .and_then(crate::infra::platform::icon::get_stock_icon_png)
                     } else if let Some(browser) = path.strip_prefix("browser:") {
                         crate::infra::platform::icon::get_browser_icon_png(browser)
+                    } else if large_icon {
+                        crate::infra::platform::icon::get_quick_panel_icon_png(&path)
                     } else {
                         crate::infra::platform::icon::get_icon_png(&path)
                             .or_else(|| crate::infra::platform::icon::get_stock_icon_png(SIID_APPLICATION))
@@ -125,6 +128,10 @@ fn main() {
                         .status(200)
                         .header("Content-Type", "image/png")
                         .body(bytes)
+                        .unwrap(),
+                    None if large_icon => tauri::http::Response::builder()
+                        .status(204)
+                        .body(Vec::new())
                         .unwrap(),
                     None => {
                         tracing::debug!(path = %path_for_log, "blink-icon: 兜底图标也未取到，返回 404");
@@ -749,7 +756,13 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     #[cfg(windows)]
     {
         tracing::info!("startup: creating main window");
-        infra::platform::window::create_main_window(app.handle(), app_config.window_opacity)?;
+        infra::platform::window::create_main_window(
+            app.handle(),
+            app::setting_service::main_window_opacity(
+                app_config.window_acrylic,
+                app_config.window_opacity,
+            ),
+        )?;
     }
 
     app.manage(StartupUi {
@@ -812,12 +825,6 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
             let hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
             infra::platform::window::install_sysmenu_blocker(hwnd);
             infra::platform::window::enable_rounded_corners(hwnd);
-            if app::setting_service::window_glass_enabled(
-                app_config.window_acrylic,
-                app_config.window_opacity,
-            ) {
-                infra::platform::window::set_main_glass(hwnd, true);
-            }
         }
         w.on_window_event(move |event| {
             match event {
@@ -829,6 +836,12 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
                 _ => {}
             }
         });
+        if app::setting_service::window_glass_enabled(
+            app_config.window_acrylic,
+            app_config.window_opacity,
+        ) {
+            tauri::async_runtime::spawn(app::setting_service::initialize_main_glass(w));
+        }
     }
 
     // 0.26.20 更新提醒状态：启动一次 DB 读，managed cell 供唤起路径盖章
@@ -1599,7 +1612,7 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     }
 
     // 后台预热次级窗口（1s 延迟，不阻塞启动；WebView2 冷启动 300~400ms → 预热后 show <50ms）
-    infra::platform::window::preheat_secondary_windows(app.handle().clone());
+    infra::platform::window::preheat_secondary_windows(app.handle().clone(), app::quick_panel::preheat);
 
     // 0.25.20：清扫脚本解释器孤儿 staging（上次安装中断的残留；
     // 独立线程，不阻塞主链路）

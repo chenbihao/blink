@@ -1,4 +1,4 @@
-export const CELL = 56;
+export const CELL = 64;
 export const SINGLE = {w: 1, h: 1};
 export const MAX_COLUMNS = 128;
 export const MAX_ROWS = 512;

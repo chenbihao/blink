@@ -16,7 +16,10 @@ mod main_placement;
 mod main_glass;
 
 #[cfg(target_os = "windows")]
-pub use main_glass::{release_main_glass, resize_main_glass, set_main_glass, shutdown_main_glass};
+pub use main_glass::{
+    prepare_window_glass, release_main_glass, release_quick_panel_glass, resize_main_glass,
+    resize_quick_panel_glass, shutdown_main_glass,
+};
 
 #[cfg(target_os = "windows")]
 pub use main_placement::{

@@ -22,8 +22,8 @@ let epoch = 0;
 let layout = null;
 let recovery = null;
 let busy = false;
-let receiving = false;
-let settingReceive = false;
+let onTop = false;
+let settingOnTop = false;
 let appearanceRevision = 0;
 const failed = new Set();
 const opening = new Set();
@@ -56,14 +56,15 @@ function noteViewport() {
 
 function render() {
     view.render(layout, !editable(), failed, opening);
-    renderReceive();
+    renderOnTop();
     sidebar.render();
 }
 
-function renderReceive() {
-    const button = view.button(tr("receiveDrop"), "download", true, view.byId("receive-drop"));
-    button.setAttribute("aria-pressed", String(receiving));
-    button.disabled = settingReceive || (!receiving && !editable());
+function renderOnTop() {
+    const button = view.button(tr("keepOnTop"), "pin", true, view.byId("keep-on-top"));
+    button.setAttribute("aria-pressed", String(onTop));
+    button.disabled = settingOnTop || (!onTop && !editable());
+    view.optionsButton.toggleAttribute("data-on-top", onTop);
 }
 
 async function appearance() {
@@ -100,6 +101,7 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
             cancelDrag();
             external.cancel();
             closeMenu();
+            view.options.hidePopover();
             close();
             failed.clear();
         }
@@ -137,7 +139,7 @@ async function commitLayout(apply, edit, {focus = null, onCollision} = {}) {
         render();
         const object = result.focus ?? focus;
         if (object) view.focusObject(object);
-        else if (edit.kind === "lock") view.byId("lock").focus();
+        else if (edit.kind === "lock") view.optionsButton.focus({preventScroll: true});
         else if (edit.kind === "remove" || edit.kind === "dissolve") view.focusObject(null);
         if (edit.kind === "remove") {
             view.feedback(tr("removed"), [[tr("undo"), undo]]);
@@ -295,12 +297,14 @@ function dismiss() {
     cancelDrag();
     external.cancel();
     closeMenu();
+    view.options.hidePopover();
     close();
     sidebar.hide();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     epoch = 0;
     busy = false;
-    receiving = settingReceive = false;
+    onTop = settingOnTop = false;
+    renderOnTop();
     opening.clear();
     view.feedback("");
 }
@@ -333,26 +337,35 @@ window.showQuickPanel = async (session, intent) => {
     }
 };
 
-view.byId("add").addEventListener("click", () => dialogs.pickTarget());
-view.byId("receive-drop").addEventListener("click", async () => {
-    if (!epoch || settingReceive) return;
+async function toggleOnTop() {
+    if (!epoch || settingOnTop) return;
     const request = epoch;
-    settingReceive = true;
-    renderReceive();
+    const next = !onTop;
+    settingOnTop = true;
+    renderOnTop();
     try {
-        await receiveQuickPanelDrop(request, !receiving);
-        if (current(request)) receiving = !receiving;
+        await receiveQuickPanelDrop(request, next);
+        if (current(request)) onTop = next;
     } catch (error) {
-        if (current(request)) showError(error, "dropReceiveFailed");
+        if (current(request)) showError(error, "keepOnTopFailed");
     } finally {
         if (current(request)) {
-            settingReceive = false;
-            renderReceive();
+            settingOnTop = false;
+            renderOnTop();
         }
     }
+}
+
+view.byId("add").addEventListener("click", () => dialogs.pickTarget());
+view.options.addEventListener("click", event => {
+    const action = event.target.closest("button")?.id;
+    if (!action) return;
+    view.options.hidePopover();
+    view.optionsButton.focus({preventScroll: true});
+    if (action === "group") dialogs.groupRect(null, "create");
+    else if (action === "lock") void lock();
+    else if (action === "keep-on-top") void toggleOnTop();
 });
-view.byId("group").addEventListener("click", () => dialogs.groupRect(null, "create"));
-view.byId("lock").addEventListener("click", lock);
 view.byId("close").addEventListener("click", () => hideQuickPanel(epoch).catch(error => showError(error)));
 view.byId("dismiss-status").addEventListener("click", () => view.feedback(""));
 view.workspace.addEventListener("scroll", () => {
@@ -382,7 +395,7 @@ document.addEventListener("keydown", event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
         if (cancelDrag() || external.cancel() || closeMenu()) { event.preventDefault(); return; }
-        if (isOpen() || view.overflow.matches(":popover-open")) return;
+        if (isOpen() || view.options.matches(":popover-open") || view.overflow.matches(":popover-open")) return;
         event.preventDefault();
         if (sidebar.escape()) return;
         void hideQuickPanel(epoch).catch(error => showError(error));
@@ -404,7 +417,7 @@ await Promise.all([
         if (epoch) void refresh(epoch, false, true);
     }, {target: "quick-panel"}),
     listen(EVENTS.CONFIG_CHANGED, ({payload}) => {
-        if (["language", "theme", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();
+        if (["language", "theme", "app.appearance", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();
     }),
     attachMenu({
         state, itemsFor: menuItems, isCurrent: current, onError: showError,

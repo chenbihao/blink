@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="qp-document">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9,12 +9,17 @@
 <body>
 <div class="qp-window">
     <header class="qp-toolbar" data-tauri-drag-region aria-label="Quick Panel">
-        <div class="qp-title" data-tauri-drag-region id="title"></div>
+        <div class="qp-title" data-tauri-drag-region id="title">
+            <span id="title-text"></span>
+        </div>
         <button type="button" id="add"></button>
-        <button type="button" id="group"></button>
-        <button type="button" id="receive-drop"></button>
         <button type="button" id="sidebar-toggle" hidden aria-controls="sidebar"></button>
-        <button type="button" id="lock"></button>
+        <button type="button" id="options-button" popovertarget="options"></button>
+        <div class="qp-options" id="options" popover="auto">
+            <button type="button" id="group"></button>
+            <button type="button" id="lock"></button>
+            <button type="button" id="keep-on-top"></button>
+        </div>
         <button type="button" id="close"></button>
     </header>
     <div class="qp-content">

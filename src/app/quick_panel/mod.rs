@@ -58,6 +58,7 @@ struct Session {
 pub(crate) struct Panel {
     session: Mutex<Session>,
     ready: AtomicBool,
+    show_lock: tokio::sync::Mutex<()>,
     geometry_revision: AtomicU64,
     selection_serial: AtomicU64,
     store: Arc<Store>,
@@ -118,6 +119,7 @@ impl Panel {
                 external: drop_input::PendingDrop::default(),
             }),
             ready: AtomicBool::new(false),
+            show_lock: tokio::sync::Mutex::new(()),
             geometry_revision: AtomicU64::new(0),
             selection_serial: AtomicU64::new(0),
             store: Arc::new(Store::new(directory.clone())),
@@ -251,7 +253,7 @@ async fn show(
     .await?;
     on_ui(app, move |app| {
         if panel(app).current(epoch) {
-            create(app)?;
+            get_or_create(app)?;
         }
         Ok(())
     })
@@ -266,6 +268,25 @@ async fn show(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let show_guard = state.show_lock.lock().await;
+    let moved = on_ui(app, move |app| {
+        let state = panel(app);
+        if !state.current(epoch) {
+            return Ok(None);
+        }
+        let window = app.get_webview_window(LABEL).ok_or("window_missing")?;
+        if window.is_visible().unwrap_or(false) {
+            return Ok(None);
+        }
+        let changed = state.positions.place(&window, anchor, false);
+        // 跨屏时 WM_DPICHANGED 可先调整尺寸，显示前再确认目标屏的实际边界。
+        let corrected = state.positions.place(&window, anchor, false);
+        Ok((changed || corrected).then_some(window))
+    })
+    .await?;
+    if let Some(window) = moved {
+        crate::app::setting_service::initialize_quick_panel_glass(&window).await;
+    }
     on_ui(app, move |app| {
         let state = panel(app);
         let mut session = state.session.lock().unwrap();
@@ -274,9 +295,7 @@ async fn show(
         }
         let window = app.get_webview_window(LABEL).ok_or("window_missing")?;
         if !window.is_visible().unwrap_or(false) {
-            state.positions.place(&window, anchor, false);
             window.show().map_err(|e| e.to_string())?;
-            state.positions.place(&window, anchor, false);
         }
         if let Err(error) = window.set_always_on_top(false) {
             tracing::warn!(epoch, %error, "quick panel failed to reset temporary foreground");
@@ -288,6 +307,7 @@ async fn show(
         window.set_focus().map_err(|e| e.to_string())
     })
     .await?;
+    drop(show_guard);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
     loop {
         if !state.current(epoch) {
@@ -346,10 +366,24 @@ async fn show(
     }
 }
 
-fn create(app: &AppHandle) -> Result<(), String> {
-    if app.get_webview_window(LABEL).is_some() {
-        return Ok(());
+pub(crate) fn preheat(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if !crate::infra::platform::window::is_app_exiting()
+            && let Err(error) = get_or_create(&handle)
+        {
+            tracing::warn!(%error, "preheat: quick-panel failed");
+        }
+    }) {
+        tracing::warn!(%error, "preheat: quick-panel could not be scheduled");
     }
+}
+
+fn get_or_create(app: &AppHandle) -> Result<(), String> {
+    crate::infra::platform::window::get_or_create_window(app, LABEL, || build(app)).map(|_| ())
+}
+
+fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     panel(app).ready.store(false, Ordering::Release);
     let (width, height) = position::default_size();
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("quick-panel.html".into()))
@@ -357,12 +391,12 @@ fn create(app: &AppHandle) -> Result<(), String> {
         .inner_size(width, height)
         .min_inner_size(280.0, 200.0)
         .decorations(false)
+        .transparent(true)
         .shadow(false)
-        .background_color(tauri::window::Color(30, 30, 46, 255))
+        .focused(false)
         .visible(false)
         .drag_and_drop(false)
-        .build()
-        .map_err(|error| error.to_string())?;
+        .build()?;
     if let Ok(hwnd) = window.hwnd() {
         crate::infra::platform::window::enable_rounded_corners(windows::Win32::Foundation::HWND(
             hwnd.0 as _,
@@ -371,17 +405,57 @@ fn create(app: &AppHandle) -> Result<(), String> {
     drop_input::install(&window);
     let app = app.clone();
     window.on_window_event(move |event| match event {
-        WindowEvent::Destroyed => drop_input::uninstall(),
+        WindowEvent::Destroyed => {
+            crate::infra::platform::window::release_quick_panel_glass();
+            drop_input::uninstall();
+        }
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             let _ = hide_now(&app, None);
         }
-        WindowEvent::Moved(_)
-        | WindowEvent::Resized(_)
-        | WindowEvent::ScaleFactorChanged { .. } => schedule_geometry(&app),
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            crate::infra::platform::window::resize_quick_panel_glass();
+            schedule_geometry(&app);
+        }
+        WindowEvent::Moved(_) => schedule_geometry(&app),
         _ => {}
     });
-    Ok(())
+    Ok(window)
+}
+
+pub(crate) async fn apply_glass(window: &WebviewWindow, opacity: f64) {
+    let active = crate::infra::platform::window::prepare_window_glass(window, opacity < 1.0)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "quick panel glass did not commit");
+            false
+        });
+    if let Err(error) = apply_glass_style(window, if active { opacity } else { 1.0 }, active).await {
+        tracing::warn!(%error, "quick panel glass style was not acknowledged");
+    }
+}
+
+async fn apply_glass_style(window: &WebviewWindow, opacity: f64, active: bool) -> Result<(), String> {
+    let (applied, mut acknowledgment) = tokio::sync::mpsc::channel(1);
+    window
+        .eval_with_callback(
+            format!(
+                "(() => {{
+                    const root = document.documentElement;
+                    root.style.setProperty('--glass-opacity', {opacity});
+                    root.toggleAttribute('data-glass-active', {active});
+                    return true;
+                }})()"
+            ),
+            move |result| {
+                let _ = applied.try_send(result == "true");
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    match tokio::time::timeout(Duration::from_millis(200), acknowledgment.recv()).await {
+        Ok(Some(true)) => Ok(()),
+        _ => Err("glass_style_not_applied".into()),
+    }
 }
 
 fn schedule_geometry(app: &AppHandle) {
@@ -493,8 +567,10 @@ pub async fn quick_panel_show(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn quick_panel_ready(window: WebviewWindow) -> Result<(), String> {
-    require_panel(&window)?.ready.store(true, Ordering::Release);
+pub async fn quick_panel_ready(window: WebviewWindow) -> Result<(), String> {
+    let state = require_panel(&window)?;
+    crate::app::setting_service::initialize_quick_panel_glass(&window).await;
+    state.ready.store(true, Ordering::Release);
     Ok(())
 }
 

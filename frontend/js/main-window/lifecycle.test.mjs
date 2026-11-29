@@ -96,18 +96,18 @@ function setup(startupOpacity) {
     assert.equal(h.reads.length, 1, '先订阅配置广播，再做启动读取');
     h.emit('SHOWN', {revision: 1, clipboard: true});
     h.emit('CONFIG_CHANGED', {key: 'app.search'});
-    h.reads[0].resolve({wheel_mode: 'page', window_opacity: 0.2, window_acrylic: true});
+    h.reads[0].resolve({wheel_mode: 'page', main_window_opacity: 0.2});
     await flush();
     assert.deepEqual(h.calls.configs, [], '配置广播前的旧读取不能覆盖新设置');
     assert.equal(h.styles.get('--glass-opacity'), 0.55, '最新 IPC 返回前保留首帧透明度');
     assert.equal(h.reads.length, 2, '并发失效合并为一次最新读取');
-    h.reads[1].resolve({wheel_mode: 'step', window_opacity: 0.7, window_acrylic: true});
+    h.reads[1].resolve({wheel_mode: 'step', main_window_opacity: 0.7});
     await flush();
     assert.deepEqual(h.calls.configs, ['step'], '剪贴板 SHOWN 也刷新配置');
     assert.equal(h.styles.get('--glass-opacity'), 0.7);
     h.emit('CONFIG_CHANGED', {key: 'app.search'});
     await flush();
-    h.reads[2].resolve({wheel_mode: 'page', window_opacity: 1, window_acrylic: true});
+    h.reads[2].resolve({wheel_mode: 'page', main_window_opacity: 1});
     await flush();
     assert.deepEqual(h.calls.configs, ['step', 'page'], '可见会话无需重开即响应配置');
     assert.equal(h.styles.get('--glass-opacity'), 1);
@@ -115,18 +115,25 @@ function setup(startupOpacity) {
     h.emit('HIDDEN', {revision: 2});
     h.emit('CONFIG_CHANGED', {key: 'app.search'});
     await flush();
-    h.reads[3].resolve({wheel_mode: 'step', window_opacity: 0.65, window_acrylic: false});
+    h.reads[3].resolve({wheel_mode: 'step', main_window_opacity: 0.65});
     await flush();
     assert.equal(h.calls.configs.at(-1), 'step', '隐藏期间配置仍同步');
     assert.equal(h.styles.get('--glass-opacity'), 0.65);
+}
 
-    for (const enabled of [true, false]) {
-        h.emit('CONFIG_CHANGED', {key: 'app.appearance'});
-        await flush();
-        h.reads.at(-1).resolve({window_opacity: 0.65, window_acrylic: enabled});
-        await flush();
-        assert.equal(h.styles.get('--glass-opacity'), 0.65, '切换磨砂质感不改变窗口透明度');
-    }
+{
+    const h = setup(1);
+    h.emit('SHOWN', {revision: 1, clipboard: false});
+    await flush();
+    h.reads.at(-1).resolve({window_opacity: 0.25, window_acrylic: true, main_window_opacity: 1});
+    await flush();
+    assert.equal(h.styles.get('--glass-opacity'), 1, '等待原生合成时使用实色底');
+    assert.equal(h.calls.focus, 1, '等待合成期间仍可立即聚焦');
+    h.emit('CONFIG_CHANGED', {key: 'app.appearance'});
+    await flush();
+    h.reads.at(-1).resolve({window_opacity: 0.25, window_acrylic: true, main_window_opacity: 0.25});
+    await flush();
+    assert.equal(h.styles.get('--glass-opacity'), 0.25, '原生合成就绪后使用设定的半透明度');
 }
 
 console.log('main-window lifecycle snapshots, revisions and live configuration passed');

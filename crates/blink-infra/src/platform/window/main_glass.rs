@@ -9,7 +9,7 @@ use windows::UI::Composition::{
     CompositionRoundedRectangleGeometry, Compositor, Desktop::DesktopWindowTarget, SpriteVisual,
 };
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
@@ -39,6 +39,8 @@ enum Surface {
     Main,
     /// `.context-menu`，`--radius-md`
     ContextMenu,
+    /// `.qp-window`，`--radius-lg`
+    QuickPanel,
 }
 
 impl Surface {
@@ -46,6 +48,7 @@ impl Surface {
         match self {
             Self::Main => 8.0,
             Self::ContextMenu => 10.0,
+            Self::QuickPanel => 16.0,
         }
     }
 }
@@ -101,7 +104,7 @@ impl Glass {
             Surface::Main => CONTENT_HEIGHT.get().map_or(rect.bottom, |height| {
                 rect.bottom.min(dpi::logical_to_physical(height, dpi))
             }),
-            Surface::ContextMenu => rect.bottom,
+            Surface::ContextMenu | Surface::QuickPanel => rect.bottom,
         };
         self.corners.SetSize(Vector2 {
             X: rect.right as f32,
@@ -136,6 +139,10 @@ pub fn release_main_glass() {
 /// 右键菜单窗口销毁时释放它的合成目标；窗口通常只隐藏复用，不会被调用。
 pub fn release_context_menu_glass() {
     release_glass(Surface::ContextMenu);
+}
+
+pub fn release_quick_panel_glass() {
+    release_glass(Surface::QuickPanel);
 }
 
 fn release_glass(surface: Surface) {
@@ -232,9 +239,67 @@ pub fn set_context_menu_glass(hwnd: HWND, enabled: bool) {
     set_glass(Surface::ContextMenu, hwnd, enabled);
 }
 
-fn set_glass(surface: Surface, hwnd: HWND, enabled: bool) {
+fn commit_glass() -> Result<impl Future<Output = Result<()>> + Send> {
+    let commit = compositor()?.RequestCommitAsync()?;
+    Ok(async move { commit.await })
+}
+
+/// 在窗口线程更新玻璃层，提交和屏幕合成的等待留在后台。
+pub async fn prepare_window_glass(
+    window: &tauri::WebviewWindow,
+    enabled: bool,
+) -> std::result::Result<bool, String> {
+    let surface = match window.label() {
+        "main" => Surface::Main,
+        "quick-panel" => Surface::QuickPanel,
+        label => return Err(format!("unsupported glass window: {label}")),
+    };
+    let target = window.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            let result = (|| {
+                if super::windows::is_app_exiting() {
+                    return Ok(None);
+                }
+                let hwnd = target.hwnd().map_err(|error| error.to_string())?;
+                if !set_glass(surface, HWND(hwnd.0 as _), enabled) {
+                    return Ok(None);
+                }
+                resize_glass(surface);
+                commit_glass().map(Some).map_err(|error| error.to_string())
+            })();
+            let _ = send.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+
+    let Some(commit) = receive.await.map_err(|error| error.to_string())?? else {
+        return Ok(false);
+    };
+    wait_for_glass_commit(commit).await?;
+    Ok(true)
+}
+
+async fn wait_for_glass_commit(
+    commit: impl Future<Output = Result<()>>,
+) -> std::result::Result<(), String> {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_millis(200), async {
+        commit.await.map_err(|error| error.to_string())?;
+        // 合成提交完成后再等 DWM 处理排队更新，避免先绘制透亮底色。
+        tokio::task::spawn_blocking(|| unsafe { DwmFlush() })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn set_glass(surface: Surface, hwnd: HWND, enabled: bool) -> bool {
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return;
+        return false;
     }
     GLASS.with_borrow_mut(|state| {
         if state.get(&surface).is_some_and(|glass| glass.hwnd != hwnd) {
@@ -243,7 +308,7 @@ fn set_glass(surface: Surface, hwnd: HWND, enabled: bool) {
         if enabled && !state.contains_key(&surface) {
             if let Err(error) = enable_host_backdrop(hwnd, true) {
                 tracing::debug!(%error, ?surface, "系统不支持窗口背景采样");
-                return;
+                return false;
             }
             match Glass::new(surface, hwnd) {
                 Ok(glass) => {
@@ -255,17 +320,20 @@ fn set_glass(surface: Surface, hwnd: HWND, enabled: bool) {
                         tracing::warn!(%error, ?surface, "清除窗口背景采样标记失败");
                     }
                     tracing::warn!(%error, ?surface, "初始化窗口玻璃层失败");
-                    return;
+                    return false;
                 }
             }
         }
         let opacity = if enabled { 1.0 } else { 0.0 };
-        if let Some(glass) = state.get(&surface)
-            && let Err(error) = glass.visual.SetOpacity(opacity)
-        {
+        let Some(glass) = state.get(&surface) else {
+            return false;
+        };
+        if let Err(error) = glass.visual.SetOpacity(opacity) {
             tracing::warn!(%error, ?surface, enabled, "切换窗口玻璃层失败");
+            return false;
         }
-    });
+        enabled
+    })
 }
 
 /// 只在窗口线程调用。剪贴板窗口可以先预摆到比内容卡片更高的位置。
@@ -285,6 +353,10 @@ pub fn resize_context_menu_glass() {
     resize_glass(Surface::ContextMenu);
 }
 
+pub fn resize_quick_panel_glass() {
+    resize_glass(Surface::QuickPanel);
+}
+
 fn resize_glass(surface: Surface) {
     GLASS.with(|state| {
         if let Ok(state) = state.try_borrow()
@@ -299,10 +371,12 @@ fn resize_glass(surface: Surface) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
     use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOZORDER, SetWindowPos, WS_EX_NOACTIVATE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WS_EX_NOACTIVATE, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -341,9 +415,105 @@ mod tests {
         }
     }
 
+    // WinRT 合成用例逐项通过，但在同一测试进程连续初始化会触发访问冲突。
+    fn run_in_isolated_process(case: &str, run: impl FnOnce()) {
+        const CHILD_CASE: &str = "BLINK_NATIVE_GLASS_TEST_CASE";
+        if std::env::var(CHILD_CASE).as_deref() == Ok(case) {
+            windows_core::link!("kernel32.dll" "system" fn GetErrorMode() -> u32);
+            windows_core::link!("kernel32.dll" "system" fn SetErrorMode(mode: u32) -> u32);
+            const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+            // 只设置本测试子进程。原生失败通过退出码报告，避免 Windows 对话框留在桌面。
+            unsafe { SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX) };
+            run();
+            return;
+        }
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::{case}");
+        let mut child = crate::platform::no_window(Command::new(std::env::current_exe().unwrap()))
+            .arg(&test)
+            .args(["--exact", "--ignored"])
+            .env(CHILD_CASE, case)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("cannot start {test}: {error}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{test} timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(&format!("test {test} ... ok")),
+            "{test} exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "uses Windows 11 composition on isolated hidden windows"]
+    fn launcher_glass_commits_before_show() {
+        run_in_isolated_process(
+            stringify!(launcher_glass_commits_before_show),
+            check_launcher_glass_commit,
+        );
+    }
+
+    fn check_launcher_glass_commit() {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED).unwrap() };
+        let probes = Probe(vec![
+            hidden_window(w!("Blink hidden main"), 700, 65),
+            hidden_window(w!("Blink hidden panel"), 864, 608),
+        ]);
+        assert!(set_glass(Surface::Main, probes.0[0], true));
+        assert!(set_glass(Surface::QuickPanel, probes.0[1], true));
+
+        let commit = commit_glass().unwrap();
+        let waiter = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(wait_for_glass_commit(commit));
+            runtime.shutdown_background();
+            result.unwrap();
+        });
+        let mut message = MSG::default();
+        while !waiter.is_finished() {
+            unsafe {
+                if PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                } else {
+                    MsgWaitForMultipleObjectsEx(None, 5, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            }
+        }
+        waiter.join().unwrap();
+        assert!(
+            probes
+                .0
+                .iter()
+                .all(|&hwnd| !unsafe { IsWindowVisible(hwnd).as_bool() })
+        );
+    }
+
     #[test]
     #[ignore = "uses Windows 11 composition on isolated hidden windows"]
     fn host_glass_toggles_without_window_activation() {
+        run_in_isolated_process(
+            stringify!(host_glass_toggles_without_window_activation),
+            check_host_glass_toggle,
+        );
+    }
+
+    fn check_host_glass_toggle() {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED).unwrap() };
         let window = Probe(vec![hidden_window(w!("Blink glass test"), 200, 80)]);
         let dpi = unsafe { GetDpiForWindow(window.0[0]) };
@@ -367,18 +537,24 @@ mod tests {
 
     #[test]
     #[ignore = "uses Windows 11 composition on isolated hidden windows"]
-    fn context_menu_glass_is_independent_of_main_glass() {
+    fn glass_surfaces_are_independent() {
+        run_in_isolated_process(stringify!(glass_surfaces_are_independent), check_glass_surfaces);
+    }
+
+    fn check_glass_surfaces() {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED).unwrap() };
         let probes = Probe(vec![
             hidden_window(w!("Blink glass main"), 200, 80),
             hidden_window(w!("Blink glass menu"), 240, 120),
+            hidden_window(w!("Blink glass quick panel"), 864, 608),
         ]);
-        let (main, menu) = (probes.0[0], probes.0[1]);
+        let (main, menu, panel) = (probes.0[0], probes.0[1], probes.0[2]);
         let dpi = unsafe { GetDpiForWindow(menu) };
         let scale = dpi::scale_factor(dpi) as f32;
 
         set_main_glass(main, true);
         set_context_menu_glass(menu, true);
+        assert!(set_glass(Surface::QuickPanel, panel, true));
         GLASS.with_borrow(|state| {
             let glass = state
                 .get(&Surface::ContextMenu)
@@ -401,8 +577,10 @@ mod tests {
         // 主窗口的开关与高度裁剪都不波及菜单。
         set_main_glass_height(dpi::physical_to_logical(32.0, dpi));
         set_main_glass(main, false);
+        assert!(!set_glass(Surface::QuickPanel, panel, false));
         GLASS.with_borrow(|state| {
             assert_eq!(state[&Surface::Main].visual.Opacity().unwrap(), 0.0);
+            assert_eq!(state[&Surface::QuickPanel].visual.Opacity().unwrap(), 0.0);
             let glass = &state[&Surface::ContextMenu];
             assert_eq!(glass.visual.Opacity().unwrap(), 1.0);
             assert_eq!(
@@ -436,8 +614,28 @@ mod tests {
         set_context_menu_glass(menu, false);
         set_context_menu_glass(menu, true);
         release_main_glass();
+        assert!(set_glass(Surface::QuickPanel, panel, true));
+        resize_quick_panel_glass();
+        GLASS.with_borrow(|state| {
+            let glass = &state[&Surface::QuickPanel];
+            let radius = 16.0 * dpi::scale_factor(unsafe { GetDpiForWindow(panel) }) as f32;
+            assert_eq!(glass.visual.Opacity().unwrap(), 1.0);
+            assert_eq!(
+                glass.corners.Size().unwrap(),
+                Vector2 { X: 864.0, Y: 608.0 }
+            );
+            assert_eq!(
+                glass.corners.CornerRadius().unwrap(),
+                Vector2 {
+                    X: radius,
+                    Y: radius
+                }
+            );
+        });
+        release_quick_panel_glass();
         GLASS.with_borrow(|state| {
             assert!(!state.contains_key(&Surface::Main));
+            assert!(!state.contains_key(&Surface::QuickPanel));
             assert_eq!(state[&Surface::ContextMenu].visual.Opacity().unwrap(), 1.0);
         });
     }

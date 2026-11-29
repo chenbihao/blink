@@ -57,10 +57,10 @@ export function attachDrag({state, commit, busy, feedback}) {
         const card = layout.cards.find(item => item.id === id);
         if (!group && !card) return;
         const node = grip ?? object;
-        const area = node.getBoundingClientRect();
-        const offset = (card && card.place.kind === "grid") || group ? {
-            x: Math.floor((event.clientX - area.left + 3) / CELL),
-            y: Math.floor((event.clientY - area.top + 3) / CELL),
+        const area = node.closest(".qp-position")?.getBoundingClientRect();
+        const offset = area ? {
+            x: Math.floor((event.clientX - area.left) / CELL),
+            y: Math.floor((event.clientY - area.top) / CELL),
         } : {x: 0, y: 0};
         drag = {epoch, layout, group, card, resize: !!grip, pointer: event.pointerId,
             startX: event.clientX, startY: event.clientY, offset, active: false};

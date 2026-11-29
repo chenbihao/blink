@@ -24,8 +24,11 @@ pub async fn get_config(app: tauri::AppHandle) -> Result<serde_json::Value, Stri
     ConfigStore::get_checked::<crate::app::config::SearchConfig>(pool).await?;
     ConfigStore::get_checked::<crate::infra::data::clipboard::ClipboardConfig>(pool).await?;
     let cfg = crate::app::config::get_config(pool).await;
+    let main_window_opacity =
+        crate::app::setting_service::main_window_opacity(cfg.window_acrylic, cfg.window_opacity);
     let mut value = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
     value["auto_start_registration_skipped"] = serde_json::json!(cfg!(debug_assertions));
+    value["main_window_opacity"] = serde_json::json!(main_window_opacity);
     Ok(value)
 }
 

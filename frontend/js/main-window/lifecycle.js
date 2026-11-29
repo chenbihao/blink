@@ -26,7 +26,7 @@ const configRefresher = createConfigRefresher({
     apply: (cfg) => {
         if (!cfg) return;
         applyThemeFromConfigData(cfg);
-        document.documentElement.style.setProperty("--glass-opacity", cfg.window_opacity ?? 1);
+        document.documentElement.style.setProperty("--glass-opacity", cfg.main_window_opacity ?? 1);
         applyI18nFromConfigData(cfg);
         listNavigation.refreshFromConfigData(cfg);
         results.refreshMaxResultsFromConfigData(cfg);
