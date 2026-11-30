@@ -700,31 +700,6 @@ a.external-link:hover {
    .btn / .btn-danger / .btn-small 统一走 components/button.css，此处不再重复定义。
    历史 settings.css 重复定义会覆盖组件层 token 化版本，已删除。 */
 
-/* ── 迁移失败警告条 ─────────────────────────────────────────────────────────── */
-
-.migration-warning {
-    display: flex;
-    align-items: center;
-    gap: var(--space-sm);
-    padding: var(--space-md) var(--space-lg);
-    background: var(--warning-bg, var(--red-bg));
-    border: 1px solid var(--warning-border, var(--red-border));
-    border-radius: var(--radius-md);
-    color: var(--warning, var(--red));
-}
-
-.migration-warning-icon {
-    width: 1.1em;
-    height: 1.1em;
-    flex-shrink: 0;
-    stroke: currentColor;
-}
-
-.migration-warning .btn-small {
-    margin-left: auto;
-    flex-shrink: 0;
-}
-
 /* ── 开关组件 ─────────────────────────────────────────────────────────────── */
 
 .switch {

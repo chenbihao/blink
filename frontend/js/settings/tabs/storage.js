@@ -119,18 +119,6 @@ export function initStorageTab() {
         }
     });
 
-    document.getElementById("retry-migration")?.addEventListener("click", async () => {
-        try {
-            await invoke("retry_migration");
-            console.info("[storage] retry_migration 成功");
-            // 刷新存储信息（get_storage_info 会再次检查并清除残留标记）
-            await loadStorageInfo();
-        } catch (e) {
-            console.error("retry_migration failed:", e);
-            await messageDialog(t("storage.retry_migration.failed", {err: String(e)}), {kind: "error"});
-        }
-    });
-
     document.getElementById("reset-first-run")?.addEventListener("click", async () => {
         const ok = await confirmDialog(t("storage.reset_first_run.confirm"), {
             title: t("common.confirm"),
@@ -187,7 +175,6 @@ let _cachedInfo = null;
 async function loadStorageInfo() {
     try {
         _cachedInfo = await invoke("get_storage_info");
-        console.info("[storage] migration_failed:", _cachedInfo.migration_failed);
         renderStorageInfo();
     } catch (e) {
         console.error("loadStorageInfo failed:", e);
@@ -205,17 +192,6 @@ function formatSize(bytes) {
 
 function renderStorageInfo() {
     if (!_cachedInfo) return;
-
-    // P2.7: 迁移失败警告（旧 blink.db 迁移失败时显示）
-    const warnEl = document.getElementById("migration-warning");
-    if (warnEl) {
-        if (_cachedInfo.migration_failed) {
-            warnEl.hidden = false;
-            warnEl.title = _cachedInfo.migration_failed;
-        } else {
-            warnEl.hidden = true;
-        }
-    }
 
     // 数据目录
     const dirEl = document.getElementById("data-dir");

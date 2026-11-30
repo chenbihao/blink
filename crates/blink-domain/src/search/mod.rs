@@ -195,7 +195,8 @@ mod windows;
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    launch, parse_lnk_entry, roots_modified, scan_apps_folder, scan_start_menu, start_menu_roots,
+    desktop_roots, dir_mtimes, launch, parse_lnk_entry, scan_apps_folder, scan_start_menu,
+    shortcut_roots, start_menu_roots,
 };
 
 // 0.14.6 §2.3：icon 模块已迁至 infra/platform/icon.rs

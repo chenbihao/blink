@@ -2194,7 +2194,6 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::clear_ai_audit,
         app::commands::clear_all_conversations,
         app::commands::open_data_folder,
-        app::commands::retry_migration,
         app::commands::clear_cache_db,
         app::commands::optimize_storage,
         app::commands::get_cleanup_info,

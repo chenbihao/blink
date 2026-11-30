@@ -79,8 +79,15 @@ pub struct EndpointAllocator {
 const DEFAULT_RANGE_START: u16 = 8100;
 /// 默认候选范围结束端口。
 const DEFAULT_RANGE_END: u16 = 8199;
-/// 默认最大重试次数。
-const DEFAULT_MAX_RETRIES: usize = 16;
+/// 默认最大重试次数——覆盖 preferred + 整个默认候选范围。
+///
+/// 必须 ≥ 范围长度 + 1：Windows Hyper-V/WSL 会随机保留 100 端口块
+/// （`netsh interface ipv4 show excludedportrange`），落在范围头部时
+/// 这些端口的 bind 全部失败、被误判为占用；若重试上限小于范围长度，
+/// 分配器永远扫描不到范围尾部的空闲端口，会在仍有大量空闲端口时
+/// 误报 AllCandidatesOccupied。每次尝试是一次 loopback bind（微秒级），
+/// 全量扫描代价可忽略。
+const DEFAULT_MAX_RETRIES: usize = (DEFAULT_RANGE_END - DEFAULT_RANGE_START) as usize + 2;
 
 impl EndpointAllocator {
     /// 创建 endpoint 分配器。
@@ -161,6 +168,9 @@ impl EndpointAllocator {
     }
 
     /// 探测端口是否空闲（未被监听）。
+    ///
+    /// bind 失败不区分占用与系统保留（Hyper-V excludedportrange 会让 bind
+    /// 以 WSAEACCES 失败）——统一视为不可用，靠候选范围全量扫描兜底。
     ///
     /// **注意**：空闲探测只是候选，不能宣称已经占有端口。
     /// "探测空闲"与子进程 bind 之间仍可能竞争。
@@ -957,13 +967,23 @@ mod tests {
 
     /// bind race 确定性测试：探测空闲后端口被抢——
     /// 重新分配必须选出另一个端口，且整个过程不终止任何进程。
+    ///
+    /// 候选范围锚定在 OS 临时端口段（`find_free_port` 返回值附近）而非
+    /// `with_defaults` 的固定 8100-8199：Windows Hyper-V/WSL 保留区
+    /// （`netsh interface ipv4 show excludedportrange`）可能覆盖该段，
+    /// bind 被拒会被误判为占用，导致环境相关的假失败。
     #[test]
     fn allocator_reallocates_different_port_after_bind_race() {
         let _lock = PORT_TEST_GUARD.lock().unwrap();
         // 模拟 probe-then-bind race：allocator 探测 P1 空闲并返回；
         // 在子进程真正 bind 前，"另一个进程"占住了 P1。
         let first = find_free_port();
-        let allocator = EndpointAllocator::with_defaults(first);
+        let allocator = EndpointAllocator::new(
+            first,
+            Some((first.saturating_add(1), first.saturating_add(65))),
+            67,
+        )
+        .unwrap();
         let probed = allocator.allocate().expect("首次探测应成功");
         assert_eq!(probed.port(), first);
 

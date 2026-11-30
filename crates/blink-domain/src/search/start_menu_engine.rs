@@ -6,9 +6,12 @@
 //!
 //! 所有文件 IO(scan_start_menu)都在 `spawn_blocking` 里跑,绝不阻塞 async runtime。
 //!
+//! 扫描范围见 `windows::shortcut_roots`:开始菜单(用户 / 系统)+ 桌面(用户 / 公共),
+//! 同受 `scan_depth` 约束;桌面快捷方式与开始菜单条目同名的只保留开始菜单那条。
+//!
 //! 0.7.5 增量更新策略：
-//! - 根目录 mtime 无变化 → 直接用缓存
-//! - 根目录 mtime 有变化 → 增量扫描（遍历目录对比缓存，仅增删变化项）
+//! - 扫描范围内各目录(含子文件夹)mtime 无变化 → 直接用缓存
+//! - 任一目录 mtime 有变化 → 增量扫描（遍历目录对比缓存，仅增删变化项）
 //! - 连续 10 次增量后 → 强制执行一次全量扫描兜底
 //! - 每 2 小时 → 后台静默全量刷新
 
@@ -45,8 +48,9 @@ struct CacheState {
     entries: Vec<AppEntry>,
     /// 带元数据的缓存条目（用于增量对比）。
     cached_entries: Vec<CachedAppEntry>,
-    /// 上次扫描时记录的根目录 mtime(用户开始菜单 / 系统开始菜单)。
-    root_mtimes: Vec<Option<SystemTime>>,
+    /// 上次扫描**前**记录的目录 mtime(扫描范围内全部目录,含子文件夹)。先取指纹再扫描:
+    /// 期间发生的改变会让下一次检查再扫一遍,而不会漏掉。
+    dir_mtimes: Vec<(std::path::PathBuf, Option<SystemTime>)>,
     /// 已连续增量次数。
     incremental_count: u32,
     /// 上次全量刷新时间。
@@ -71,7 +75,7 @@ impl StartMenuEngine {
             cache: Arc::new(RwLock::new(CacheState {
                 entries: Vec::new(),
                 cached_entries: Vec::new(),
-                root_mtimes: Vec::new(),
+                dir_mtimes: Vec::new(),
                 incremental_count: 0,
                 last_full_refresh: None,
             })),
@@ -127,7 +131,7 @@ impl StartMenuEngine {
                 };
                 if full {
                     full_scan_into_cache(&cache, config.scan_depth, config.include_uwp);
-                } else if roots_changed_since_last(&cache) {
+                } else if dirs_changed_since_last(&cache, config.scan_depth) {
                     incremental_scan(&cache, config.scan_depth, config.include_uwp);
                 }
                 cache.into_inner().unwrap()
@@ -184,10 +188,26 @@ impl StartMenuEngine {
     }
 }
 
-/// 全量扫描开始菜单并更新缓存。必须在 spawn_blocking 中调用。
+/// 全量扫描开始菜单与桌面并更新缓存。必须在 spawn_blocking 中调用。
 fn full_scan_into_cache(cache: &RwLock<CacheState>, scan_depth: u32, include_uwp: bool) {
     let start = Instant::now();
-    let mut entries = super::scan_start_menu(scan_depth);
+    let mtimes = super::dir_mtimes(scan_depth);
+    let scanned = super::scan_start_menu(scan_depth);
+    // 带元数据的清单取去重前的全量文件:增量扫描按它比对磁盘变化,与 incremental_scan
+    // 写回的清单口径一致。
+    let cached_entries: Vec<CachedAppEntry> = scanned
+        .iter()
+        .filter_map(|entry| {
+            let mtime = std::fs::metadata(&entry.lnk_path).ok()?.modified().ok()?;
+            Some(CachedAppEntry {
+                entry: entry.clone(),
+                path: entry.lnk_path.clone(),
+                mtime,
+            })
+        })
+        .collect();
+    let mut entries = scanned;
+    dedupe_desktop_shortcuts(&mut entries, &super::desktop_roots());
 
     // 合并 UWP/MSIX 应用
     if include_uwp {
@@ -202,23 +222,12 @@ fn full_scan_into_cache(cache: &RwLock<CacheState>, scan_depth: u32, include_uwp
         }
     }
 
-    let mtimes = super::roots_modified();
     let elapsed = start.elapsed();
 
     let mut guard = cache.write().unwrap();
-    guard.cached_entries = entries
-        .iter()
-        .filter_map(|entry| {
-            let mtime = std::fs::metadata(&entry.lnk_path).ok()?.modified().ok()?;
-            Some(CachedAppEntry {
-                entry: entry.clone(),
-                path: entry.lnk_path.clone(),
-                mtime,
-            })
-        })
-        .collect();
+    guard.cached_entries = cached_entries;
     guard.entries = entries.clone();
-    guard.root_mtimes = mtimes;
+    guard.dir_mtimes = mtimes;
     guard.incremental_count = 0;
     guard.last_full_refresh = Some(Instant::now());
 
@@ -233,6 +242,7 @@ fn full_scan_into_cache(cache: &RwLock<CacheState>, scan_depth: u32, include_uwp
 fn incremental_scan(cache: &RwLock<CacheState>, max_depth: u32, include_uwp: bool) {
     let start = Instant::now();
 
+    let mtimes = super::dir_mtimes(max_depth);
     // 读取当前缓存的文件路径集合
     let cached_paths: HashMap<String, SystemTime> = {
         let guard = cache.read().unwrap();
@@ -289,6 +299,7 @@ fn incremental_scan(cache: &RwLock<CacheState>, max_depth: u32, include_uwp: boo
 
         // 从 .lnk 结果构建 entries 列表
         let mut entries: Vec<AppEntry> = updated_cached.iter().map(|e| e.entry.clone()).collect();
+        dedupe_desktop_shortcuts(&mut entries, &super::desktop_roots());
 
         // UWP 应用：每次增量时全量重建（无 mtime 可比对，数量少速度快）
         if include_uwp {
@@ -304,7 +315,7 @@ fn incremental_scan(cache: &RwLock<CacheState>, max_depth: u32, include_uwp: boo
 
         guard.entries = entries;
         guard.cached_entries = updated_cached;
-        guard.root_mtimes = super::roots_modified();
+        guard.dir_mtimes = mtimes;
         guard.incremental_count += 1;
     }
 
@@ -320,10 +331,10 @@ fn incremental_scan(cache: &RwLock<CacheState>, max_depth: u32, include_uwp: boo
     );
 }
 
-/// 扫描当前开始菜单目录，返回所有 .lnk 文件的 (path, mtime)。递归扫描子目录。
+/// 扫描当前开始菜单与桌面目录，返回所有 .lnk 文件的 (path, mtime)。递归扫描子目录。
 fn scan_current_files(max_depth: u32) -> HashMap<String, SystemTime> {
     let mut files = HashMap::new();
-    let roots = super::start_menu_roots();
+    let roots = super::shortcut_roots();
 
     for root in roots {
         if !root.exists() {
@@ -350,7 +361,9 @@ fn scan_dir_recursive(
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // 与 windows::scan_dir 同口径:类型取目录枚举结果,不跟随 junction / 符号链接。
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir {
             scan_dir_recursive(&path, files, max_depth, current_depth + 1);
         } else if path
             .extension()
@@ -364,17 +377,36 @@ fn scan_dir_recursive(
     }
 }
 
-/// 根目录 mtime 是否与上次扫描记录不同。
-fn roots_changed_since_last(cache: &RwLock<CacheState>) -> bool {
-    let current = super::roots_modified();
-    let guard = cache.read().unwrap();
-    if current.len() != guard.root_mtimes.len() {
-        return true;
+/// 桌面快捷方式让位:与开始菜单条目同名(忽略大小写)的桌面条目只保留开始菜单那条——
+/// 路径更具体、右键菜单功能更完整,与 UWP 去重同一取舍。开始菜单条目之间、桌面条目
+/// 之间不去重。
+///
+/// 全量与增量两条路径都必须调用:增量扫描只追加新解析的条目,开始菜单后出现的同名
+/// 快捷方式不会自动挤掉已缓存的桌面条目。
+fn dedupe_desktop_shortcuts(entries: &mut Vec<AppEntry>, desktop_roots: &[std::path::PathBuf]) {
+    if desktop_roots.is_empty() {
+        return;
     }
-    current
+    let is_desktop = |entry: &AppEntry| {
+        desktop_roots
+            .iter()
+            .any(|root| std::path::Path::new(&entry.lnk_path).starts_with(root))
+    };
+    let start_menu_names: std::collections::HashSet<String> = entries
         .iter()
-        .zip(guard.root_mtimes.iter())
-        .any(|(a, b)| a != b)
+        .filter(|entry| !is_desktop(entry))
+        .map(|entry| entry.name.to_lowercase())
+        .collect();
+    entries.retain(|entry| {
+        !is_desktop(entry) || !start_menu_names.contains(&entry.name.to_lowercase())
+    });
+}
+
+/// 扫描范围内的目录 mtime 是否与上次扫描前记录的不同(目录新增、消失或 mtime 变化都算)。
+fn dirs_changed_since_last(cache: &RwLock<CacheState>, max_depth: u32) -> bool {
+    let current = super::dir_mtimes(max_depth);
+    let guard = cache.read().unwrap();
+    current != guard.dir_mtimes
 }
 
 #[async_trait::async_trait]
@@ -454,6 +486,8 @@ fn normalize_to_items(
 mod tests {
     use super::*;
     use crate::search::Action;
+    use std::path::{Path, PathBuf};
+    use walkdir::WalkDir;
 
     fn entry(name: &str, lnk: &str) -> AppEntry {
         AppEntry {
@@ -540,5 +574,109 @@ mod tests {
             items[1].score > items[0].score,
             "history should boost B above A"
         );
+    }
+
+    #[test]
+    fn desktop_shortcuts_yield_to_same_name_start_menu_entries() {
+        let desktop = [PathBuf::from(r"C:\Users\t\Desktop")];
+        let start_menu =
+            r"C:\Users\t\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\VS Code.lnk";
+        let mut entries = vec![
+            entry("VS Code", start_menu),
+            entry("Godot", r"C:\Users\t\Desktop\Games\Godot_v4.7.2.lnk"),
+            entry("vs code", r"C:\Users\t\Desktop\VS Code.lnk"),
+        ];
+        dedupe_desktop_shortcuts(&mut entries, &desktop);
+        assert_eq!(
+            entries.iter().map(|e| e.lnk_path.as_str()).collect::<Vec<_>>(),
+            [
+                start_menu,
+                r"C:\Users\t\Desktop\Games\Godot_v4.7.2.lnk",
+            ]
+        );
+    }
+
+    #[test]
+    fn start_menu_entry_added_after_cached_desktop_shortcut_still_wins() {
+        let desktop = [PathBuf::from(r"C:\Users\t\Desktop")];
+        let mut entries = vec![
+            entry("Foo", r"C:\Users\t\Desktop\Foo.lnk"),
+            entry(
+                "Foo",
+                r"C:\Users\t\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Foo.lnk",
+            ),
+        ];
+        dedupe_desktop_shortcuts(&mut entries, &desktop);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].lnk_path.ends_with(r"Programs\Foo.lnk"));
+    }
+
+    #[test]
+    fn same_name_entries_within_one_origin_are_all_kept() {
+        let desktop = [
+            PathBuf::from(r"C:\Users\t\Desktop"),
+            PathBuf::from(r"C:\Users\Public\Desktop"),
+        ];
+        let mut entries = vec![
+            entry(
+                "Tool",
+                r"C:\Users\t\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Tool.lnk",
+            ),
+            entry("Tool", r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Tool.lnk"),
+            entry("Game", r"C:\Users\t\Desktop\Games\Game.lnk"),
+            entry("Game", r"C:\Users\Public\Desktop\Game.lnk"),
+        ];
+        dedupe_desktop_shortcuts(&mut entries, &desktop);
+        assert_eq!(entries.len(), 4);
+    }
+
+    #[test]
+    fn without_desktop_roots_nothing_is_dropped() {
+        let mut entries = vec![
+            entry("A", r"C:\Users\t\Desktop\A.lnk"),
+            entry("A", "a.lnk"),
+        ];
+        dedupe_desktop_shortcuts(&mut entries, &[]);
+        assert_eq!(entries.len(), 2);
+    }
+
+    /// 只读校验真实桌面（不存在即跳过）：默认深度下桌面里的 .lnk 都应进入索引，
+    /// 除非被同名的开始菜单条目遮蔽。
+    #[test]
+    fn desktop_shortcuts_within_scan_depth_are_indexed() {
+        let Some(desktop) = dirs_next::desktop_dir() else {
+            return;
+        };
+        if !desktop.exists() {
+            return;
+        }
+        let roots = crate::search::desktop_roots();
+        let mut indexed = crate::search::scan_start_menu(3);
+        dedupe_desktop_shortcuts(&mut indexed, &roots);
+        let is_desktop = |entry: &AppEntry| {
+            roots
+                .iter()
+                .any(|root| Path::new(&entry.lnk_path).starts_with(root))
+        };
+        for file in WalkDir::new(&desktop).max_depth(3).follow_links(false) {
+            let Ok(file) = file else { continue };
+            let path = file.path();
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+                continue;
+            }
+            let on_disk = path.to_string_lossy();
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            assert!(
+                indexed.iter().any(|e| e.lnk_path == on_disk.as_ref())
+                    || indexed
+                        .iter()
+                        .any(|e| !is_desktop(e) && e.name.to_lowercase() == name),
+                "桌面快捷方式未进入索引: {on_disk}"
+            );
+        }
     }
 }
