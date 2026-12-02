@@ -37,6 +37,7 @@
     <div class="ctx-sep"></div>
     <button id="ctx-copy">保存到剪贴板</button>
     <button id="ctx-save-as">另存为</button>
+    <button id="ctx-stage-image"></button>
     <div class="ctx-sep"></div>
     <button id="ctx-reset-zoom">重置缩放</button>
     <button id="ctx-close">关闭</button>
@@ -61,10 +62,12 @@
         pinSaveAs,
         openImageEditorFromPin,
         translateLines,
-        screenshotPinRefreshByLabel
+        screenshotPinRefreshByLabel,
+        stageQuickPanelImage
     } from "./js/shared/api.js";
     import {normalizeError, getCurrentWindow} from "./js/shared/tauri.js";
     import {applyThemeFromConfig} from "./js/shared/theme.js";
+    import {tr as panelText} from "./js/quick-panel/strings.js";
     // 0.23.12：嵌图渲染引擎复用——独立模块（仅依赖 ss-state 的 TOOL_CAPS 常量），
     // pin 窗口 import 得到独立实例，与截图窗口互不影响。0.29.4 起配色纯函数在
     // overlay-ink-color.js、绘制在 overlay-render.js，经本模块透传，pin 仍只 import 这一处。
@@ -154,6 +157,7 @@
     let activeOverlayOcrHandle = null;
     let pinOriginalPng = null;
     let pinOverlayBusy = false;
+    let staging = false;
 
     function currentPinImageSeq() {
         try {
@@ -175,6 +179,7 @@
         ocrBusy = false;
         pinOverlayBusy = false;
         pinOriginalPng = null;
+        staging = false;
         // 0.23.19：会话切换时收起忙碌指示器并复位菜单禁用态（在途 OCR/翻译作废）
         hideTranslatingIndicator();
         const ocrBtn = document.getElementById('ctx-ocr');
@@ -543,7 +548,7 @@
 
     // 后端复用窗口时通过 eval 调用此函数重置状态
     // sourceDpr 由后端从图片初始落点显示器算出，不依赖 window.devicePixelRatio
-    window.__blinkResetPin = function (dataUrl, pngW, pngH, screenX, screenY, showTranslating, sourceDpr) {
+    window.__blinkResetPin = function (dataUrl, pngW, pngH, screenX, screenY, showTranslating, sourceDpr, restoredZoom = 1) {
         invalidatePinSession();
         resetCtxExpansion();
         sourcePixelW = pngW;
@@ -553,7 +558,7 @@
         const {baseCssW: bw, baseCssH: bh} = baseCssSize(pngW, pngH, sdpr);
         baseCssW = bw;
         baseCssH = bh;
-        zoom = 1;
+        zoom = clampZoom(restoredZoom);
         // 0.23.12：新会话清空上一图的文字图层
         exitPinTextLayer();
         isMinimized = false;
@@ -575,7 +580,7 @@
         img.style.width = baseCssW + 'px';
         img.style.height = baseCssH + 'px';
         img.style.transformOrigin = '0 0';
-        img.style.transform = 'scale(1)';
+        img.style.transform = `scale(${zoom})`;
         img.style.boxShadow = '';
         img.style.border = '';
         img.style.borderRadius = '';
@@ -1024,6 +1029,9 @@
         if (ctxOcrBtn) {
             ctxOcrBtn.textContent = getPinTextLayerKind() === 'source' ? '关闭识别' : '识别文字';
         }
+        const stage = document.getElementById('ctx-stage-image');
+        stage.textContent = panelText("stageImage");
+        stage.disabled = staging || currentPinImageSeq() === null;
         ctxMenu.classList.remove('hidden');
         // 先显示才能测量尺寸（菜单 CSS 尺寸不随窗口 resize 变化，此处测量即最终值）
         const rect = ctxMenu.getBoundingClientRect();
@@ -1173,6 +1181,28 @@
             if (!err.message.includes('用户取消了保存')) {
                 console.error(`另存为失败 [${err.code}] ${err.message}`);
             }
+        }
+    });
+
+    document.getElementById('ctx-stage-image').addEventListener('click', async () => {
+        const version = currentPinImageSeq();
+        if (staging || version === null || baseCssW <= 0) return;
+        const generation = pinSessionGeneration;
+        staging = true;
+        hideCtxMenu();
+        try {
+            const result = await stageQuickPanelImage(
+                version, Math.round(imageScreenX), Math.round(imageScreenY), baseCssW * zoom,
+            );
+            if (generation !== pinSessionGeneration) return;
+            if (result === "window_changed") showPinToast(panelText("imageChanged"));
+            if (result === "still_on_desktop") showPinToast(panelText("stageHideFailed"));
+        } catch (error) {
+            if (generation !== pinSessionGeneration) return;
+            const current = normalizeError(error).message === "image_changed";
+            showPinToast(panelText(current ? "imageChanged" : "stageFailed"));
+        } finally {
+            if (generation === pinSessionGeneration) staging = false;
         }
     });
 

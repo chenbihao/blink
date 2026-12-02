@@ -1,0 +1,478 @@
+use super::store::{StoreError, write_bytes, write_json};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use thiserror::Error;
+
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tab {
+    #[default]
+    Images,
+    Notes,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct ImagePlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width_dip: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct StagedImage {
+    pub id: u64,
+    pub version: u64,
+    pub saved_at: i64,
+    pub width: u32,
+    pub height: u32,
+    pub placement: ImagePlacement,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Sidebar {
+    schema_version: u32,
+    pub revision: u64,
+    next_image_id: u64,
+    pub tab: Tab,
+    pub images: Vec<StagedImage>,
+    pub notes: Vec<String>,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            revision: 0,
+            next_image_id: 1,
+            tab: Tab::Images,
+            images: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub(super) enum SidebarError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("storage_error")]
+    Io(#[from] io::Error),
+    #[error("recovery_required")]
+    RecoveryRequired,
+    #[error("sidebar_conflict")]
+    Conflict,
+    #[error("sidebar_missing")]
+    Missing,
+}
+
+enum Loaded {
+    Writable { sidebar: Sidebar, on_disk: bool },
+    Blocked { backup: Option<Sidebar> },
+}
+
+pub(super) struct SidebarStore {
+    root: PathBuf,
+    loaded: Mutex<Option<Loaded>>,
+}
+
+impl SidebarStore {
+    pub(super) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            loaded: Mutex::new(None),
+        }
+    }
+
+    fn load(&self) -> Loaded {
+        let primary = read(&self.root.join("sidebar.json"));
+        if let Ok(Some(value)) = &primary {
+            if let Some(sidebar) = validated(value.clone()) {
+                return Loaded::Writable {
+                    sidebar,
+                    on_disk: true,
+                };
+            }
+            if value
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|version| version > u64::from(SCHEMA_VERSION))
+            {
+                return Loaded::Blocked { backup: None };
+            }
+        }
+        match read(&self.root.join("sidebar.previous.json")) {
+            Ok(None) if matches!(primary, Ok(None)) => Loaded::Writable {
+                sidebar: Sidebar::default(),
+                on_disk: false,
+            },
+            Ok(Some(backup)) => Loaded::Blocked {
+                backup: validated(backup),
+            },
+            _ => Loaded::Blocked { backup: None },
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> (Option<Sidebar>, bool) {
+        let mut cell = self.loaded.lock().unwrap();
+        match cell.get_or_insert_with(|| self.load()) {
+            Loaded::Writable { sidebar, .. } => (Some(sidebar.clone()), false),
+            Loaded::Blocked { backup } => (backup.clone(), true),
+        }
+    }
+
+    pub(super) fn recover(&self) -> Result<(), SidebarError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Blocked {
+            backup: Some(backup),
+        } = cell.get_or_insert_with(|| self.load())
+        else {
+            return Err(SidebarError::RecoveryRequired);
+        };
+        let primary = self.root.join("sidebar.json");
+        match std::fs::read(&primary) {
+            Ok(bytes) => {
+                let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+                write_bytes(
+                    &self.root.join(format!("sidebar.damaged-{suffix}.json")),
+                    &bytes,
+                )?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_json(&primary, backup)?;
+        *cell = Some(Loaded::Writable {
+            sidebar: backup.clone(),
+            on_disk: true,
+        });
+        Ok(())
+    }
+
+    pub(super) fn set_tab(&self, tab: Tab) -> Result<(), SidebarError> {
+        self.mutate(None, |sidebar| {
+            let changed = sidebar.tab != tab;
+            sidebar.tab = tab;
+            Ok(((), changed))
+        })
+    }
+
+    pub(super) fn fix_note(&self, id: String) -> Result<bool, SidebarError> {
+        self.mutate(None, |sidebar| {
+            let existing = sidebar.notes.contains(&id);
+            if !existing {
+                sidebar.notes.push(id);
+            }
+            Ok((existing, !existing))
+        })
+    }
+
+    pub(super) fn unfix_note(&self, id: &str, revision: u64) -> Result<(), SidebarError> {
+        self.mutate(Some(revision), |sidebar| {
+            let before = sidebar.notes.len();
+            sidebar.notes.retain(|note| note != id);
+            Ok(((), before != sidebar.notes.len()))
+        })
+    }
+
+    pub(super) fn save_image(
+        &self,
+        expected: Option<(u64, u64)>,
+        placement: ImagePlacement,
+        dimensions: (u32, u32),
+        original: &[u8],
+        thumbnail: &[u8],
+    ) -> Result<StagedImage, SidebarError> {
+        self.mutate(None, |sidebar| {
+            let id = if let Some((id, version)) = expected {
+                let previous = sidebar
+                    .images
+                    .iter()
+                    .find(|image| image.id == id)
+                    .ok_or(SidebarError::Missing)?;
+                if previous.version != version {
+                    return Err(SidebarError::Conflict);
+                }
+                id
+            } else {
+                let id = sidebar.next_image_id;
+                sidebar.next_image_id += 1;
+                id
+            };
+            let image = StagedImage {
+                id,
+                version: sidebar.revision + 1,
+                saved_at: chrono::Utc::now().timestamp_millis(),
+                width: dimensions.0,
+                height: dimensions.1,
+                placement,
+            };
+            // Data and thumbnail must both be durable before publishing their generation.
+            write_bytes(&self.image_path(&image, false), original)?;
+            write_bytes(&self.image_path(&image, true), thumbnail)?;
+            sidebar.images.retain(|item| item.id != id);
+            sidebar.images.insert(0, image.clone());
+            Ok((image, true))
+        })
+    }
+
+    pub(super) fn remove_image(&self, id: u64, version: u64) -> Result<(), SidebarError> {
+        self.mutate(None, |sidebar| {
+            let index = sidebar
+                .images
+                .iter()
+                .position(|image| image.id == id)
+                .ok_or(SidebarError::Missing)?;
+            if sidebar.images[index].version != version {
+                return Err(SidebarError::Conflict);
+            }
+            sidebar.images.remove(index);
+            Ok(((), true))
+        })
+    }
+
+    pub(super) fn image_bytes(
+        &self,
+        id: u64,
+        version: u64,
+        thumbnail: bool,
+    ) -> Result<(StagedImage, Vec<u8>), SidebarError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let sidebar = match cell.get_or_insert_with(|| self.load()) {
+            Loaded::Writable { sidebar, .. } => sidebar,
+            Loaded::Blocked {
+                backup: Some(backup),
+            } => backup,
+            Loaded::Blocked { backup: None } => return Err(SidebarError::RecoveryRequired),
+        };
+        let image = sidebar
+            .images
+            .iter()
+            .find(|image| image.id == id)
+            .ok_or(SidebarError::Missing)?;
+        if image.version != version {
+            return Err(SidebarError::Conflict);
+        }
+        // Hold the metadata lock until the read owns its bytes so cleanup can't race it.
+        Ok((
+            image.clone(),
+            std::fs::read(self.image_path(image, thumbnail))?,
+        ))
+    }
+
+    fn mutate<T>(
+        &self,
+        expected_revision: Option<u64>,
+        apply: impl FnOnce(&mut Sidebar) -> Result<(T, bool), SidebarError>,
+    ) -> Result<T, SidebarError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable { sidebar, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+            return Err(SidebarError::RecoveryRequired);
+        };
+        if expected_revision.is_some_and(|expected| sidebar.revision != expected) {
+            return Err(SidebarError::Conflict);
+        }
+        let mut candidate = sidebar.clone();
+        let (result, changed) = apply(&mut candidate)?;
+        if changed {
+            candidate.revision += 1;
+            if *on_disk {
+                write_json(&self.root.join("sidebar.previous.json"), sidebar)?;
+            }
+            write_json(&self.root.join("sidebar.json"), &candidate)?;
+            self.cleanup_images(&candidate, sidebar);
+            *sidebar = candidate;
+            *on_disk = true;
+            tracing::debug!(revision = sidebar.revision, "quick panel sidebar committed");
+        }
+        Ok(result)
+    }
+
+    fn image_path(&self, image: &StagedImage, thumbnail: bool) -> PathBuf {
+        self.root.join("images").join(image_name(image, thumbnail))
+    }
+
+    fn cleanup_images(&self, current: &Sidebar, previous: &Sidebar) {
+        let keep: HashSet<_> = current
+            .images
+            .iter()
+            .chain(&previous.images)
+            .flat_map(|image| [image_name(image, false), image_name(image, true)])
+            .collect();
+        let Ok(files) = std::fs::read_dir(self.root.join("images")) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let managed = name
+                .strip_suffix(".png")
+                .map(|stem| stem.trim_end_matches("-thumb"))
+                .and_then(|stem| stem.split_once('-'))
+                .is_some_and(|(id, version)| {
+                    id.parse::<u64>().is_ok() && version.parse::<u64>().is_ok()
+                });
+            if managed
+                && !keep.contains(name)
+                && let Err(error) = std::fs::remove_file(file.path())
+            {
+                tracing::warn!(kind = ?error.kind(), "quick panel image cleanup failed");
+            }
+        }
+    }
+}
+
+fn image_name(image: &StagedImage, thumbnail: bool) -> String {
+    let suffix = if thumbnail { "-thumb" } else { "" };
+    format!("{}-{}{suffix}.png", image.id, image.version)
+}
+
+fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validated(value: serde_json::Value) -> Option<Sidebar> {
+    let sidebar: Sidebar = serde_json::from_value(value).ok()?;
+    let mut ids = HashSet::new();
+    let mut notes = HashSet::new();
+    (sidebar.schema_version == SCHEMA_VERSION
+        && sidebar.next_image_id > 0
+        && sidebar.images.iter().all(|image| {
+            image.id > 0
+                && image.id < sidebar.next_image_id
+                && ids.insert(image.id)
+                && image.version > 0
+                && image.version <= sidebar.revision
+                && image.width > 0
+                && image.height > 0
+                && image.placement.width_dip.is_finite()
+                && image.placement.width_dip > 0.0
+        })
+        && sidebar
+            .notes
+            .iter()
+            .all(|id| !id.is_empty() && notes.insert(id)))
+    .then_some(sidebar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLACEMENT: ImagePlacement = ImagePlacement {
+        x: -100,
+        y: 50,
+        width_dip: 260.0,
+    };
+
+    #[test]
+    fn restaging_keeps_id_and_previous_bytes_until_backup_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidebarStore::new(dir.path().into());
+        let first = store
+            .save_image(None, PLACEMENT, (260, 600), b"original", b"thumb")
+            .unwrap();
+        let second = store
+            .save_image(
+                Some((first.id, first.version)),
+                PLACEMENT,
+                (260, 600),
+                b"edited",
+                b"thumb",
+            )
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert!(store.image_path(&first, false).exists());
+        assert!(matches!(
+            store.remove_image(first.id, first.version),
+            Err(SidebarError::Conflict)
+        ));
+        assert_eq!(
+            store
+                .image_bytes(second.id, second.version, false)
+                .unwrap()
+                .1,
+            b"edited"
+        );
+        store.remove_image(second.id, second.version).unwrap();
+        assert!(!store.image_path(&first, false).exists());
+        assert!(store.image_path(&second, false).exists());
+        assert!(
+            SidebarStore::new(dir.path().into())
+                .snapshot()
+                .0
+                .unwrap()
+                .images
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn failed_publish_keeps_current_image_and_corrupt_primary_can_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidebarStore::new(dir.path().into());
+        let first = store
+            .save_image(None, PLACEMENT, (260, 600), b"original", b"thumb")
+            .unwrap();
+        let primary = dir.path().join("sidebar.json");
+        std::fs::remove_file(&primary).unwrap();
+        std::fs::create_dir(&primary).unwrap();
+        assert!(
+            store
+                .save_image(
+                    Some((first.id, first.version)),
+                    PLACEMENT,
+                    (260, 600),
+                    b"edited",
+                    b"thumb"
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.image_bytes(first.id, first.version, false).unwrap().1,
+            b"original"
+        );
+        std::fs::remove_dir(&primary).unwrap();
+        std::fs::write(primary, b"broken").unwrap();
+        let reopened = SidebarStore::new(dir.path().into());
+        assert!(reopened.snapshot().1);
+        assert!(reopened.fix_note("sticky_1".into()).is_err());
+        reopened.recover().unwrap();
+        assert!(!reopened.fix_note("sticky_1".into()).unwrap());
+        assert!(reopened.fix_note("sticky_1".into()).unwrap());
+        assert_eq!(
+            reopened
+                .image_bytes(first.id, first.version, false)
+                .unwrap()
+                .1,
+            b"original"
+        );
+    }
+
+    #[test]
+    fn note_ids_are_unique_and_stale_removal_preserves_the_saved_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidebarStore::new(dir.path().into());
+        assert!(!store.fix_note("sticky_a".into()).unwrap());
+        assert!(store.fix_note("sticky_a".into()).unwrap());
+        assert!(!store.fix_note("sticky_b".into()).unwrap());
+        assert!(matches!(
+            store.unfix_note("sticky_a", 1),
+            Err(SidebarError::Conflict)
+        ));
+        let snapshot = SidebarStore::new(dir.path().into()).snapshot().0.unwrap();
+        assert_eq!(snapshot.notes, ["sticky_a", "sticky_b"]);
+        store.unfix_note("sticky_a", snapshot.revision).unwrap();
+        assert_eq!(store.snapshot().0.unwrap().notes, ["sticky_b"]);
+    }
+}

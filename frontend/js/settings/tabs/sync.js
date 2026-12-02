@@ -13,6 +13,7 @@
 import {confirmDialog, invoke, normalizeError} from "../../shared/tauri.js";
 import {onLangChange, t} from "../../i18n/index.js";
 import {iconHTML} from "../../shared/icon.js";
+import {initQuickPanelSync, invalidateQuickPanelSync, renderQuickPanelSync} from "./quick-panel-sync.js";
 
 /** 模块状态（语言切换重渲染用） */
 const state = {
@@ -24,6 +25,7 @@ const state = {
 
 export function initSyncTab() {
     reloadSettings();
+    initQuickPanelSync();
     onLangChange(() => render());
 }
 
@@ -50,6 +52,7 @@ function render() {
     }
     container.querySelectorAll(".plugin-field").forEach((input) => { input.readOnly = state.busy; });
     bindEvents(container);
+    renderQuickPanelSync();
 }
 
 // ── 渲染 ─────────────────────────────────────────────────────────────────────
@@ -132,6 +135,7 @@ function renderSyncCard() {
         ${flowHtml && !inFlow ? `<div class="sync-flow-divider"></div>` : ""}
         ${inFlow ? "" : idleActions}
         <p class="network-status hidden" id="sync-run-status"></p>
+        <section id="quick-panel-sync"></section>
       </div>
     </div>`;
 }
@@ -317,6 +321,7 @@ function bindEvents(container) {
                         });
                         // 换连接后旧初始化/冲突计划不再适用于当前连接。
                         state.lastView = null;
+                        invalidateQuickPanelSync();
                         if (action === "test-conn") {
                             status("#sync-conn-status", t("sync.conn.testing"), false);
                             const result = await invoke("test_sync_connection");
@@ -334,6 +339,7 @@ function bindEvents(container) {
                     }
                     case "clear-password":
                         state.settings = await invoke("clear_sync_password");
+                        invalidateQuickPanelSync();
                         if (state.draft) state.draft.sync_password = "";
                         render();
                         status("#sync-conn-status", t("sync.conn.password.cleared"), false);

@@ -127,11 +127,21 @@ pub async fn init(pool: &sqlx::SqlitePool) -> Result<(), String> {
 
 /// 获取图标 PNG 字节（带两层缓存）。供协议 handler 调用，可能阻塞（Shell 调用），应在 blocking 线程跑。
 pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
+    get_cached_icon_png(path, path, ICON_SIZE)
+}
+
+/// 快捷面板按需取高分辨率图标，避免重用列表缓存里的 32px 位图。
+pub fn get_quick_panel_icon_png(path: &str) -> Option<Vec<u8>> {
+    let cache_key = format!("panel64:{path}");
+    get_cached_icon_png(path, &cache_key, 64)
+}
+
+fn get_cached_icon_png(path: &str, cache_key: &str, size: i32) -> Option<Vec<u8>> {
     // Layer 1: 内存 LRU 缓存
     {
         if let Ok(mut cache) = ICON_CACHE.lock()
             && let Some(map) = cache.as_mut()
-            && let Some(entry) = map.get_mut(path)
+            && let Some(entry) = map.get_mut(cache_key)
         {
             // 更新访问时间
             entry.last_access = Instant::now();
@@ -146,7 +156,7 @@ pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
     }
 
     // Layer 2: SQLite 持久化缓存（委托到 infra/data/icon_cache）
-    if let Some(Some(blob)) = crate::data::icon_cache::load(path) {
+    if let Some(Some(blob)) = crate::data::icon_cache::load(cache_key) {
         crate::utils::perf::record(
             crate::utils::perf::MetricCategory::IconExtract,
             "hit_db",
@@ -157,7 +167,7 @@ pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
         if let Ok(mut cache) = ICON_CACHE.lock() {
             let map = cache.get_or_insert_with(HashMap::new);
             map.insert(
-                path.to_string(),
+                cache_key.to_string(),
                 CacheEntry {
                     data: Some(blob.clone()),
                     last_access: Instant::now(),
@@ -169,7 +179,7 @@ pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
 
     // 缓存未命中：提取图标
     let start = std::time::Instant::now();
-    let result = extract_icon_png(path, ICON_SIZE);
+    let result = extract_icon_png(path, size);
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
     crate::utils::perf::record(
@@ -181,7 +191,7 @@ pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
 
     // 写入两层缓存
     if let Some(ref png) = result {
-        crate::data::icon_cache::save(path, png);
+        crate::data::icon_cache::save(cache_key, png);
     }
 
     if let Ok(mut cache) = ICON_CACHE.lock() {
@@ -196,7 +206,7 @@ pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
             map.remove(&oldest_key);
         }
         map.insert(
-            path.to_string(),
+            cache_key.to_string(),
             CacheEntry {
                 data: result.clone(),
                 last_access: Instant::now(),

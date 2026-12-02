@@ -7,6 +7,7 @@ pub mod caret; // 0.23.x：前台文本光标矩形（G2 语音浮窗跟随光�
 pub mod clipboard;
 pub mod context;
 pub mod disk_space;
+pub mod drop_target;
 #[cfg(windows)]
 pub mod dpi;
 pub mod file_identity; // 0.22.16 H03：平台文件身份原语（AudioResourceRegistry 消费）

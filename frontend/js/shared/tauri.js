@@ -86,10 +86,10 @@ export function commandErrorText(err, fallback = '操作失败') {
 }
 
 /** 监听后端事件（返回 unlisten promise）。事件系统不可用时返回 no-op。 */
-export function listen(event, handler) {
+export function listen(event, handler, options) {
     const TAU = getTAU();
     if (TAU?.event?.listen) {
-        return TAU.event.listen(event, handler);
+        return TAU.event.listen(event, handler, options);
     }
     return Promise.resolve(() => {
     });

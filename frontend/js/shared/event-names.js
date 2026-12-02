@@ -105,12 +105,19 @@ export const EVENTS = Object.freeze({
 
     // ── 配置 ──
     CONFIG_CHANGED: 'blink://config-changed',
+    MAIN_WINDOW_GLASS_READY: 'blink://main-window-glass-ready',
     PROMPT_LIBRARY_CHANGED: 'blink://prompt-library-changed',
     CONFIG_SYNC_DONE: 'blink://config-sync-done',
 
     // ── 上下文感知 ──
     AWARENESS_UPDATED: 'blink://awareness-updated',
     CONTEXT_MENU_ACTION: 'blink://context-menu-action',
+    QUICK_PANEL_OPEN_FAILED: 'blink://quick-panel-open-failed',
+    QUICK_PANEL_DROP: 'blink://quick-panel-drop',
+    QUICK_PANEL_SIDEBAR_CHANGED: 'blink://quick-panel-sidebar-changed',
+    QUICK_PANEL_LAYOUT_CHANGED: 'blink://quick-panel-layout-changed',
+    QUICK_PANEL_NOTE_HIDE: 'blink://quick-panel-note-hide',
+    PIN_WINDOW_CLOSED: 'blink://pin-window-closed',
     CONTEXT_MENU_CLOSED: 'blink://context-menu-closed',
 
     // ── 音频测试 ──

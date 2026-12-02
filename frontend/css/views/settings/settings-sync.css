@@ -23,6 +23,60 @@
     margin: var(--space-sm, 8px) 0;
 }
 
+#quick-panel-sync {
+    margin-top: var(--space-md);
+}
+
+.sync-panel-toggle,
+.sync-panel-choices label {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-xs);
+}
+
+.sync-panel-preview {
+    display: grid;
+    gap: var(--space-xs);
+    margin-block: var(--space-sm);
+}
+
+.sync-panel-preview details {
+    border: 1px solid var(--surface);
+    border-radius: var(--radius-sm);
+    padding: var(--space-xs) var(--space-sm);
+}
+
+.sync-panel-preview summary {
+    cursor: pointer;
+}
+
+.sync-panel-list {
+    max-height: 16em;
+    overflow: auto;
+    padding-inline-start: var(--space-lg);
+    overflow-wrap: anywhere;
+}
+
+.sync-panel-list span,
+.sync-panel-choices span {
+    display: block;
+    color: var(--text-sub);
+    overflow-wrap: anywhere;
+}
+
+.sync-panel-choices {
+    display: grid;
+    gap: var(--space-xs);
+}
+
+.sync-panel-choices label {
+    flex-wrap: wrap;
+}
+
+.sync-panel-choices span {
+    flex-basis: 100%;
+}
+
 #sync-container .sync-actions {
     display: flex;
     flex-wrap: wrap;

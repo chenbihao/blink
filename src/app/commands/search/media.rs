@@ -343,8 +343,7 @@ pub fn screenshot_pin_refresh(
 
 /// 0.23.12：按 label 原地刷新指定 pin 窗口的图片。
 ///
-/// 供 pin 窗口自身「翻译覆盖/还原原图」使用——多 pin 下 `LAST_PIN_LABEL`
-/// 可能指向其它窗口，必须由窗口自报 label 精确定位。
+/// 供 pin 窗口自身「翻译覆盖/还原原图」使用，按调用窗口及图片版本定位。
 ///
 /// raw IPC：body = PNG bytes；header `label` 必填，`show-translating` 可选。
 #[tauri::command]
@@ -450,7 +449,10 @@ pub fn image_editor_apply_to_pin(
     let label = header_opt_string(request.headers(), "label");
 
     // 原 pin 窗口仍存在且可见 → 原地替换
-    let window_alive = if let Some(label) = label.as_deref()
+    let source_version = crate::infra::platform::image_editor::source_pin_version();
+    let window_alive = if let (Some(label), Some(version)) = (label.as_deref(), source_version)
+        && crate::infra::platform::window::get_pin_snapshot(label)
+            .is_some_and(|pin| pin.version == version)
         && app
             .get_webview_window(label)
             .map(|win| win.is_visible().unwrap_or(false))
@@ -461,7 +463,7 @@ pub fn image_editor_apply_to_pin(
             label,
             png_data.clone(),
             false,
-            None,
+            Some(version),
         )?;
         tracing::info!(label = %label, "编辑图片已替换回原 pin 窗口");
         true
@@ -535,12 +537,12 @@ fn check_already_active(app: &tauri::AppHandle, log_ctx: &str) -> Result<(), Med
 ///
 /// `begin_session` → `show_image_editor_window`；若 `show` 失败则回滚 `end_session`。
 /// `source_kind` 传递给前端 `window.__blinkEditorSource.kind`。
-/// `source_label`（0.20.x）仅 pin 来源传原 pin 窗口 label，供前端替换回原窗口。
+/// 贴图来源携带原窗口与图片版本，供编辑完成后原位替换。
 fn begin_and_show(
     app: &tauri::AppHandle,
     png_data: Vec<u8>,
     source_kind: &str,
-    source_label: Option<&str>,
+    source_pin: Option<(&str, u64)>,
     log_ctx: &str,
 ) -> Result<(), MediaError> {
     let service = app.state::<std::sync::Arc<crate::app::gif_service::GifService>>();
@@ -550,7 +552,11 @@ fn begin_and_show(
         return Err(MediaError::new("recording_overlay", "当前正在录制，已返回录制控制栏", true));
     }
     let png_len = png_data.len();
-    let meta = crate::infra::platform::image_editor::begin_session(png_data).map_err(|e| {
+    let meta = crate::infra::platform::image_editor::begin_session_with_pin(
+        png_data,
+        source_pin.map(|(_, version)| version),
+    )
+    .map_err(|e| {
         tracing::warn!(log_ctx, error = %e, "begin_session 失败");
         MediaError::new("internal_error", format!("建立编辑会话失败: {e}"), false)
     })?;
@@ -559,7 +565,7 @@ fn begin_and_show(
         app,
         meta,
         source_kind,
-        source_label,
+        source_pin.map(|(label, _)| label),
     ) {
         crate::infra::platform::image_editor::end_session();
         tracing::error!(log_ctx, error = %error, "显示编辑窗口失败");
@@ -647,7 +653,7 @@ pub async fn open_image_editor_from_history(
 
 /// 0.20.4：从仍显示的 pin 窗口打开编辑器。
 ///
-/// 前端传 pin 窗口 label，后端通过 `get_pin_image_by_label` 查找图片。
+/// 前端传 pin 窗口 label，后端取得图片及其版本快照。
 /// PinImage 可能是 PNG 或 BGRA：BGRA 在 `spawn_blocking` 中编码为 PNG。
 /// 不先覆盖系统剪贴板（§5.5 第 7 条）。
 #[tauri::command]
@@ -655,12 +661,12 @@ pub async fn open_image_editor_from_pin(
     app: tauri::AppHandle,
     window_label: String,
 ) -> Result<(), MediaError> {
-    use crate::infra::platform::window::{PinImage, get_pin_image_by_label};
+    use crate::infra::platform::window::{PinImage, get_pin_snapshot};
 
     check_already_active(&app, "open_image_editor_from_pin")?;
 
     // 从 pin registry 获取图片
-    let pin_image = get_pin_image_by_label(&window_label).ok_or_else(|| {
+    let pin = get_pin_snapshot(&window_label).ok_or_else(|| {
         tracing::debug!(window_label = %window_label, "open_image_editor_from_pin: pin 图片不存在或窗口已关闭");
         MediaError::with_detail(
             "not_found",
@@ -671,13 +677,12 @@ pub async fn open_image_editor_from_pin(
     })?;
 
     // BGRA 需要 spawn_blocking 编码为 PNG；PNG 直接使用
-    let png_data = match pin_image {
+    let png_data = match pin.image {
         PinImage::Png(arc) => (*arc).clone(),
         PinImage::Bgra(arc, w, h) => {
-            let bgra = (*arc).clone();
             let t_encode = std::time::Instant::now();
             let png = tokio::task::spawn_blocking(move || {
-                crate::infra::platform::screenshot::encode_png(&bgra, w, h)
+                crate::infra::platform::screenshot::encode_png(&arc, w, h)
             })
             .await
             .map_err(|e| {
@@ -706,7 +711,7 @@ pub async fn open_image_editor_from_pin(
         &app,
         png_data,
         "pin",
-        Some(&window_label),
+        Some((&window_label, pin.version)),
         "open_image_editor_from_pin",
     )
 }

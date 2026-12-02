@@ -1,0 +1,170 @@
+.qp-content {
+    --qp-sidebar-width: calc(3 * var(--qp-cell));
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--qp-sidebar-width);
+    min-height: 0;
+}
+
+.qp-sidebar {
+    min-width: 0;
+    min-height: 0;
+    margin-inline-start: var(--space-md);
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    border-inline-start: 1px solid var(--qp-line);
+    border-image: linear-gradient(transparent, var(--qp-line) 10% 74%, transparent) 1;
+}
+
+.qp-sidebar-tabs {
+    display: flex;
+    gap: var(--space-2xs);
+    margin: 0 var(--space-2xs) var(--space-xs) var(--space-sm);
+    padding: var(--space-2xs);
+    border-radius: var(--qp-control-radius);
+    background: var(--qp-group);
+    backdrop-filter: var(--qp-surface-blur);
+}
+
+.qp-sidebar-tabs button { flex: 1; min-width: 0; padding-inline: var(--space-2xs); color: var(--text-sub); }
+.qp-sidebar-tabs button[aria-pressed="true"] {
+    color: var(--text);
+    background: var(--qp-tab-active-bg);
+    box-shadow: 0 1px 3px -1px var(--shadow);
+}
+.qp-sidebar-tabs .icon, .qp-add-note .icon { flex: none; width: 14px; height: 14px; }
+
+.qp-sidebar-scroll {
+    padding: 0 var(--space-2xs) var(--space-2xs) var(--space-sm);
+    overflow: auto;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+}
+
+.qp-sidebar-scroll p {
+    margin: var(--space-xs);
+    color: var(--text-sub);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+}
+
+.qp-window .qp-sidebar-card {
+    display: flex;
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 54px;
+    margin-bottom: var(--space-2xs);
+    padding: var(--space-xs);
+    text-align: start;
+}
+
+.qp-image-thumb {
+    display: grid;
+    place-items: center;
+    flex: 0 0 48px;
+    height: 40px;
+    overflow: hidden;
+    background: var(--qp-group);
+    border-radius: var(--radius-sm);
+}
+
+.qp-image-thumb img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.qp-image-thumb img:not([src]) { visibility: hidden; }
+.qp-sidebar-card-text { flex: 1; min-width: 0; }
+.qp-sidebar-card-text :is(strong, small) {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.qp-sidebar-card-text strong { font-size: var(--text-sm); font-weight: 600; }
+.qp-image-card small { color: var(--text-sub); }
+.qp-window .qp-add-note { width: 100%; margin-bottom: var(--space-xs); font-size: var(--text-sm); }
+.qp-window .qp-note-card {
+    min-height: 50px;
+    padding-inline-start: var(--space-sm);
+    background: color-mix(in srgb, var(--sticky-bg) 22%, var(--bg));
+    border-inline-start: 2px solid var(--sticky-border);
+}
+.qp-window .qp-note-card:hover { background: color-mix(in srgb, var(--sticky-bg) 28%, var(--surface)); }
+.qp-note-picker { display: grid; gap: var(--space-2xs); max-height: 32vh; overflow: auto; margin-bottom: var(--space-xs); }
+.qp-dialog .qp-note-choice { justify-content: flex-start; white-space: normal; min-height: 34px; text-align: start; }
+
+.qp-image-preview {
+    position: absolute;
+    z-index: 4;
+    inset-block: var(--space-xs);
+    inset-inline-end: var(--qp-sidebar-width);
+    width: min(390px, calc(100% - var(--qp-sidebar-width)));
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    min-width: 0;
+    padding: var(--space-xs);
+    gap: var(--space-2xs);
+    overflow: hidden;
+}
+.qp-image-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-width: 0;
+    padding-inline: var(--space-xs);
+}
+.qp-image-header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.qp-image-header .icon { width: 15px; height: 15px; }
+.qp-image-frame {
+    overflow: auto;
+    min-height: 0;
+    border-radius: var(--radius-sm);
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}
+.qp-image-frame[data-mode="fit"] { display: grid; place-items: center; }
+.qp-image-frame[data-mode="fit"] img { display: block; width: 100%; height: 100%; object-fit: contain; min-height: 0; }
+.qp-image-frame[data-mode="original"] img { display: block; max-width: none; }
+.qp-preview-actions { display: flex; flex-wrap: wrap; gap: var(--space-2xs); padding-block: var(--space-2xs); }
+.qp-preview-actions button { padding-block: var(--space-2xs); }
+
+.qp-receipt {
+    display: grid;
+    align-content: center;
+    gap: var(--space-xs);
+    padding: var(--space-sm) var(--space-md);
+    border: 1px solid var(--qp-line);
+    border-radius: var(--qp-frame-radius);
+    background: var(--qp-raised);
+}
+.qp-receipt header, .qp-receipt-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-xs); }
+.qp-receipt button {
+    border: 0;
+    border-radius: var(--qp-control-radius);
+    padding: var(--space-xs) var(--space-sm);
+    color: var(--text);
+    background: var(--surface);
+    cursor: pointer;
+}
+.qp-receipt button:hover { background: var(--surface-2); }
+.qp-receipt button:focus-visible { outline: 2px solid var(--accent); }
+.qp-receipt-actions button:first-child { background: var(--accent-bg); color: var(--accent); }
+.qp-receipt header button { display: grid; place-items: center; background: transparent; }
+.qp-receipt header .icon { width: 16px; height: 16px; }
+
+@media (width < 672px) {
+    .qp-content { grid-template-columns: minmax(0, 1fr); }
+    .qp-sidebar {
+        z-index: 3;
+        position: absolute;
+        inset: 0 0 0 auto;
+        width: var(--qp-sidebar-width);
+        margin: 0;
+        padding: var(--space-xs);
+        border: 1px solid var(--qp-line);
+        border-image: none;
+        border-radius: var(--qp-frame-radius);
+        background: var(--qp-flyout-bg);
+        backdrop-filter: var(--qp-surface-blur);
+        box-shadow: 0 4px 20px var(--shadow);
+    }
+    .qp-sidebar-tabs, .qp-sidebar-scroll { margin-inline: 0; padding-inline: var(--space-2xs); }
+    .qp-image-preview { width: min(390px, max(210px, calc(100% - var(--qp-sidebar-width)))); inset-inline-start: 0; inset-inline-end: auto; }
+}

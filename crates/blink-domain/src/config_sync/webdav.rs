@@ -86,6 +86,7 @@ pub fn normalize_root_url(input: &str) -> Result<String, SyncError> {
 pub struct WebDavClient {
     config: WebDavConfig,
     client: reqwest::Client,
+    panel_parent: Option<reqwest::Url>,
 }
 
 fn propfind() -> Method {
@@ -98,6 +99,17 @@ fn mkcol() -> Method {
 
 impl WebDavClient {
     pub fn new(config: WebDavConfig) -> Result<Self, SyncError> {
+        Self::build(config, None)
+    }
+
+    /// Keep the ordinary configuration head and snapshots outside the panel namespace.
+    pub fn for_quick_panel(mut config: WebDavConfig) -> Result<Self, SyncError> {
+        let parent = reqwest::Url::parse(&config.root).map_err(|_| SyncError::NotConfigured)?;
+        config.root = parent.join("quick-panel/").map_err(|_| SyncError::NotConfigured)?.into();
+        Self::build(config, Some(parent))
+    }
+
+    fn build(config: WebDavConfig, panel_parent: Option<reqwest::Url>) -> Result<Self, SyncError> {
         let url = reqwest::Url::parse(&config.root).map_err(|_| SyncError::NotConfigured)?;
         let host = url
             .host_str()
@@ -116,13 +128,15 @@ impl WebDavClient {
                 attempt.stop()
             }
         });
+        // The panel may never follow a redirect into the configuration namespace.
+        let redirect = if panel_parent.is_some() { reqwest::redirect::Policy::none() } else { redirect };
         let client = blink_infra::net::proxied_builder()
             .redirect(redirect)
             .build()
             .map_err(|e| SyncError::Network {
                 message: format!("HTTP 客户端构建失败: {e}"),
             })?;
-        Ok(Self { config, client })
+        Ok(Self { config, client, panel_parent })
     }
 
     pub fn config(&self) -> &WebDavConfig {
@@ -166,9 +180,9 @@ impl WebDavClient {
         request.send().await.map_err(map_reqwest_err)
     }
 
-    async fn collection_exists(&self, rel: &str, what: &str) -> Result<bool, SyncError> {
+    async fn collection_exists(&self, url: reqwest::Url, what: &str) -> Result<bool, SyncError> {
         match self
-            .send(propfind(), self.url(rel), None, vec![("Depth", "0".into())])
+            .send(propfind(), url, None, vec![("Depth", "0".into())])
             .await
         {
             Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 207 => Ok(true),
@@ -178,9 +192,9 @@ impl WebDavClient {
         }
     }
 
-    async fn mkcol(&self, rel: &str, what: &str) -> Result<(), SyncError> {
+    async fn mkcol(&self, url: reqwest::Url, what: &str) -> Result<(), SyncError> {
         let status = self
-            .send(mkcol(), self.url(rel), None, vec![])
+            .send(mkcol(), url, None, vec![])
             .await?
             .status();
         match status.as_u16() {
@@ -193,6 +207,39 @@ impl WebDavClient {
             _ => Err(map_status(status, &format!("创建 {what}"))),
         }
     }
+
+    async fn ensure_collection(&self, url: reqwest::Url, what: &str) -> Result<(), SyncError> {
+        if !self.collection_exists(url.clone(), what).await? {
+            self.mkcol(url, what).await?;
+        }
+        Ok(())
+    }
+
+    /// Some servers return a strong ETag but silently ignore conditional PUTs.
+    /// Probe both conditions on the uploaded candidate with the same bytes, so
+    /// even a server ignoring the conditions cannot overwrite either live head.
+    pub async fn verify_snapshot_preconditions(&self, name: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        validate_snapshot_name(name)?;
+        let url = self.url(&format!("snapshots/{name}"));
+        let tag = format!("\"not-the-snapshot-{}\"", super::model::snapshot_digest(bytes));
+        for (header, condition) in [("If-None-Match", "*".into()), ("If-Match", tag)] {
+            let response = self.send(Method::PUT, url.clone(), Some(bytes.to_vec()), vec![
+                ("Content-Type", "application/json".into()), (header, condition),
+            ]).await?;
+            match response.status().as_u16() {
+                412 => {}
+                200..=299 | 400 | 405 | 501 => return Ok(false),
+                _ => return Err(map_status(response.status(), "验证条件写")),
+            }
+        }
+        let response = self.send(Method::GET, url, None, vec![("Cache-Control", "no-cache".into())]).await?;
+        if !response.status().is_success() {
+            return Err(map_status(response.status(), "验证快照"));
+        }
+        let has_strong_etag = response.headers().get(reqwest::header::ETAG)
+            .and_then(|tag| tag.to_str().ok()).and_then(strong_etag).is_some();
+        Ok(has_strong_etag && read_bounded(response).await? == bytes)
+    }
 }
 
 #[async_trait::async_trait]
@@ -200,18 +247,17 @@ impl SyncStore for WebDavClient {
     /// 确保布局：根集合存在（不存在则 MKCOL 创建，RFC 4918 §9.3.1 会创建
     /// 缺失中间集合）、`snapshots/` 存在。同名文件冲突报错不覆盖。
     async fn ensure_layout(&self) -> Result<(), SyncError> {
-        if !self.collection_exists("", "根目录").await? {
-            self.mkcol("", "blink/ 目录").await?;
+        if let Some(parent) = &self.panel_parent {
+            self.ensure_collection(parent.clone(), "blink/ 目录").await?;
         }
-        if !self.collection_exists("snapshots/", "snapshots").await? {
-            self.mkcol("snapshots/", "snapshots/ 目录").await?;
-        }
-        Ok(())
+        self.ensure_collection(self.url(""), "同步根目录").await?;
+        self.ensure_collection(self.url("snapshots/"), "snapshots/ 目录").await
     }
 
     /// 读 head；None = 不存在。返回强 ETag（弱 `W/` 标签不作 CAS 依据）。
     async fn read_head(&self) -> Result<Option<HeadInfo>, SyncError> {
-        let resp = self.send(Method::GET, self.url("head.json"), None, vec![]).await?;
+        let resp = self.send(Method::GET, self.url("head.json"), None,
+            vec![("Cache-Control", "no-cache".into())]).await?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -226,7 +272,7 @@ impl SyncStore for WebDavClient {
         let bytes = read_bounded(resp).await?;
         let head: SyncHead = serde_json::from_slice(&bytes).map_err(|e| {
             SyncError::RemoteConflict {
-                message: format!("远端 blink/head.json 不是本应用可识别格式: {e}"),
+                message: format!("远端 head.json 不是本应用可识别格式: {e}"),
             }
         })?;
         Ok(Some(HeadInfo { head, etag }))
@@ -305,14 +351,14 @@ impl WebDavClient {
     }
 }
 
-/// 强 ETag 提取（`W/"..."` 弱标签不能作条件写依据，忽略）。
+/// 条件写只接受带引号的单个强 ETag。
 pub(crate) fn strong_etag(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("W/") || trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    let trimmed = raw.trim_matches([' ', '\t']);
+    let value = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+        .then(|| trimmed.to_owned())
 }
 
 fn validate_snapshot_name(name: &str) -> Result<(), SyncError> {
@@ -434,10 +480,13 @@ mod tests {
     }
 
     #[test]
-    fn strong_etag_filters_weak_tags() {
+    fn strong_etag_accepts_only_a_single_quoted_entity_tag() {
         assert_eq!(strong_etag("\"abc\""), Some("\"abc\"".into()));
-        assert_eq!(strong_etag(" W/\"abc\" "), None);
-        assert_eq!(strong_etag(""), None);
+        assert_eq!(strong_etag(" \"\"\t"), Some("\"\"".into()));
+        assert_eq!(strong_etag("\"*\""), Some("\"*\"".into()));
+        for invalid in ["*", " W/\"abc\" ", "", "\"", "abc", "\"a b\"", "\"a\", \"b\""] {
+            assert_eq!(strong_etag(invalid), None, "{invalid:?}");
+        }
     }
 
     #[test]
@@ -502,6 +551,33 @@ mod tests {
         assert!(raw.starts_with("GET /dav/blink/head.json HTTP"));
         // hyper 输出小写头名；断言大小写不敏感。
         assert!(raw.to_ascii_lowercase().contains("authorization: basic "));
+    }
+
+    #[tokio::test]
+    async fn panel_head_uses_an_independent_collection() {
+        let (addr, task) = spawn_one_shot("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+        let client = WebDavClient::for_quick_panel(WebDavConfig {
+            root: format!("http://{addr}/dav/blink/"),
+            username: "u".into(),
+            password: "p".into(),
+        }).unwrap();
+        assert!(client.read_head().await.unwrap().is_none());
+        let raw = task.await.unwrap().remove(0);
+        assert!(raw.starts_with("GET /dav/blink/quick-panel/head.json HTTP"));
+    }
+
+    #[tokio::test]
+    async fn panel_probe_detects_ignored_preconditions_without_putting_head() {
+        let (addr, task) = spawn_one_shot("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+        let client = WebDavClient::for_quick_panel(WebDavConfig {
+            root: format!("http://{addr}/blink/"),
+            username: "u".into(),
+            password: "p".into(),
+        }).unwrap();
+        assert!(!client.verify_snapshot_preconditions("1.json", b"{}").await.unwrap());
+        let raw = task.await.unwrap().remove(0);
+        assert!(raw.starts_with("PUT /blink/quick-panel/snapshots/1.json HTTP"));
+        assert!(raw.to_ascii_lowercase().contains("if-none-match: *"));
     }
 
     #[tokio::test]
@@ -620,7 +696,7 @@ mod tests {
             password: "p".into(),
         })
         .unwrap();
-        let err = client.mkcol("", "blink/ 目录").await.unwrap_err();
+        let err = client.mkcol(client.url(""), "blink/ 目录").await.unwrap_err();
         assert!(matches!(err, SyncError::RemoteConflict { .. }));
         let raw = task.await.unwrap().remove(0);
         assert!(raw.starts_with("MKCOL /blink/ HTTP"));

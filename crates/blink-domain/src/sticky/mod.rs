@@ -254,6 +254,29 @@ impl StickyService {
         Ok(updated_at)
     }
 
+    pub async fn set_visible_if_current(
+        &self,
+        id: &str,
+        visible: bool,
+        revision: i64,
+    ) -> Result<i64, StickyError> {
+        use blink_infra::data::sticky::StickyWriteOutcome;
+
+        let outcome = blink_infra::data::sticky::set_visible_checked(
+            &self.history_pool, id, visible, Some(revision),
+        ).await.map_err(|detail| StickyError::Db { detail })?;
+        match outcome {
+            StickyWriteOutcome::Applied { updated_at } => Ok(updated_at),
+            StickyWriteOutcome::NotFound => Err(StickyError::NotFound { id: id.to_owned() }),
+            StickyWriteOutcome::Trashed => Err(StickyError::Trashed { id: id.to_owned() }),
+            StickyWriteOutcome::Conflict { actual_updated_at } => Err(StickyError::Conflict {
+                id: id.to_owned(),
+                expected_updated_at: revision,
+                actual_updated_at,
+            }),
+        }
+    }
+
     /// 将便签移入回收站（软删除，0.17.7）。
     ///
     /// `trashed=true` + `deleted_at=now`，保留数据。调用后窗口应 hide。

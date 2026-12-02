@@ -8,6 +8,7 @@ pub mod command_error; // 0.14.7 W3：IPC 边界的结构化错误协议
 pub mod commands;
 pub mod config;
 pub mod config_sync_service; // 0.28.6：WebDAV 配置同步应用服务（SyncLocalEnv 实现）
+pub(crate) mod quick_panel;
 pub mod gif_service; // 0.28.7：GIF 录制编排（会话/控制条/编辑时间轴/导出分派）
 pub mod gif_draft; // 0.28.23：录制编辑进度草稿（防抖保存/身份校验恢复）
 pub mod media_service; // 0.28.18：单活跃媒体任务、身份/取消与可查询终态

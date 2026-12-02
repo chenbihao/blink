@@ -24,8 +24,11 @@ pub async fn get_config(app: tauri::AppHandle) -> Result<serde_json::Value, Stri
     ConfigStore::get_checked::<crate::app::config::SearchConfig>(pool).await?;
     ConfigStore::get_checked::<crate::infra::data::clipboard::ClipboardConfig>(pool).await?;
     let cfg = crate::app::config::get_config(pool).await;
+    let main_window_opacity =
+        crate::app::setting_service::main_window_opacity(cfg.window_acrylic, cfg.window_opacity);
     let mut value = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
     value["auto_start_registration_skipped"] = serde_json::json!(cfg!(debug_assertions));
+    value["main_window_opacity"] = serde_json::json!(main_window_opacity);
     Ok(value)
 }
 
@@ -279,7 +282,13 @@ async fn set_config_value(
             let bindings: crate::domain::chord::ChordBindings =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
             let registry = app.state::<std::sync::Arc<crate::domain::chord::ChordRegistry>>();
-            let language = crate::app::config::get_config(pool).await.language;
+            let config = crate::app::config::get_config(pool).await;
+            let language = config.language;
+            let expected = expected
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(config.chord_bindings);
             // 0.25.5：IPC 校验与系统注册层共用白名单，不能绕过 UI 全局占用裸输入键。
             for (id, combo) in registry.global_hotkey_combos(&bindings) {
                 if !crate::infra::platform::hotkey::is_supported_global_hotkey(
@@ -294,7 +303,10 @@ async fn set_config_value(
                 }
             }
             // 既有检查：chord 生效键互相重复
-            if let Some(conflict) = registry.binding_conflicts(&bindings).first() {
+            if let Some(conflict) = registry
+                .binding_conflicts_for_update(&expected, &bindings)
+                .first()
+            {
                 return Err(registry.describe_binding_conflict(conflict, &language));
             }
             // 0.22.12：全局快捷键冲突 + 主热键跨检查（0.26.18：旧方向键长名归一后再比）
@@ -308,11 +320,7 @@ async fn set_config_value(
             {
                 return Err(registry.describe_binding_conflict(conflict, &language));
             }
-            let expected = expected
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| e.to_string())?;
-            crate::app::config::update_chord_bindings_checked(pool, bindings.clone(), expected)
+            crate::app::config::update_chord_bindings_checked(pool, bindings, Some(expected))
                 .await?;
             crate::app::config::refresh_input_config(&app).await;
             tracing::info!("Chord 键位绑定已更新");

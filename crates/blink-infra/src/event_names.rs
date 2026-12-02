@@ -17,6 +17,12 @@ pub struct EventNames;
 impl EventNames {
     // ── 窗口生命周期 ──
     pub const SHOWN: &str = "blink://shown";
+    pub const QUICK_PANEL_OPEN_FAILED: &str = "blink://quick-panel-open-failed";
+    pub const QUICK_PANEL_DROP: &str = "blink://quick-panel-drop";
+    pub const QUICK_PANEL_SIDEBAR_CHANGED: &str = "blink://quick-panel-sidebar-changed";
+    pub const QUICK_PANEL_LAYOUT_CHANGED: &str = "blink://quick-panel-layout-changed";
+    pub const QUICK_PANEL_NOTE_HIDE: &str = "blink://quick-panel-note-hide";
+    pub const PIN_WINDOW_CLOSED: &str = "blink://pin-window-closed";
     pub const HIDDEN: &str = "blink://hidden";
 
     // ── 输入状态 ──
@@ -94,6 +100,8 @@ impl EventNames {
 
     // ── 配置 ──
     pub const CONFIG_CHANGED: &str = "blink://config-changed";
+    /// 主窗口启动磨砂已提交，payload 为可直接绘制的底色不透明度。
+    pub const MAIN_WINDOW_GLASS_READY: &str = "blink://main-window-glass-ready";
 
     // ── 提示词库（0.27.5）──
     /// payload 含 scope，设置页/Chat/Editor 按需刷新缓存。

@@ -69,6 +69,9 @@ fn main() {
         .on_page_load(|window, payload| match payload.event() {
             tauri::webview::PageLoadEvent::Started => {
                 infra::platform::window::mark_window_page_loading(window.label());
+                if window.label() == app::quick_panel::LABEL {
+                    app::quick_panel::loading(window.app_handle());
+                }
             }
             tauri::webview::PageLoadEvent::Finished => {
                 infra::platform::window::mark_window_page_ready(window.app_handle(), window.label());
@@ -92,6 +95,7 @@ fn main() {
             // path 段形如 "/C%3A%5C..."，去掉前导 '/' 后做 percent-decode 还原真实路径。
             let raw = request.uri().path().trim_start_matches('/').to_string();
             let path = percent_decode(&raw);
+            let large_icon = request.uri().query() == Some("size=64");
             // tracing::debug!(%path, "blink-icon: 收到图标请求");
             tauri::async_runtime::spawn(async move {
                 let path_for_log = path.clone();
@@ -109,6 +113,8 @@ fn main() {
                             .and_then(crate::infra::platform::icon::get_stock_icon_png)
                     } else if let Some(browser) = path.strip_prefix("browser:") {
                         crate::infra::platform::icon::get_browser_icon_png(browser)
+                    } else if large_icon {
+                        crate::infra::platform::icon::get_quick_panel_icon_png(&path)
                     } else {
                         crate::infra::platform::icon::get_icon_png(&path)
                             .or_else(|| crate::infra::platform::icon::get_stock_icon_png(SIID_APPLICATION))
@@ -122,6 +128,10 @@ fn main() {
                         .status(200)
                         .header("Content-Type", "image/png")
                         .body(bytes)
+                        .unwrap(),
+                    None if large_icon => tauri::http::Response::builder()
+                        .status(204)
+                        .body(Vec::new())
                         .unwrap(),
                     None => {
                         tracing::debug!(path = %path_for_log, "blink-icon: 兜底图标也未取到，返回 404");
@@ -711,6 +721,7 @@ struct StartupUi {
 
 // 保持独立的增量检查边界，避免 Builder / IPC 注册改动重算完整初始化函数。
 fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Error>> {
+    app.manage(app::quick_panel::Panel::new());
     // 启动总耗时（setup 结束时手动记录，因为 setup 在同步上下文，没有 runtime 句柄）
     let startup_start = std::time::Instant::now();
     // 初始化 DB 四层拆分（0.12.0 §2.2）——config/history/ai/cache 各独立 pool
@@ -745,7 +756,13 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     #[cfg(windows)]
     {
         tracing::info!("startup: creating main window");
-        infra::platform::window::create_main_window(app.handle(), app_config.window_opacity)?;
+        infra::platform::window::create_main_window(
+            app.handle(),
+            app::setting_service::main_window_opacity(
+                app_config.window_acrylic,
+                app_config.window_opacity,
+            ),
+        )?;
     }
 
     app.manage(StartupUi {
@@ -808,12 +825,6 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
             let hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
             infra::platform::window::install_sysmenu_blocker(hwnd);
             infra::platform::window::enable_rounded_corners(hwnd);
-            if app::setting_service::window_glass_enabled(
-                app_config.window_acrylic,
-                app_config.window_opacity,
-            ) {
-                infra::platform::window::set_main_glass(hwnd, true);
-            }
         }
         w.on_window_event(move |event| {
             match event {
@@ -825,6 +836,12 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
                 _ => {}
             }
         });
+        if app::setting_service::window_glass_enabled(
+            app_config.window_acrylic,
+            app_config.window_opacity,
+        ) {
+            tauri::async_runtime::spawn(app::setting_service::initialize_main_glass(w));
+        }
     }
 
     // 0.26.20 更新提醒状态：启动一次 DB 读，managed cell 供唤起路径盖章
@@ -856,6 +873,16 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
         .on_menu_event(|app, event| match event.id().as_ref() {
             // 0.17.2：托盘菜单第一项"显示主窗口"，走 invoke 全流程拉起搜索框
             "show_main" => app::window_orchestrator::invoke(app),
+            "quick_panel" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = app::quick_panel::invoke_local(
+                        &app, app::quick_panel::OPEN_CAPABILITY, serde_json::json!({}),
+                    ).await {
+                        tracing::warn!(%error, "quick panel tray activation failed");
+                    }
+                });
+            }
             "settings" => open_settings(app),
             "sticky_manager" => {
                 let _ = crate::infra::platform::window::show_sticky_manager_window(app);
@@ -1585,7 +1612,7 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     }
 
     // 后台预热次级窗口（1s 延迟，不阻塞启动；WebView2 冷启动 300~400ms → 预热后 show <50ms）
-    infra::platform::window::preheat_secondary_windows(app.handle().clone());
+    infra::platform::window::preheat_secondary_windows(app.handle().clone(), app::quick_panel::preheat);
 
     // 0.25.20：清扫脚本解释器孤儿 staging（上次安装中断的残留；
     // 独立线程，不阻塞主链路）
@@ -2066,6 +2093,35 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
 // 所有命令仍由同一个 handler 注册；独立函数便于复用未变化的检查结果。
 fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        app::quick_panel::quick_panel_show,
+        app::quick_panel::quick_panel_ready,
+        app::quick_panel::quick_panel_focused,
+        app::quick_panel::quick_panel_hide,
+        app::quick_panel::quick_panel_reset_size,
+        app::quick_panel::quick_panel_snapshot,
+        app::quick_panel::quick_panel_edit,
+        app::quick_panel::quick_panel_pick,
+        app::quick_panel::search::quick_panel_search,
+        app::quick_panel::search::quick_panel_cancel_search,
+        app::quick_panel::search::quick_panel_choose,
+        app::quick_panel::pin::quick_panel_pin_result,
+        app::quick_panel::pin::quick_panel_show_pin,
+        app::quick_panel::pin::quick_panel_viewport,
+        app::quick_panel::drop_input::quick_panel_receive_drop,
+        app::quick_panel::drop_input::quick_panel_plan_drop,
+        app::quick_panel::drop_input::quick_panel_commit_drop,
+        app::quick_panel::quick_panel_open,
+        app::quick_panel::sync::quick_panel_sync,
+        app::quick_panel::sync::quick_panel_approve_target,
+        app::quick_panel::image_shelf::quick_panel_stage_image,
+        app::quick_panel::image_shelf::quick_panel_image,
+        app::quick_panel::image_shelf::quick_panel_image_action,
+        app::quick_panel::image_shelf::quick_panel_receipt_ready,
+        app::quick_panel::image_shelf::quick_panel_receipt_action,
+        app::quick_panel::sidebar::quick_panel_sidebar,
+        app::quick_panel::sidebar::quick_panel_sidebar_edit,
+        app::quick_panel::sidebar::quick_panel_note_candidates,
+        app::quick_panel::sidebar::quick_panel_desktop_note,
         app::commands::hide_window,
         app::commands::hide_settings_window,
         app::commands::search_apps,

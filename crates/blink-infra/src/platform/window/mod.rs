@@ -16,7 +16,10 @@ mod main_placement;
 mod main_glass;
 
 #[cfg(target_os = "windows")]
-pub use main_glass::{release_main_glass, resize_main_glass, set_main_glass, shutdown_main_glass};
+pub use main_glass::{
+    prepare_window_glass, release_main_glass, release_quick_panel_glass, resize_main_glass,
+    resize_quick_panel_glass, shutdown_main_glass,
+};
 
 #[cfg(target_os = "windows")]
 pub use main_placement::{
@@ -45,7 +48,8 @@ pub use windows::{
     ack_chat_prefill, apply_cloak, center_of_active_monitor, clamp_context_menu, clamp_context_menu_at,
     clamp_to_work_area, compute_cursor_titlebar_position, create_main_window, destroy_sticky_window,
     enable_rounded_corners, flush_all_sticky_windows, force_topmost, get_foreground_hwnd,
-    get_or_create_context_menu_window, get_pin_image_by_label, get_pin_image_png,
+    close_pin_if_current, get_or_create_context_menu_window, get_pin_image_png,
+    get_pin_snapshot, get_sticky_window, restore_pin_window,
     get_pin_window_rect, get_pin_window_work_area, get_primary_monitor_center, get_or_create_window, hide, hide_chat_window_primitive,
     hide_for_screenshot, hide_image_editor_window, hide_screenshot_overlay, hide_sticky_window,
     hide_voice_overlay, install_sysmenu_blocker, is_app_exiting, is_left_button_down, is_main_ai_active, is_terminal_window,

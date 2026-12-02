@@ -659,6 +659,15 @@ mod browser_icon_tests {
     }
 }
 
+impl BookmarkEngine {
+    pub(super) fn search_for_panel(&self, query: &str) -> Vec<SearchItem> {
+        if !self.config.read().unwrap().enabled {
+            return Vec::new();
+        }
+        fuzzy_ranked(self.entries(), query, TAKEOVER_LIMIT)
+    }
+}
+
 #[async_trait::async_trait]
 impl SearchEngine for BookmarkEngine {
     fn id(&self) -> &'static str {

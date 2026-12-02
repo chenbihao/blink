@@ -42,9 +42,9 @@
 
 > **铁则**：静态系统窗口在启动后异步预创建并隐藏（`visible:false`），首次 show 复用预创建的 webview；动态窗口遵循下述例外，不按数量全量预热。
 
-- **预热范围**：`chord-screenshot` / `context-menu` / `voice-overlay` / `chord-pin` / `chat` / `settings` / `content-editor` / `sticky-manager` — 8 个静态 label 窗口全部预热
+- **预热范围**：`chord-screenshot` / `context-menu` / `voice-overlay` / `chord-pin` / `chat` / `settings` / `content-editor` / `sticky-manager` / `quick-panel` — 9 个静态 label 窗口全部预热
 - **例外**：动态便签窗口（`sticky-{id}`）和独立插件窗口按需创建、重复唤起复用，关闭先隐藏；不随安装数量全量预热，不默认每插件独立 WebView2 环境。插件窗口须有数量/缓存预算，优先回收隐藏空闲窗，不抢关可见的未交付会话；唤起重置与草稿策略见 [0.28 §3.2](../phases/0.28-plugin-platform-and-tools.md)。single-flight、ready 交接和焦点要求仍适用
-- **时序**：预热在启动 3s 后异步执行（`preheat_secondary_windows`），不阻塞 Alt+Space 主链路
+- **时序**：预热由 `preheat_secondary_windows` 在启动后延迟异步执行，不阻塞 Alt+Space 主链路
 - **创建 single-flight**：同一 label 的预热与用户唤起必须共用统一的 `get_or_create` 入口，并按 label 串行化“二次检查 + build”；禁止各路径独立执行 `get_webview_window().is_none() → build()`。并发调用只能有一个创建者，其余调用等待后复用同一窗口；创建失败必须释放创建态，允许后续重试
 - **锁粒度**：创建锁只覆盖同一 label 的“检查 + build”，不得跨 label 串行化全部窗口，也不得覆盖后续 `show` / `focus` / `emit`；预热不得持有 Alt+Space 主链路需要的全局锁
 - **存在不等于就绪**：窗口对象已创建（native/webview created）与前端监听器已注册（frontend ready）是两种状态。`show` 可在创建完成后执行；依赖前端监听器的首次 payload/event 必须通过 pending state、前端主动 pull 或显式 ready handshake 兜底，禁止假设 `build()` 返回后事件一定可达
@@ -52,7 +52,7 @@
 - **容错**：预热失败打 `warn!` 日志但不阻断，用户唤起仍通过同一 `get_or_create` 入口重试；等待创建、复用、失败与重试需有适量结构化日志
 - **窗口级初始化只执行一次**：`on_window_event`、系统菜单拦截、圆角等初始化必须收敛到统一创建成功钩子，或使用幂等 `ensure_*`；不得依赖“必定由预热创建”或“必定由用户路径创建”的分支假设
 - **settings 特殊初始化**：`strip_window_border` + `enable_rounded_corners` 必须纳入统一创建成功钩子或幂等 `ensure_*`，预热创建与用户 fallback 创建不得产生不同外观
-- **内存预算**：8 个预热窗口 + 动态便签，常驻内存 < 300MB（WebView2 每窗口 ~10-20MB）
+- **内存预算**：9 个预热窗口 + 动态便签，常驻内存 < 300MB（WebView2 每窗口 ~10-20MB）
 
 **插件主题注入**：宿主提供完整 tokens → 有效主题 → 公共页面基础样式；`auto` 须解析为实际主题，资产缺失须有明确失败/主题回退，禁止输出不存在的 auto.css。开发与发布模式分别验证资产可达性；页面与桥接权限边界见 spec-architecture §A7.5。
 
@@ -153,7 +153,7 @@
 > **跨版本重复踩坑**：0.12.8 对话窗口踩过，0.17.7 便签管理界面又踩——分数缩放（125%/150%）下透明背景窗口的 GPU 光栅化 tile 边界会产生斜线伪影，肉眼看着像 italic 但根因不是 `font-style`。
 
 - **次级窗口 `background_color` 必须设不透明色**（`windows.rs` 的 `create_*_window` 已统一设置；新建窗口勿漏）
-- **例外仅限需要透出系统磨砂层的窗口**（主窗口 `main`、右键菜单 `context-menu`）：建窗 `transparent(true)` + `shadow(false)`，页面背景保持透明、用 `var(--bg-glass)` 绘制底色。系统阴影会让无边框窗口的客户区内缩，玻璃层与页面内容错位。页面须显式声明 `--glass-opacity: 1`（token 层默认 0.85），由脚本按「磨砂质感」与窗口透明度写入。设置页、便签、对话窗等其他次级内容窗口仍须不透明
+- **例外仅限需要透出系统磨砂层的窗口**（主窗口 `main`、右键菜单 `context-menu`、快捷面板 `quick-panel`）：建窗 `transparent(true)` + `shadow(false)`，页面背景保持透明、用 `var(--bg-glass)` 绘制底色。系统阴影会让无边框窗口的客户区内缩，玻璃层与页面内容错位。页面须显式声明 `--glass-opacity: 1`（token 层默认 0.85），由脚本按「磨砂质感」与窗口透明度写入。设置页、便签、对话窗等其他次级内容窗口仍须不透明
 - **避免 `opacity:0` + `transform` 创建合成层**做显隐——用 `visibility:hidden` 或 `.hidden` class 替代
 - **中文文本容器补 `font-style: normal` 作防御**——即便没显式写 italic，防止继承链意外触发
 - 若怀疑出现斜线，先查窗口透明背景 + DPI 缩放，**别先归因为 italic**
@@ -387,7 +387,7 @@
 - [ ] 程序化整串写入输入框后显式滚到末尾？假设浏览器跟随光标 → ❌（§5.8）
 - [ ] 跨屏浮层明确区分物理像素与 CSS 像素，并从实际 Canvas/DOM 尺寸求 `renderScale`？直接套 `devicePixelRatio` → ❌
 - [ ] 浮动 UI 的定位/钳制使用缩放后的视觉尺寸？内容可越界时仍保留可见控制面和拖拽入口？（§5.6）
-- [ ] 新窗口 `background_color` 设了不透明色？透明背景 + 分数 DPI 缩放 → tile seam 斜线（§3.4；透出磨砂层的主窗口与右键菜单除外）
+- [ ] 新窗口 `background_color` 设了不透明色？透明背景 + 分数 DPI 缩放 → tile seam 斜线（磨砂窗口按 §3.4 例外处理）
 - [ ] 显隐用 `opacity:0 + transform` 创建合成层？→ 改 `visibility:hidden` 或 `.hidden` class（§3.4）
 - [ ] 屏蔽了不该出现的原生浏览器右键菜单？需要自定义右键时用 CSS 弹层 + `preventDefault`，不裸留原生菜单
 - [ ] 持久化内容失焦/隐藏/关闭前 flush 了？退出与用户关窗口用 `IS_APP_EXITING` 区分了？（§5.4）

@@ -55,8 +55,13 @@ html, body {
     color: var(--accent);
 }
 
-.context-menu-item:hover {
+.context-menu-item:hover, .context-menu-item:focus-visible {
     background: var(--surface);
+}
+
+.context-menu-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 .context-menu-item.danger {

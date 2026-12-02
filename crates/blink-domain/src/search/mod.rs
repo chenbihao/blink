@@ -18,13 +18,13 @@
 //! pub struct LinuxAppScanner { /* xdg/desktop files */ }
 //! ```
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 结果项可执行的动作类型（决定 Enter 行为 + 提示栏文案）。
 /// 与 is_calc（产生方式/样式标识）正交：计算结果 is_calc=true 且 action.kind=Copy。
 /// 0.2.2 迁 SearchItem 时并入带 payload 的 SearchAction（见 0.2 设计 §2.1）。
 /// 0.8.0 §1.3 加 `Run`：内置动作 id 分派，替代原 `__BLINK_ACTION_XXX__` 魔法串。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ActionKind {
     /// 打开应用/快捷方式/文件
@@ -44,7 +44,7 @@ pub enum ActionKind {
 ///
 /// `rename_all = "camelCase"` 让 `run_id` → `runId`、`run_arg` → `runArg`、
 /// `hit_id` → `hitId`，与前端 JS 的 camelCase 访问一致。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Action {
     pub kind: ActionKind,

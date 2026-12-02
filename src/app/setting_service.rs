@@ -2,6 +2,8 @@
 //!
 //! 设置页 command 与 AI Capability 都通过这里完成持久化、运行时热更新和通知。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager};
 
@@ -13,6 +15,7 @@ use crate::domain::event_names::EventNames;
 use crate::infra::data::clipboard::{self, ClipboardConfig};
 
 static SETTING_UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MAIN_GLASS_READY: AtomicBool = AtomicBool::new(false);
 
 pub async fn list_managed_settings(app: &tauri::AppHandle) -> Vec<ManagedSetting> {
     let pool = &app.state::<crate::infra::data::DbPools>().config;
@@ -222,7 +225,7 @@ pub async fn apply_window_acrylic(
 pub async fn reset_app_config(app: &tauri::AppHandle) -> Result<(), String> {
     let _guard = SETTING_UPDATE_LOCK.lock().await;
     crate::app::autostart::reset(app, &crate::app::config::AppConfig::default()).await?;
-    queue_app_glass(app, false);
+    sync_app_glass(app, 1.0).await;
     Ok(())
 }
 
@@ -271,17 +274,43 @@ async fn update_appearance(
 ) -> Result<(), String> {
     let pool = &app.state::<crate::infra::data::DbPools>().config;
     let appearance = ConfigStore::update(pool, edit).await?;
-    queue_app_glass(
+    sync_app_glass(
         app,
-        window_glass_enabled(appearance.window_acrylic, appearance.window_opacity),
-    );
+        window_glass_opacity(appearance.window_acrylic, appearance.window_opacity),
+    )
+    .await;
     emit_changed(app, "app.appearance");
     Ok(())
 }
 
-/// 「磨砂质感」只在窗口透明度低于 100% 时生效；主窗口与右键菜单共用这条判定。
+/// 「磨砂质感」只在窗口透明度低于 100% 时生效。
 pub fn window_glass_enabled(window_acrylic: bool, window_opacity: f64) -> bool {
     window_acrylic && window_opacity < 1.0
+}
+
+pub fn main_window_opacity(window_acrylic: bool, window_opacity: f64) -> f64 {
+    if window_acrylic && !MAIN_GLASS_READY.load(Ordering::Acquire) {
+        1.0
+    } else {
+        window_opacity
+    }
+}
+
+pub(crate) async fn initialize_main_glass(window: tauri::WebviewWindow) {
+    let _guard = SETTING_UPDATE_LOCK.lock().await;
+    let app = window.app_handle();
+    let pool = &app.state::<crate::infra::data::DbPools>().config;
+    let appearance = ConfigStore::get::<AppearanceConfig>(pool).await;
+    let enabled = window_glass_enabled(appearance.window_acrylic, appearance.window_opacity);
+    if sync_main_glass(&window, enabled).await
+        && let Err(error) = app.emit_to(
+            window.label(),
+            EventNames::MAIN_WINDOW_GLASS_READY,
+            appearance.window_opacity,
+        )
+    {
+        tracing::warn!(%error, "发送主窗口磨砂就绪通知失败");
+    }
 }
 
 /// 交给前端绘制的底色不透明度：磨砂生效时沿用窗口透明度，否则保持不透明。
@@ -293,11 +322,45 @@ pub fn window_glass_opacity(window_acrylic: bool, window_opacity: f64) -> f64 {
     }
 }
 
-/// 主窗口与右键菜单一起切换；尚未创建的窗口由右键菜单的显示路径幂等补挂。
-fn queue_app_glass(app: &tauri::AppHandle, enabled: bool) {
-    for label in ["main", "context-menu"] {
-        crate::infra::platform::window::queue_window_glass(app, label, enabled);
+/// 隐藏预热或首次唤起时，先提交原生合成，再把可用的透明度交给页面。
+pub(crate) async fn initialize_quick_panel_glass(window: &tauri::WebviewWindow) {
+    let _guard = SETTING_UPDATE_LOCK.lock().await;
+    let pool = &window.app_handle().state::<crate::infra::data::DbPools>().config;
+    let appearance = ConfigStore::get::<AppearanceConfig>(pool).await;
+    crate::app::quick_panel::apply_glass(
+        window,
+        window_glass_opacity(appearance.window_acrylic, appearance.window_opacity),
+    )
+    .await;
+}
+
+async fn sync_app_glass(app: &tauri::AppHandle, opacity: f64) {
+    let enabled = opacity < 1.0;
+    crate::infra::platform::window::queue_window_glass(app, "context-menu", enabled);
+    if let Some(window) = app.get_webview_window("main") {
+        sync_main_glass(&window, enabled).await;
     }
+    if let Some(window) = app.get_webview_window(crate::app::quick_panel::LABEL) {
+        crate::app::quick_panel::apply_glass(&window, opacity).await;
+    }
+}
+
+async fn sync_main_glass(window: &tauri::WebviewWindow, enabled: bool) -> bool {
+    let ready = MAIN_GLASS_READY.load(Ordering::Acquire);
+    if ready && enabled {
+        return true;
+    }
+    if !enabled {
+        MAIN_GLASS_READY.store(false, Ordering::Release);
+    }
+    let ready = crate::infra::platform::window::prepare_window_glass(window, enabled)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "主窗口磨砂合成未就绪");
+            false
+        });
+    MAIN_GLASS_READY.store(ready, Ordering::Release);
+    ready
 }
 
 async fn save_search(app: &tauri::AppHandle, cfg: &SearchConfig) -> Result<(), String> {

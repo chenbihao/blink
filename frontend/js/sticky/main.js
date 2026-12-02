@@ -21,6 +21,7 @@ import {
     closeStickyNote,
     getStickyNote,
     openContentEditor,
+    quickPanelDesktopNote,
     setStickyAlwaysOnTop,
     setStickyVisible,
     showStickyManager,
@@ -30,6 +31,7 @@ import {
     updateStickyGeometry,
 } from "../shared/api.js";
 import {createSwatchRow} from "./palette.js";
+import {tr as panelText} from "../quick-panel/strings.js";
 
 // ── 状态 ──────────────────────────────────────────────
 
@@ -76,8 +78,9 @@ function applyRevision(newUpdatedAt) {
     }
 }
 
-/** 内容保存防抖计时器 */
+/** 防抖计时器与最新未确认写入的正文版本 */
 let saveTimer = null;
+let pendingContent = null;
 
 /** 几何保存防抖计时器 */
 let geometryTimer = null;
@@ -432,6 +435,9 @@ async function loadStickyData() {
         // 0.20.7：初始化 revision 和 generation（spec-backend §7.5）
         stickyUpdatedAt = stickyNote.updatedAt ?? null;
         stickyGeneration++;
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        pendingContent = null;
 
         // 填充编辑器
         setContent(stickyNote.content || "");
@@ -647,50 +653,56 @@ function scheduleSave() {
     if (isLoading) return;
     // 0.23.1：编辑租约期间该便签由编辑器负责保存，本窗口不再写库
     if (editorLeaseActive) return;
+    pendingContent = Symbol();
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-        saveTimer = null; // 0.18.3 fix: 触发后清空，避免 flushSave 误判
+        saveTimer = null;
         saveContent();
     }, SAVE_DEBOUNCE_MS);
 }
 
 /** 立即保存内容 */
 async function saveContent() {
-    if (!stickyId) return;
-    const content = getContent();
-    const expectedRev = stickyUpdatedAt;
+    if (!stickyId || editorLeaseActive) return false;
+    const id = stickyId;
+    const hadPending = pendingContent !== null;
     return enqueueMutation(async (gen) => {
+        if (gen !== stickyGeneration || id !== stickyId || editorLeaseActive) return false;
+        if (hadPending && pendingContent === null) return true;
+        const pending = pendingContent;
         try {
-            const newUpdatedAt = await updateStickyContent(stickyId, content, expectedRev);
+            const content = getContent();
+            const newUpdatedAt = await updateStickyContent(id, content, stickyUpdatedAt);
             if (gen !== stickyGeneration) {
                 console.debug("[sticky] saveContent 回流时 generation 已变，丢弃结果");
-                return;
+                return false;
             }
             // P0-1：单调递增，防止乱序响应倒退 revision
             applyRevision(newUpdatedAt);
+            if (pendingContent === pending) pendingContent = null;
             // 0.20.0：内容保存后同步窗口标题（从派生标题跟随内容变化）
             syncWindowTitle(content);
+            return true;
         } catch (e) {
             // generation 变化后不再处理错误（窗口已复用）
-            if (gen !== stickyGeneration) return;
+            if (gen !== stickyGeneration) return false;
             const err = normalizeError(e);
             console.error(`[sticky] 保存内容失败 [${err.code}]: ${err.message}`);
             // 冲突时不动 stickyUpdatedAt——用户下次保存会再次冲突
             // 提示错误但不覆盖编辑器内容
             if (err.code === "conflict") {
                 showError("便签已被其他入口修改，请刷新后重试");
-            }
+            } else showError(panelText("noteSaveFailed"));
+            return false;
         }
     });
 }
 
 /** 强制 flush（失焦/隐藏前调用） */
 async function flushSave() {
-    if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-        await saveContent();
-    }
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    return pendingContent === null || (await saveContent() && pendingContent === null);
 }
 
 // ── 颜色面板 ──────────────────────────────────────────
@@ -819,7 +831,7 @@ function bindMoreMenu() {
     // 在编辑器中打开
     moreOpenEditor.addEventListener("click", async () => {
         moreMenu.hidden = true;
-        await flushSave();
+        if (!await flushSave()) return;
         try {
             // 0.23.1：结构化来源；正文与 revision 由后端从 DB 读取
             await openContentEditor({
@@ -841,7 +853,7 @@ function bindMoreMenu() {
     // 隐藏（仅隐藏窗口，不进回收站）
     moreHide.addEventListener("click", async () => {
         moreMenu.hidden = true;
-        await flushSave();
+        if (!await flushSave()) return;
         enqueueMutation(async (gen) => {
             try {
                 const newUpdatedAt = await setStickyVisible(stickyId, false);
@@ -1072,6 +1084,61 @@ function bindContextMenu() {
             hideContextMenu();
         }
     });
+    void listen(EVENTS.QUICK_PANEL_NOTE_HIDE, ({payload}) => {
+        if (payload?.id === stickyId) void stashInQuickPanel(payload.id, payload.request);
+    }, {target: getCurrentWindow()?.label});
+}
+
+let panelHideBusy = false;
+
+async function stashInQuickPanel(id, request = null) {
+    if (panelHideBusy || id !== stickyId) {
+        if (request !== null) {
+            await quickPanelDesktopNote(id, {kind: "hide_reply", request, revision: null}).catch(() => {});
+        }
+        return;
+    }
+    panelHideBusy = true;
+    const generation = stickyGeneration;
+    const surface = tiptapEditor?.view.dom ?? textareaEl;
+    if (surface) surface.inert = true;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    try {
+        await enqueueMutation(async gen => {
+            if (gen !== stickyGeneration || id !== stickyId) return;
+            let revision = null;
+            try {
+                const note = await getStickyNote(id);
+                if (gen !== stickyGeneration || !note || note.trashed) throw new Error("note_save_failed");
+                const content = getContent();
+                const pending = pendingContent;
+                revision = editorLeaseActive || note.content === content
+                    ? note.updatedAt
+                    : await updateStickyContent(id, content, stickyUpdatedAt);
+                if (gen !== stickyGeneration) return;
+                applyRevision(revision);
+                if (!editorLeaseActive && pendingContent === pending) pendingContent = null;
+                syncWindowTitle(content);
+            } catch {
+                if (request !== null) {
+                    await quickPanelDesktopNote(id, {kind: "hide_reply", request, revision: null}).catch(() => {});
+                }
+                throw new Error("note_save_failed");
+            }
+            const action = request === null ? {kind: "stash", revision} : {kind: "hide_reply", request, revision};
+            const result = await quickPanelDesktopNote(id, action);
+            if (gen === stickyGeneration) applyRevision(result.revision);
+        });
+    } catch (error) {
+        if (generation !== stickyGeneration) return;
+        const code = normalizeError(error).message;
+        if (pendingContent !== null && saveTimer === null) scheduleSave();
+        showError(panelText(code === "note_save_failed" ? "noteSaveFailed" : "noteHideFailed"));
+    } finally {
+        panelHideBusy = false;
+        if (surface) surface.inert = false;
+    }
 }
 
 function showContextMenu(x, y) {
@@ -1086,7 +1153,7 @@ function showContextMenu(x, y) {
     itemEditor.textContent = "在编辑器中打开";
     itemEditor.addEventListener("click", async () => {
         hideContextMenu();
-        await flushSave();
+        if (!await flushSave()) return;
         try {
             // 0.23.1：结构化来源；正文与 revision 由后端从 DB 读取
             await openContentEditor({
@@ -1143,13 +1210,49 @@ function showContextMenu(x, y) {
     });
     menu.appendChild(itemManager);
 
+    const noteId = stickyId;
+    const fixed = document.createElement("button");
+    fixed.className = "ctx-item";
+    fixed.textContent = panelText("fixNote");
+    fixed.disabled = !noteId;
+    let pinned = false;
+    if (noteId) {
+        void quickPanelDesktopNote(noteId, {kind: "status"}).then(status => {
+            if (!menu.isConnected || noteId !== stickyId) return;
+            pinned = status.fixed;
+            fixed.textContent = pinned
+                ? `${panelText("fixedNote")} · ${panelText("viewInPanel")}`
+                : panelText("fixNote");
+        }).catch(() => {});
+    }
+    fixed.addEventListener("click", async () => {
+        hideContextMenu();
+        if (noteId !== stickyId) return;
+        try {
+            await quickPanelDesktopNote(noteId, {kind: pinned ? "locate" : "fix"});
+        } catch {
+            if (noteId === stickyId) showError(panelText("noteFixFailed"));
+        }
+    });
+    menu.appendChild(fixed);
+
+    const stash = document.createElement("button");
+    stash.className = "ctx-item";
+    stash.textContent = panelText("stashNote");
+    stash.disabled = !noteId || panelHideBusy;
+    stash.addEventListener("click", () => {
+        hideContextMenu();
+        void stashInQuickPanel(noteId);
+    });
+    menu.appendChild(stash);
+
     // 隐藏
     const itemHide = document.createElement("button");
     itemHide.className = "ctx-item";
     itemHide.textContent = "隐藏";
     itemHide.addEventListener("click", async () => {
         hideContextMenu();
-        await flushSave();
+        if (!await flushSave()) return;
         enqueueMutation(async (gen) => {
             try {
                 const newUpdatedAt = await setStickyVisible(stickyId, false);
@@ -1172,7 +1275,7 @@ function showContextMenu(x, y) {
     itemDelete.textContent = "删除";
     itemDelete.addEventListener("click", async () => {
         hideContextMenu();
-        await flushSave();
+        if (!await flushSave()) return;
         try {
             await trashStickyNote(stickyId);
             const win = getCurrentWindow();
@@ -1298,6 +1401,7 @@ window.__stickyReset = function () {
     // 0.20.7：递增 generation 使旧便签的迟到保存结果失效
     stickyGeneration++;
     stickyUpdatedAt = null;
+    pendingContent = null;
     // P0-1：重置 mutation 队列，旧 mutation 的迟到响应不再干扰新便签
     mutationQueue = Promise.resolve();
     if (saveTimer) {

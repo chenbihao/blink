@@ -43,7 +43,7 @@ fn spare_borrow() -> &'static Mutex<std::collections::HashMap<String, String>> {
 // - PIN_SEQ：自增序号，为每个 spare 生成唯一 label（pin-spare-{N}）
 // - AVAILABLE_PIN_SPARE：当前空闲 spare 的 label（None = 无可用）
 // - PIN_SPARE_BORROW：已借出 spare 的 label → "pin" 固定值映射（pin 无持久化 id）
-// - LAST_PIN_LABEL：最近一次 pin 的窗口 label，供 refresh_pin_image 定位目标
+// - last_pin：普通贴图的最近一次窗口与会话，供截图翻译回填
 
 static PIN_SEQ: AtomicU64 = AtomicU64::new(0);
 static PIN_SPARE_BUILDING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -65,10 +65,9 @@ fn pin_spare_borrow() -> &'static Mutex<std::collections::HashMap<String, String
     PIN_SPARE_BORROW.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-static LAST_PIN_LABEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
-fn last_pin_label() -> &'static Mutex<Option<String>> {
-    LAST_PIN_LABEL.get_or_init(|| Mutex::new(None))
+fn last_pin() -> &'static Mutex<Option<(String, u64)>> {
+    static LAST: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
 }
 
 // 0.20.x：pin 来源打开编辑器时被临时降级的 pin 窗口 label。
@@ -93,12 +92,16 @@ static PIN_IMAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PIN_IMAGE_REGISTRY: OnceLock<Mutex<std::collections::HashMap<u64, PinImage>>> =
     OnceLock::new();
 
-/// 0.20.4：pin 窗口 label → image seq 映射。
-/// pin 窗口创建/刷新时写入，关闭时清除。
-static PIN_LABEL_TO_SEQ: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+#[derive(Clone)]
+pub struct PinSnapshot {
+    pub session: u64,
+    pub version: u64,
+    pub image: PinImage,
+}
 
-fn pin_label_to_seq() -> &'static Mutex<std::collections::HashMap<String, u64>> {
-    PIN_LABEL_TO_SEQ.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn active_pins() -> &'static Mutex<std::collections::HashMap<String, PinSnapshot>> {
+    static ACTIVE: OnceLock<Mutex<std::collections::HashMap<String, PinSnapshot>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// P6：pin 图片存储格式——PNG（有标注路径）或 raw BGRA（快路径）。
@@ -116,8 +119,7 @@ fn pin_image_registry() -> &'static Mutex<std::collections::HashMap<u64, PinImag
 
 /// 把图片存入进程内 registry，返回递增 seq 供 `blink-pin:///{seq}` URL 使用。
 ///
-/// registry 保留最近 8 条，超出时删除最旧的——pin 窗口 fetch 是同步的
-/// （协议 handler 直接读内存 Arc），store 后立即 eval，不存在旧条目被删前未 fetch 的竞态。
+/// registry 保留最近 8 个版本。仍打开的窗口另外持有当前版本。
 pub fn store_pin_image(image: PinImage) -> u64 {
     let seq = PIN_IMAGE_SEQ.fetch_add(1, Ordering::SeqCst);
     let mut reg = pin_image_registry().lock().unwrap();
@@ -133,7 +135,12 @@ pub fn store_pin_image(image: PinImage) -> u64 {
 
 /// 按 seq 取 pin 图片（供 `blink-pin://` 协议 handler 调用）。
 pub fn get_pin_image(seq: u64) -> Option<PinImage> {
-    pin_image_registry().lock().unwrap().get(&seq).cloned()
+    let recent = pin_image_registry().lock().unwrap().get(&seq).cloned();
+    recent.or_else(|| {
+        active_pins().lock().unwrap().values()
+            .find(|pin| pin.version == seq)
+            .map(|pin| pin.image.clone())
+    })
 }
 
 /// 已编码 PNG 缓存（seq → bytes）。
@@ -145,6 +152,14 @@ static PIN_PNG_CACHE: OnceLock<Mutex<std::collections::HashMap<u64, Arc<Vec<u8>>
 
 fn pin_png_cache() -> &'static Mutex<std::collections::HashMap<u64, Arc<Vec<u8>>>> {
     PIN_PNG_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cache_pin_png(seq: u64, png: &Arc<Vec<u8>>) {
+    let mut cache = pin_png_cache().lock().unwrap();
+    cache.insert(seq, Arc::clone(png));
+    if cache.len() > 8 && let Some(oldest) = cache.keys().min().copied() {
+        cache.remove(&oldest);
+    }
 }
 
 /// 全局编码锁：并发协议请求命中未编码图片时只编码一次（单飞）。
@@ -168,10 +183,7 @@ pub fn get_pin_image_png(seq: u64) -> Option<Arc<Vec<u8>>> {
     }
     match get_pin_image(seq)? {
         PinImage::Png(arc) => {
-            pin_png_cache()
-                .lock()
-                .unwrap()
-                .insert(seq, Arc::clone(&arc));
+            cache_pin_png(seq, &arc);
             Some(arc)
         }
         PinImage::Bgra(arc, w, h) => {
@@ -179,10 +191,7 @@ pub fn get_pin_image_png(seq: u64) -> Option<Arc<Vec<u8>>> {
                 Ok(png) => {
                     tracing::debug!(seq, w, h, "blink-pin: PNG 编码完成并缓存");
                     let png = Arc::new(png);
-                    pin_png_cache()
-                        .lock()
-                        .unwrap()
-                        .insert(seq, Arc::clone(&png));
+                    cache_pin_png(seq, &png);
                     Some(png)
                 }
                 Err(e) => {
@@ -199,6 +208,23 @@ mod tests_pin_png_cache {
     use super::*;
 
     /// Bgra 条目懒编码并缓存：两次取回命中同一 Arc（零重复编码），PNG 尺寸与原图一致。
+    #[test]
+    fn active_pin_keeps_current_image_after_recent_cache_eviction() {
+        let image = PinImage::Png(Arc::new(vec![1, 2, 3]));
+        let seq = store_pin_image(image.clone());
+        let label = "pin-cache-test";
+        active_pins().lock().unwrap().insert(label.into(), PinSnapshot {
+            session: seq, version: seq, image,
+        });
+        pin_image_registry().lock().unwrap().remove(&seq);
+        let pixels = get_pin_image_png(seq).unwrap();
+        assert_eq!(&*pixels, &[1, 2, 3]);
+        assert!(get_pin_snapshot(label).is_some());
+        active_pins().lock().unwrap().remove(label);
+        pin_png_cache().lock().unwrap().remove(&seq);
+        assert!(get_pin_image_png(seq).is_none());
+    }
+
     #[test]
     fn bgra_lazy_encode_cached() {
         let bgra = vec![255u8, 0, 0, 255]; // 1×1 不透明 BGRA
@@ -229,14 +255,9 @@ mod tests_pin_png_cache {
     }
 }
 
-/// 0.20.4：按 pin 窗口 label 取对应的图片。
-///
-/// 用于编辑器从 pin 窗口进入：前端传 window label，后端查 label → seq → PinImage。
-/// pin 窗口关闭后映射被清除，此函数返回 None。
-/// 返回的 PinImage 供编辑器 session 使用，不受原 pin 生命周期影响（Arc clone）。
-pub fn get_pin_image_by_label(label: &str) -> Option<PinImage> {
-    let seq = pin_label_to_seq().lock().unwrap().get(label).copied()?;
-    get_pin_image(seq)
+/// 取得活动贴图的自有快照，窗口关闭后调用方仍可使用。
+pub fn get_pin_snapshot(label: &str) -> Option<PinSnapshot> {
+    active_pins().lock().unwrap().get(label).cloned()
 }
 
 use crate::event_names::EventNames;
@@ -1886,6 +1907,7 @@ pub fn create_main_window(app: &AppHandle, window_opacity: f64) -> Result<(), St
     get_or_create_window(app, "main", || {
         WebviewWindowBuilder::from_config(app, config)?
             .data_directory(isolated_webview_data_directory(app, "main")?)
+            .inner_size(BASE_W_LOGICAL, BASE_H_LOGICAL)
             .initialization_script(format!("window.__BLINK_WINDOW_OPACITY__ = {window_opacity};"))
             .build()
     })?;
@@ -2787,12 +2809,18 @@ fn clamp_sticky_geometry(x: i32, y: i32, width: i32, height: i32) -> (i32, i32, 
 
 /// 隐藏便签窗口（不删除数据）。
 pub fn hide_sticky_window(app: &AppHandle, sticky_id: &str) -> Result<(), String> {
+    if let Some(win) = get_sticky_window(app, sticky_id) {
+        win.hide().map_err(|e| e.to_string())?;
+        tracing::debug!(sticky_id, "sticky window: 已隐藏");
+    }
+    Ok(())
+}
+
+pub fn get_sticky_window(app: &AppHandle, sticky_id: &str) -> Option<WebviewWindow> {
     let truncated_id: String = sticky_id.chars().take(64).collect();
     let label = format!("sticky-{truncated_id}");
     if let Some(win) = app.get_webview_window(&label) {
-        win.hide().map_err(|e| e.to_string())?;
-        tracing::debug!(sticky_id, "sticky window: 已隐藏");
-        return Ok(());
+        return Some(win);
     }
 
     // 0.18.3 N+1：显示中的便签可能借用了 sticky-spare-* 窗口。
@@ -2802,13 +2830,7 @@ pub fn hide_sticky_window(app: &AppHandle, sticky_id: &str) -> Result<(), String
         .iter()
         .find(|(_, sid)| sid.as_str() == sticky_id)
         .map(|(label, _)| label.clone());
-    if let Some(label) = borrowed_label
-        && let Some(win) = app.get_webview_window(&label)
-    {
-        win.hide().map_err(|e| e.to_string())?;
-        tracing::debug!(sticky_id, spare_label = %label, "sticky spare: 已隐藏借出窗口");
-    }
-    Ok(())
+    borrowed_label.and_then(|label| app.get_webview_window(&label))
 }
 
 /// 销毁便签窗口（删除数据后调用）。
@@ -3728,6 +3750,27 @@ pub fn show_pin_window(
     screen_y: i32,
     show_translating: bool,
 ) -> Result<String, String> {
+    show_pin_window_inner(app, image, screen_x, screen_y, show_translating, None)
+}
+
+pub fn restore_pin_window(
+    app: &AppHandle,
+    image: PinImage,
+    x: i32,
+    y: i32,
+    width_dip: f64,
+) -> Result<String, String> {
+    show_pin_window_inner(app, image, x, y, false, Some(width_dip))
+}
+
+fn show_pin_window_inner(
+    app: &AppHandle,
+    image: PinImage,
+    mut screen_x: i32,
+    mut screen_y: i32,
+    show_translating: bool,
+    width_dip: Option<f64>,
+) -> Result<String, String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
     const FALLBACK_W: f64 = 400.0;
@@ -3747,31 +3790,52 @@ pub fn show_pin_window(
 
     // 0.19.14：存入进程内 registry，用 blink-pin:// 协议替代 base64 data URL。
     // P6：快路径存 raw BGRA，协议 handler lazy 编码 PNG，不阻塞 screenshot_pin_region。
-    let pin_seq = store_pin_image(image);
+    let pin_seq = store_pin_image(image.clone());
+    let snapshot = PinSnapshot {
+        session: pin_seq,
+        version: pin_seq,
+        image,
+    };
     let img_url = format!("http://blink-pin.localhost/{pin_seq}");
 
     // 0.18.8+：取图片初始落点显示器的 DPR，作为前端视觉尺寸的权威基准。
     // 不依赖 WebView 尚未稳定的 window.devicePixelRatio（跨屏后会变化）。
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
-    let source_dpi = {
-        let pt = windows::Win32::Foundation::POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-        crate::platform::dpi::get_dpi_for_hmonitor(hmon)
-    };
+    let pt = POINT { x: screen_x, y: screen_y };
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let source_dpi = crate::platform::dpi::get_dpi_for_hmonitor(hmon);
     let source_dpr = crate::platform::dpi::scale_factor(source_dpi);
+    let (zoom, pad) = if let Some(width_dip) = width_dip {
+        let zoom = (width_dip * source_dpr / png_w.max(1.0)).clamp(0.1, 8.0);
+        let pad = (f64::from(PIN_PAD) * source_dpr).round() as i32;
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
+            let work = monitor.rcWork;
+            let visible_w = ((png_w * zoom).min(80.0 * source_dpr)).ceil() as i32;
+            let visible_h = ((png_h * zoom).min(60.0 * source_dpr)).ceil() as i32;
+            let clamp = |value: i32, start: i32, end: i32, visible: i32| {
+                let start = start.saturating_add(pad);
+                value.clamp(start, end.saturating_sub(visible + pad).max(start))
+            };
+            screen_x = clamp(screen_x, work.left, work.right, visible_w);
+            screen_y = clamp(screen_y, work.top, work.bottom, visible_h);
+        }
+        (zoom, pad)
+    } else {
+        (1.0, PIN_PAD)
+    };
 
     // 窗口左上 = 图片左上 - PAD（让图片左上对齐选区原位，窗口外圈留 PAD 给发光）
-    let win_x = screen_x - PIN_PAD;
-    let win_y = screen_y - PIN_PAD;
-    let win_w = png_w as u32 + 2 * PIN_PAD as u32;
-    let win_h = png_h as u32 + 2 * PIN_PAD as u32;
+    let win_x = screen_x.saturating_sub(pad);
+    let win_y = screen_y.saturating_sub(pad);
+    let win_w = (png_w * zoom).round() as u32 + 2 * pad as u32;
+    let win_h = (png_h * zoom).round() as u32 + 2 * pad as u32;
 
     // 构造注入 JS（复用窗口与首次创建共用）。sourceDpr 传给前端作为视觉尺寸基准。
     let js = format!(
-        "window.__blinkResetPin('{url}', {w}, {h}, {sx}, {sy}, {st}, {sdpr});",
+        "window.__blinkResetPin('{url}', {w}, {h}, {sx}, {sy}, {st}, {sdpr}, {zoom});",
         url = img_url,
         w = png_w,
         h = png_h,
@@ -3785,30 +3849,25 @@ pub fn show_pin_window(
     let available_label = available_pin_spare().lock().unwrap().take();
     if let Some(al) = available_label {
         tracing::debug!(spare_label = %al, "pin window: 借用预热 spare");
-        pin_spare_borrow()
-            .lock()
-            .unwrap()
-            .insert(al.clone(), "pin".to_string());
-
         let spare_win = app
             .get_webview_window(&al)
             .ok_or_else(|| "预热 pin 窗口不存在".to_string())?;
         if let Ok(hwnd) = spare_win.hwnd() {
             place_at_physical(HWND(hwnd.0 as _), win_x, win_y, win_w, win_h);
         }
-        spare_win
-            .eval(&js)
-            .map_err(|e| format!("eval 注入 PNG 失败: {e}"))?;
-        let _ = spare_win.show();
+        active_pins().lock().unwrap().insert(al.clone(), snapshot);
+        if let Err(error) = spare_win.eval(&js).and_then(|()| spare_win.show()) {
+            active_pins().lock().unwrap().remove(&al);
+            let _ = spare_win.destroy();
+            return Err(format!("显示预热钉图窗口失败: {error}"));
+        }
+        pin_spare_borrow().lock().unwrap().insert(al.clone(), "pin".to_string());
         let _ = spare_win.set_focus();
 
         // 记录最近 pin 的 label
-        *last_pin_label().lock().unwrap() = Some(al.clone());
-        // 0.20.4：注册 label → seq 映射，供编辑器按 label 查找 pin 图片
-        pin_label_to_seq()
-            .lock()
-            .unwrap()
-            .insert(al.clone(), pin_seq);
+        if width_dip.is_none() {
+            *last_pin().lock().unwrap() = Some((al.clone(), pin_seq));
+        }
 
         tracing::info!(
             png_w,
@@ -3857,6 +3916,7 @@ pub fn show_pin_window(
     let init_once = Arc::new(AtomicBool::new(false));
     let init_once_on_load = Arc::clone(&init_once);
     let create_started = Instant::now();
+    active_pins().lock().unwrap().insert(label.clone(), snapshot);
 
     match WebviewWindowBuilder::new(app, &label, WebviewUrl::App("pin.html".into()))
         .title("")
@@ -3883,6 +3943,8 @@ pub fn show_pin_window(
                     error = %e,
                     "pin window: 前端加载完成，但初始化状态注入失败"
                 );
+                active_pins().lock().unwrap().remove(&init_label);
+                let _ = win.destroy();
                 return;
             }
             if let Err(e) = win.show() {
@@ -3891,6 +3953,8 @@ pub fn show_pin_window(
                     error = %e,
                     "pin window: 初始化完成，但显示窗口失败"
                 );
+                active_pins().lock().unwrap().remove(&init_label);
+                let _ = win.destroy();
                 return;
             }
             if let Err(e) = win.set_focus() {
@@ -3927,12 +3991,9 @@ pub fn show_pin_window(
             });
 
             // 记录最近 pin 的 label
-            *last_pin_label().lock().unwrap() = Some(label.clone());
-            // 0.20.4：注册 label → seq 映射
-            pin_label_to_seq()
-                .lock()
-                .unwrap()
-                .insert(label.clone(), pin_seq);
+            if width_dip.is_none() {
+                *last_pin().lock().unwrap() = Some((label.clone(), pin_seq));
+            }
 
             tracing::debug!(
                 pin_label = %label,
@@ -3947,6 +4008,7 @@ pub fn show_pin_window(
             Ok(label)
         }
         Err(e) => {
+            active_pins().lock().unwrap().remove(&label);
             tracing::warn!(error = %e, "钉图窗口创建失败");
             Err(format!("钉图窗口创建失败: {e}"))
         }
@@ -3988,7 +4050,7 @@ pub fn get_primary_monitor_center(img_w: i32, img_h: i32) -> (i32, i32) {
 /// 用于「翻译并 pin」流程：后台翻译完成后合成含译文的 PNG，
 /// 调本函数只换 `img.src`，不动窗口位置和 scale。
 ///
-/// 多 Pin 改造：通过 `LAST_PIN_LABEL` 定位最近 pin 的窗口。
+/// 定位最近一次普通贴图，确认窗口仍属于当时的会话。
 ///
 /// - `show_translating=false` 时隐藏 pin 窗口的「翻译中」指示器。
 /// - pin 窗口不存在或已 hide 时静默返回 Ok（用户已关 pin，丢弃译文）。
@@ -3997,21 +4059,19 @@ pub fn refresh_pin_image(
     png_data: Vec<u8>,
     show_translating: bool,
 ) -> Result<(), String> {
-    let label = last_pin_label().lock().unwrap().clone();
-    let label = match label {
-        Some(l) => l,
-        None => {
-            tracing::debug!("refresh_pin_image: 无 LAST_PIN_LABEL，静默丢弃");
-            return Ok(());
-        }
+    let last = last_pin().lock().unwrap().clone();
+    let Some((label, session)) = last else {
+        return Ok(());
     };
-    refresh_pin_image_by_label(app, &label, png_data, show_translating, None)
+    let Some(pin) = get_pin_snapshot(&label).filter(|pin| pin.session == session) else {
+        return Ok(());
+    };
+    refresh_pin_image_by_label(app, &label, png_data, show_translating, Some(pin.version))
 }
 
 /// 0.20.x：按窗口 label 原地刷新 pin 图片（`refresh_pin_image` 的 label 定向版本）。
 ///
-/// 供「编辑 pin 图 → 勾按钮替换回原窗口」使用：多 pin 下 `LAST_PIN_LABEL` 可能指向
-/// 其它窗口，必须按被编辑窗口的 label 精确定位。
+/// 编辑和图上翻译携带被编辑窗口的 label 和预期图片版本。
 ///
 /// 与 `refresh_pin_image` 相同：只换 `img.src`，不动窗口位置和 scale；
 /// 窗口不存在或已 hide 时静默返回 Ok。
@@ -4043,20 +4103,13 @@ pub fn refresh_pin_image_by_label(
     // expected_seq 校验与 label 映射更新必须在同一临界区内；否则窗口回收复用
     // 可能夹在两者之间，让旧任务覆盖新会话。校验通过后才存图，避免失败请求
     // 占用 registry 槽位并淘汰仍在显示的旧图。
-    let pin_seq = {
-        let mut labels = pin_label_to_seq().lock().unwrap();
-        if let Some(expected) = expected_seq {
-            let current = labels.get(label).copied();
-            if current != Some(expected) {
-                return Err(format!(
-                    "pin 图片会话已变化: label={label}, expected_seq={expected}, current_seq={current:?}"
-                ));
-            }
-        }
-        let pin_seq = store_pin_image(PinImage::Png(Arc::new(png_data)));
-        labels.insert(label.to_string(), pin_seq);
-        pin_seq
-    };
+    let mut pins = active_pins().lock().unwrap();
+    let Some(pin) = pins.get_mut(label) else { return Ok(()) };
+    if expected_seq.is_some_and(|expected| expected != pin.version) {
+        return Err("pin 图片会话已变化".into());
+    }
+    let image = PinImage::Png(Arc::new(png_data));
+    let pin_seq = store_pin_image(image.clone());
     let img_url = format!("http://blink-pin.localhost/{pin_seq}");
 
     // 只换 img.src + 控制指示器，不调 place_at_physical，不调 __blinkResetPin
@@ -4066,10 +4119,12 @@ pub fn refresh_pin_image_by_label(
         w = png_w,
         h = png_h,
         st = if show_translating { "true" } else { "false" },
-        expected = expected_seq.map_or_else(|| "null".to_string(), |seq| seq.to_string()),
+        expected = pin.version,
     );
     win.eval(&js)
         .map_err(|e| format!("eval 刷新 pin 图片失败: {e}"))?;
+    pin.version = pin_seq;
+    pin.image = image;
     Ok(())
 }
 
@@ -4079,15 +4134,34 @@ pub fn refresh_pin_image_by_label(
 /// - 无可用 spare → 回收：eval `__blinkClearPin` 清空状态，标记为可用 spare
 /// - 已有可用 spare → 销毁窗口
 fn handle_pin_close(app: &AppHandle, label: &str) {
-    // 立即隐藏
-    if let Some(w) = app.get_webview_window(label) {
-        let _ = w.hide();
+    if let Err(error) = close_pin(app, label, None) {
+        tracing::warn!(label, %error, "pin window: hide failed");
     }
+}
 
-    // 从借出映射移除
+pub fn close_pin_if_current(
+    app: &AppHandle,
+    label: &str,
+    session: u64,
+    version: u64,
+) -> Result<bool, String> {
+    close_pin(app, label, Some((session, version)))
+}
+
+fn close_pin(app: &AppHandle, label: &str, expected: Option<(u64, u64)>) -> Result<bool, String> {
+    {
+        let mut pins = active_pins().lock().unwrap();
+        let Some(pin) = pins.get(label) else { return Ok(false) };
+        if expected.is_some_and(|value| value != (pin.session, pin.version)) {
+            return Ok(false);
+        }
+        if let Some(window) = app.get_webview_window(label) {
+            window.hide().map_err(|error| error.to_string())?;
+        }
+        pins.remove(label);
+    }
     pin_spare_borrow().lock().unwrap().remove(label);
-    // 0.20.4：从 label → seq 映射移除（pin 已关闭，图片不再可编辑）
-    pin_label_to_seq().lock().unwrap().remove(label);
+    let _ = app.emit(crate::event_names::EventNames::PIN_WINDOW_CLOSED, ());
 
     let label_owned = label.to_string();
     let app_clone = app.clone();
@@ -4115,6 +4189,7 @@ fn handle_pin_close(app: &AppHandle, label: &str) {
             tracing::debug!(spare_label = %label_owned, "pin-spare: 销毁多余备用窗口");
         }
     });
+    Ok(true)
 }
 
 /// 多 Pin N+1：创建 pin 预热窗口。
@@ -4560,11 +4635,18 @@ fn preplace_screenshot_overlay_for_dpi(app: &AppHandle) {
 /// sticky-manager 预热时注册 prevent_close + hide（show 函数复用路径不注册）。
 ///
 /// chord-ball 悬浮球预热已随划词翻译 chord 移除而删除。
-pub fn preheat_secondary_windows(app: AppHandle) {
+pub fn preheat_secondary_windows<Fut>(
+    app: AppHandle,
+    preheat_app_windows: impl FnOnce(AppHandle) -> Fut + Send + 'static,
+)
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     tauri::async_runtime::spawn(async move {
         // 等主窗稳定 + 前端加载完毕，不与启动路径抢资源
         tokio::time::sleep(Duration::from_secs(1)).await;
         tracing::debug!("preheat: 开始预热次级窗口");
+        preheat_app_windows(app.clone()).await;
 
         // --- chord-screenshot（截图 overlay，透明全屏层） ---
         // 0.19：经 get_or_create_window 串行化创建。

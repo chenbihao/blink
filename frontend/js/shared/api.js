@@ -922,3 +922,48 @@ export function listTrashedStickyNotes() {
 export function clearTrashedStickyNotes() {
     return invoke("clear_trashed_sticky_notes");
 }
+
+export const showQuickPanel = () => invoke("quick_panel_show");
+export const quickPanelReady = () => invoke("quick_panel_ready");
+export const quickPanelFocused = epoch => invoke("quick_panel_focused", {epoch});
+export const hideQuickPanel = epoch => invoke("quick_panel_hide", {epoch});
+export const resetQuickPanelSize = epoch => invoke("quick_panel_reset_size", {epoch});
+export const getQuickPanel = (recover = false, epoch = null) => invoke("quick_panel_snapshot", {recover, epoch});
+export const editQuickPanel = (epoch, revision, edit) => invoke("quick_panel_edit", {epoch, revision, edit});
+export const pickQuickPanelTarget = (epoch, kind) => invoke("quick_panel_pick", {epoch, kind});
+export function searchQuickPanel(epoch, seq, query, receive) {
+    const batch = new window.__TAURI__.core.Channel(receive);
+    return invoke("quick_panel_search", {epoch, seq, query, batch});
+}
+export const cancelQuickPanelSearch = (epoch, seq) => invoke("quick_panel_cancel_search", {epoch, seq});
+export const chooseQuickPanelTarget = (epoch, choice) => invoke("quick_panel_choose", {epoch, choice});
+export const updateQuickPanelViewport = (epoch, rect) => invoke("quick_panel_viewport", {epoch, rect});
+export const pinQuickPanelResult = result => invoke("quick_panel_pin_result", {result});
+export const showQuickPanelPin = ({id = null, result = null, duplicate = false}) =>
+    invoke("quick_panel_show_pin", {id, result, duplicate});
+export const receiveQuickPanelDrop = (epoch, enabled) => invoke("quick_panel_receive_drop", {epoch, enabled});
+export const planQuickPanelDrop = (epoch, id, revision, viewport, anchor) =>
+    invoke("quick_panel_plan_drop", {epoch, id, revision, viewport, anchor});
+export const commitQuickPanelDrop = (epoch, id, selected) =>
+    invoke("quick_panel_commit_drop", {epoch, id, selected});
+export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
+    invoke("quick_panel_open", {epoch, revision, id, reveal});
+export const approveQuickPanelTarget = (epoch, revision, id) =>
+    invoke("quick_panel_approve_target", {epoch, revision, id});
+export const syncQuickPanel = request => invoke("quick_panel_sync", {request});
+export const showQuickPanelMenu = (width, height, items, panelEpoch, anchor) =>
+    invoke("show_context_menu", {width, height, items: JSON.stringify(items), panelEpoch, anchor});
+export const hideQuickPanelMenu = menuId => invoke("hide_context_menu", {menuId});
+export const stageQuickPanelImage = (version, x, y, widthDip) =>
+    invoke("quick_panel_stage_image", {version, x, y, widthDip});
+export const getQuickPanelImage = (epoch, {id, version}, thumbnail) =>
+    invoke("quick_panel_image", {epoch, id, version, thumbnail});
+export const actOnQuickPanelImage = (epoch, {id, version}, action) =>
+    invoke("quick_panel_image_action", {epoch, id, version, action});
+export const quickPanelReceiptReady = () => invoke("quick_panel_receipt_ready");
+export const quickPanelReceiptAction = (version, action) =>
+    invoke("quick_panel_receipt_action", {version, action});
+export const getQuickPanelSidebar = epoch => invoke("quick_panel_sidebar", {epoch});
+export const editQuickPanelSidebar = (epoch, edit) => invoke("quick_panel_sidebar_edit", {epoch, edit});
+export const getQuickPanelNoteCandidates = epoch => invoke("quick_panel_note_candidates", {epoch});
+export const quickPanelDesktopNote = (id, action) => invoke("quick_panel_desktop_note", {id, action});

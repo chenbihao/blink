@@ -535,6 +535,11 @@ impl SurfacePort for TauriDomainEnv {
             .map_err(|e| SurfaceError::CreateFailed { detail: e })
     }
 
+    fn open_quick_panel(&self) -> Result<(), SurfaceError> {
+        crate::app::quick_panel::request(&self.app);
+        Ok(())
+    }
+
     fn open_chat(
         &self,
         draft: &crate::domain::ai::attachment::OpenChatDraft,
