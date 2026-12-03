@@ -1,12 +1,18 @@
 import * as view from "./view.js";
-import {
-    bounds, dissolvePlan, dockCards, dockPlace, firstFree, gridPlace, groupCandidate, MAX_COLUMNS, MAX_ROWS,
-    positionRect, previewCard, SINGLE, validGroup,
-} from "./layout.js";
+import {editInline} from "./inline-edit.js";
+import {action, control, number, text} from "./controls.js";
+import {dissolvePlan, dockPlace, dropOutcome, firstFree, gridPlace, positionRect, previewCard, SINGLE} from "./layout.js";
+import {placeLabel} from "./labels.js";
+import {groupForm, placeForm} from "./place-form.js";
+import {closePopover, keepClear, openPopover} from "./popover.js";
 import {tr} from "./strings.js";
 import {sameTarget, targetLocation} from "./targets.js";
 import {mountSearch} from "./search-picker.js";
 import {chooseQuickPanelTarget} from "../shared/api.js";
+
+// The center modal is reserved for tasks that do not depend on the grid
+// behind them: the search adder, trust reviews, reading a target and picking
+// a note. Anything that previews a placement is an anchor popover instead.
 
 const dialog = view.byId("dialog");
 const form = view.byId("form");
@@ -20,7 +26,8 @@ let cleanup = () => {};
 function clearDialogContent() {
     cleanup();
     cleanup = () => {};
-    clearPlacementPreview();
+    view.clearPreview();
+    view.resetCanvasExpansion();
 }
 
 form.addEventListener("submit", async event => {
@@ -42,72 +49,39 @@ export function close() {
     if (dialog.open) dialog.close();
     clearDialogContent();
 }
-function clearPlacementPreview() {
-    view.clearPreview();
-    view.resetCanvasExpansion();
-}
-export function error(text) {
-    message.textContent = text;
+export function error(value) {
+    message.textContent = value;
 }
 
-function control(label, node, parent = body) {
-    const wrapper = document.createElement("label");
-    wrapper.textContent = label;
-    wrapper.append(node);
-    parent.append(wrapper);
-    return node;
-}
-function option(value, text) { return new Option(text, String(value)); }
+const field = (label, node) => control(label, node, body);
+const button = (label, run) => action(label, run, actions);
+const paragraph = value => text(value, body);
 
-function number(label, value, minimum, maximum, parent) {
-    const input = document.createElement("input");
-    Object.assign(input, {type: "number", step: 1, min: minimum, max: maximum, value, required: true});
-    return control(label, input, parent);
-}
-
-function name(value) {
-    const input = document.createElement("input");
-    Object.assign(input, {required: true, maxLength: 128, value});
-    return control(tr("name"), input);
-}
-
-function action(label, run, parent = actions) {
+function confirm(run, label = tr("confirm")) {
+    submit = run;
     const element = view.button(label);
-    element.addEventListener("click", run);
-    parent.append(element);
+    element.type = "submit";
+    element.classList.add("qp-primary");
+    actions.append(element);
     return element;
 }
 
 function setup(label) {
     clearDialogContent();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
+    closePopover();
     view.byId("dialog-title").textContent = label;
     body.replaceChildren();
     actions.replaceChildren();
     message.textContent = "";
     submit = null;
-    action(tr("cancel"), close);
+    button(tr("cancel"), close);
     if (!dialog.open) dialog.showModal();
-}
-
-function confirm(run, label = tr("confirm")) {
-    submit = run;
-    const button = view.button(label);
-    button.type = "submit";
-    button.classList.add("qp-primary");
-    actions.append(button);
-    return button;
-}
-
-function text(value) {
-    const paragraph = document.createElement("p");
-    paragraph.textContent = value;
-    body.append(paragraph);
 }
 
 export function confirmPanelAction(title, description, label, run) {
     setup(title);
-    text(description);
+    paragraph(description);
     confirm(async () => {
         if (await run()) close();
     }, label);
@@ -115,7 +89,7 @@ export function confirmPanelAction(title, description, label, run) {
 
 export function editSharedUrl(original, shared, run) {
     setup(tr("syncUrl"));
-    text(tr("syncUrlHint"));
+    paragraph(tr("syncUrlHint"));
     const input = document.createElement("input");
     Object.assign(input, {type: "text", inputMode: "url", required: true, maxLength: 8192});
     // Prefill only the public portion. Unsafe or unsupported URLs stay local.
@@ -128,8 +102,8 @@ export function editSharedUrl(original, shared, run) {
         }
     } catch { /* No usable local address. */ }
     input.value = shared ?? suggestion;
-    control(tr("syncUrl"), input);
-    if (shared) action(tr("syncUrlDisable"), () => run(null));
+    field(tr("syncUrl"), input);
+    if (shared) button(tr("syncUrlDisable"), () => run(null));
     confirm(() => run(input.value.trim()), tr("syncUrl"));
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
@@ -139,7 +113,7 @@ export function editSharedUrl(original, shared, run) {
 export function chooseSidebarNote(notes, run) {
     setup(tr("addExistingNote"));
     if (!notes.length) {
-        text(tr("emptyNotes"));
+        paragraph(tr("emptyNotes"));
         return;
     }
     const list = document.createElement("div");
@@ -160,84 +134,29 @@ export function chooseSidebarNote(notes, run) {
     list.firstElementChild?.focus();
 }
 
-export function placeLabel(layout, place) {
-    if (place.kind === "dock") return tr("dockPlace", {index: place.index + 1});
-    const area = layout.groups.find(group => group.id === place.group)?.title ?? tr("grid");
-    return tr("gridPlace", {area, x: place.x + 1, y: place.y + 1});
-}
-
 export function createDialogs({state, commit, pick, isCurrent, busy}) {
-    function previewDrop(plan, apply) {
-        setup(tr("confirmDrop"));
-        const {layout} = state();
-        const list = document.createElement("ul");
-        list.className = "qp-drop-list";
-        body.append(list);
-        const checks = new Map();
-        const locations = new Map();
-        for (const [index, row] of plan.rows.entries()) {
-            const entry = document.createElement("li");
-            const details = document.createElement("span");
-            details.className = "qp-drop-details";
-            const title = document.createElement("strong");
-            title.textContent = row.title ?? row.source;
-            title.title = row.source;
-            const location = document.createElement("small");
-            const status = {duplicate: "dropDuplicate", invalid_target: "dropInvalid", no_space: "dropNoSpace"};
-            location.textContent = row.place ? placeLabel(layout, row.place) : tr(status[row.status]);
-            details.append(title, location);
-            if (row.status === "ready") {
-                const check = document.createElement("input");
-                check.type = "checkbox";
-                check.checked = true;
-                const label = document.createElement("label");
-                label.append(check, details);
-                entry.append(label);
-                checks.set(index, check);
-                locations.set(index, location);
-                check.addEventListener("change", update);
-            } else entry.append(details);
-            list.append(entry);
-        }
-        if (plan.omitted) text(tr("dropOmitted", {count: plan.omitted}));
-        if (plan.suggestPaste) text(tr("dropPaste"));
-        const choices = () => [...checks].filter(([, check]) => check.checked).map(([index]) => index);
-        const save = checks.size ? confirm(() => apply(choices()), tr("addSelected")) : null;
-        function update() {
-            const selected = choices();
-            if (save) save.disabled = !selected.length;
-            if (plan.anchor.kind === "dock") {
-                view.clearPreview();
-                if (selected.length) view.showPlace(layout, plan.anchor, SINGLE, {valid: true});
-                let index = plan.anchor.index;
-                for (const [row, location] of locations) {
-                    location.textContent = checks.get(row).checked ? placeLabel(layout, dockPlace(index++)) : tr("dropSkipped");
-                }
-            } else {
-                for (const [index, location] of locations) {
-                    location.textContent = checks.get(index).checked ? placeLabel(layout, plan.rows[index].place) : tr("dropSkipped");
-                }
-                view.showRects(selected.map(index => positionRect(layout, plan.rows[index].place, SINGLE)), true);
-            }
-        }
-        update();
-        (save ?? actions.querySelector("button")).focus();
-    }
+    const forms = {state, busy};
+    const nodeOf = id => document.querySelector(`[data-object="${id}"]`);
 
-    function offerSelection(selection, {group = null, preferred = null, duplicate = false} = {}) {
-        choosePlace({
-            group, preferred, title: tr("add"), span: SINGLE, itemName: selection.title,
+    function offerSelection(selection, {group = null, preferred = null, duplicate = false, at} = {}) {
+        close();
+        placeForm(forms, {
+            group, preferred, title: tr("add"), span: SINGLE, itemName: selection.title, at,
             apply: (place, title) => commit({kind: "add", selection: selection.id, title, place, duplicate}),
         });
     }
 
-    function pickTarget({group = null, card = null, preferred = null, initial = ""} = {}) {
+    function choosePlace({group = null, title, span, card = null, preferred = null, itemName, apply, notice, at}) {
+        placeForm(forms, {group, title, span, card, preferred, itemName, apply, notice, at});
+    }
+
+    function pickTarget({group = null, card = null, preferred = null, initial = "", at} = {}) {
         setup(tr(card ? "rebind" : "add"));
-        if (card) text(card.title);
+        if (card) paragraph(card.title);
         const start = state();
         const position = preferred ?? firstFree(start.layout, group, SINGLE, group == null ? view.viewport() : null);
         if (!card && position && previewCard(start.layout, position, SINGLE).valid) {
-            text(tr("searchPlacement", {place: placeLabel(start.layout, position)}));
+            paragraph(tr("searchPlacement", {place: placeLabel(start.layout, position)}));
             view.showPlace(start.layout, position, SINGLE, {valid: true});
         }
         const search = document.createElement("div");
@@ -263,26 +182,33 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
                     return;
                 }
                 const existing = layout.cards.find(item => sameTarget(layout.bindings[item.id], selection.target));
-                const proceed = duplicate => offerSelection(selection, {group, preferred, duplicate});
+                const proceed = duplicate => offerSelection(selection, {group, preferred, duplicate, at});
                 if (existing) {
                     setup(tr("add"));
-                    text(selection.title);
-                    text(tr("duplicate"));
-                    action(tr("addAgain"), () => proceed(true));
-                    const choice = action(tr("showExisting"), () => { close(); view.focusObject(existing.id); });
+                    paragraph(selection.title);
+                    paragraph(tr("duplicate"));
+                    button(tr("addAgain"), () => proceed(true));
+                    const choice = button(tr("showExisting"), () => { close(); view.focusObject(existing.id); });
                     choice.classList.add("qp-primary");
                     choice.focus();
-                } else if (!choosePosition && position && previewCard(layout, position, SINGLE).valid) {
+                    return;
+                }
+                // A picker result lands in the first free cell just like a
+                // search hit. Only an explicit position request opens the form.
+                const landing = position && previewCard(layout, position, SINGLE).valid ? position : null;
+                if (!choosePosition && landing) {
                     await commit({kind: "add", selection: selection.id, title: selection.title,
-                        place: position, duplicate: false});
+                        place: landing, duplicate: false});
                 } else proceed(false);
             } catch {
                 if (isCurrent(epoch) && row.isConnected) error(tr("invalidTarget"));
             } finally { selecting = false; }
         }
 
+        // Picker results land without asking where; only the search field's
+        // own "choose location" button asks.
         for (const kind of ["application", "file", "directory"]) {
-            action(tr(kind), () => select(epoch => pick(epoch, kind), true), row);
+            action(tr(kind), () => select(epoch => pick(epoch, kind)), row);
         }
         cleanup = mountSearch({
             container: search, epoch: start.epoch, initial, allowPlace: !card,
@@ -290,182 +216,195 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
         });
     }
 
-    function choosePlace({group = null, title, span, card = null, preferred = null, itemName, apply, notice}) {
-        setup(title);
-        const item = itemName === undefined ? null : name(itemName);
-        const layout = state().layout;
-        const destination = document.createElement("select");
-        destination.append(option("grid", tr("grid")),
-            ...layout.groups.map(entry => option(entry.id, entry.title)), option("dock", tr("dock")));
-        control(tr("place"), destination);
-        const x = number(tr("column"), 1, 1, layout.columns);
-        const y = number(tr("row"), 1, 1, layout.rows);
-        const index = number(tr("position"), dockCards(layout).length + 1, 1, dockCards(layout).length + 1);
-        const first = preferred ?? firstFree(layout, group, span, group == null ? view.viewport() : null, card)
-            ?? gridPlace(group, group == null ? view.viewport().x : 0, group == null ? view.viewport().y : 0);
-        const toGroup = () => destination.value === "grid" ? null : Number(destination.value);
-        const getPlace = () => destination.value === "dock" ? dockPlace(index.valueAsNumber - 1)
-            : gridPlace(toGroup(), x.valueAsNumber - 1, y.valueAsNumber - 1);
-        const save = confirm(() => apply(getPlace(), item?.value.trim()));
-        const extend = (key, dimension, maximum) => action(tr(key), () => {
-            if (busy()) return;
-            const before = state().layout;
-            const place = dimension === "rows"
-                ? gridPlace(null, 0, before.rows) : gridPlace(null, before.columns, 0);
-            view.expandCanvas(dimension, Math.min(maximum, before[dimension] + 6));
-            select(place);
-            update();
-        }, body);
-        const extendDown = extend("expand", "rows", MAX_ROWS);
-        const extendRight = extend("expandRight", "columns", MAX_COLUMNS);
-
-        function select(place) {
-            destination.value = place.kind === "dock" ? "dock" : (place.group ?? "grid");
-            if (place.kind === "dock") index.value = place.index + 1;
-            else { x.value = place.x + 1; y.value = place.y + 1; }
+    /** Clean drops land at once. Anything that needs a choice opens at the pointer. */
+    function settleDrop(plan, {point, apply}) {
+        const {layout} = state();
+        const outcome = dropOutcome(plan);
+        if (outcome.kind === "direct") return apply(plan.rows.map((_, index) => index), false);
+        if (outcome.kind === "rejected") {
+            const status = {duplicate: "dropDuplicate", invalid_target: "dropInvalid", no_space: "dropNoSpace"};
+            view.feedback(tr(status[outcome.status]), [], true);
+            return Promise.resolve(false);
         }
-        function update() {
-            const current = state().layout;
-            const place = getPlace();
-            const isDock = place.kind === "dock";
-            x.parentElement.hidden = y.parentElement.hidden = isDock;
-            x.disabled = y.disabled = isDock;
-            index.parentElement.hidden = !isDock;
-            index.disabled = !isDock;
-            const limit = bounds(current, place.group);
-            x.max = limit.w; y.max = limit.h;
-            extendDown.hidden = isDock || place.group != null || current.rows >= MAX_ROWS;
-            extendRight.hidden = isDock || place.group != null || current.columns >= MAX_COLUMNS;
-            const result = isDock
-                ? {valid: Number.isInteger(place.index) && place.index >= 0 && place.index < Number(index.max)}
-                : previewCard(current, place, span, card, !!card);
-            save.disabled = !result.valid || (item && !item.value.trim());
-            if ([place.x, place.y].every(n => n === undefined || Number.isFinite(n))) {
-                view.showPlace(current, place, span, result, card?.place);
-            } else view.clearPreview();
-            if (!isDock && result.valid) view.revealRect(positionRect(current, result.swap?.place ?? place, span));
-            error(result.valid ? (notice ?? placeLabel(current, place)) : tr("noSpace"));
+        if (outcome.kind === "existing") {
+            const [first] = plan.rows;
+            const existing = plan.rows.find(row => row.existing != null)?.existing;
+            openPopover({
+                anchor: point, cancel: false,
+                build({actions, message}) {
+                    message.textContent = tr(plan.rows.length === 1 ? "dropDuplicateOne" : "dropDuplicates",
+                        {title: first.title ?? first.source, count: plan.rows.length});
+                    action(tr("addAgain"), () => apply([], true), actions);
+                    const show = action(tr("showExisting"), () => { closePopover(); view.focusObject(existing); }, actions);
+                    show.hidden = existing == null;
+                    (show.hidden ? actions.firstElementChild : show).classList.add("qp-primary");
+                },
+            });
+            return Promise.resolve(false);
         }
-        destination.addEventListener("change", () => {
-            if (destination.value !== "dock") {
-                const g = toGroup();
-                const candidate = firstFree(state().layout, g, span, g == null ? view.viewport() : null, card, true);
-                x.value = (candidate?.x ?? 0) + 1;
-                y.value = (candidate?.y ?? 0) + 1;
-            }
-            update();
+        const checks = new Map();
+        const locations = new Map();
+        const status = {duplicate: "dropDuplicate", invalid_target: "dropInvalid", no_space: "dropNoSpace"};
+        openPopover({
+            anchor: point, title: tr("confirmDrop"),
+            onClose: () => view.clearPreview(),
+            build({body, confirm}) {
+                const list = document.createElement("ul");
+                list.className = "qp-drop-list";
+                for (const [index, row] of plan.rows.entries()) {
+                    const entry = document.createElement("li");
+                    const details = document.createElement("span");
+                    details.className = "qp-drop-details";
+                    const title = document.createElement("strong");
+                    title.textContent = row.title ?? row.source;
+                    title.title = row.source;
+                    const location = document.createElement("small");
+                    location.textContent = row.status === "ready" ? placeLabel(layout, row.place) : tr(status[row.status]);
+                    details.append(title, location);
+                    if (row.status === "ready") {
+                        const check = document.createElement("input");
+                        check.type = "checkbox";
+                        check.checked = true;
+                        const label = document.createElement("label");
+                        label.append(check, details);
+                        entry.append(label);
+                        checks.set(index, check);
+                        locations.set(index, location);
+                        check.addEventListener("change", update);
+                    } else entry.append(details);
+                    list.append(entry);
+                }
+                body.append(list);
+                if (plan.omitted) text(tr("dropOmitted", {count: plan.omitted}), body);
+                if (plan.suggestPaste) text(tr("dropPaste"), body);
+                const choices = () => [...checks].filter(([, check]) => check.checked).map(([index]) => index);
+                const save = checks.size ? confirm(() => apply(choices(), false), tr("addSelected")) : null;
+                function update() {
+                    const selected = choices();
+                    if (save) save.disabled = !selected.length;
+                    if (plan.anchor.kind === "dock") {
+                        view.clearPreview();
+                        if (selected.length) view.showPlace(layout, plan.anchor, SINGLE, {valid: true});
+                        let index = plan.anchor.index;
+                        for (const [row, location] of locations) {
+                            location.textContent = checks.get(row).checked ? placeLabel(layout, dockPlace(index++)) : tr("dropSkipped");
+                        }
+                    } else {
+                        for (const [index, location] of locations) {
+                            location.textContent = checks.get(index).checked ? placeLabel(layout, plan.rows[index].place) : tr("dropSkipped");
+                        }
+                        view.showRects(selected.map(index => positionRect(layout, plan.rows[index].place, SINGLE)), true);
+                    }
+                    keepClear(view.previewNodes());
+                }
+                update();
+            },
         });
-        [x, y, index, item].forEach(control => control?.addEventListener("input", update));
-        select(first);
-        update();
-        (item ?? destination).focus();
+        return Promise.resolve(false);
     }
 
     function rename(item) {
-        setup(tr("rename"));
-        const input = name(item.title);
-        confirm(() => commit({kind: "rename", id: item.id, title: input.value.trim()}));
-        input.select();
-    }
-
-    function resizeCard(card) {
-        setup(tr("resize"));
-        const select = document.createElement("select");
-        select.append(option("1x1", "1 × 1"), option("2x1", "2 × 1"), option("2x2", "2 × 2"));
-        select.value = card.span.w + "x" + card.span.h;
-        control(tr("span"), select);
-        const span = () => {
-            const [w, h] = select.value.split("x").map(Number);
-            return {w, h};
-        };
-        const save = confirm(() => commit({kind: "resize", id: card.id, span: span()}));
-        function update() {
-            if (card.place.kind === "dock") return;
-            const layout = state().layout;
-            const result = previewCard(layout, card.place, span(), card);
-            view.showPlace(layout, card.place, span(), result);
-            save.disabled = !result.valid;
-            error(result.valid ? "" : tr("noSpace"));
-        }
-        select.addEventListener("change", update);
-        update();
-        select.focus();
-    }
-
-    function groupRect(group, mode) {
-        const creating = mode === "create";
-        setup(tr(creating ? "newGroup" : mode === "move" ? "moveGroup" : "resize"));
-        const layout = state().layout;
-        const rect = group?.rect ?? groupCandidate(layout, view.viewport());
-        const title = creating ? name(tr("newGroup")) : null;
-        const moving = creating || mode === "move";
-        const sizing = creating || mode === "resize";
-        const x = moving ? number(tr("column"), rect.x + 1, 1, layout.columns) : null;
-        const y = moving ? number(tr("row"), rect.y + 1, 1, layout.rows) : null;
-        const w = sizing ? number(tr("width"), rect.w, 1, layout.columns) : null;
-        const h = sizing ? number(tr("height"), rect.h, 2, layout.rows) : null;
-        const candidate = () => ({
-            x: x ? x.valueAsNumber - 1 : rect.x, y: y ? y.valueAsNumber - 1 : rect.y,
-            w: w ? w.valueAsNumber : rect.w, h: h ? h.valueAsNumber : rect.h,
+        const node = nodeOf(item.id);
+        if (!node) return;
+        // Dock icons have no visible text, so their input opens above the icon.
+        const label = node.querySelector(".qp-card-name");
+        const covers = label?.getClientRects().length ? label : node.querySelector(".qp-card-art") ?? node;
+        const align = covers !== label ? node.classList.contains("qp-group-heading") ? "center" : "above" : "bottom";
+        editInline({
+            anchor: node, label: covers, align, value: item.title,
+            save: title => commit({kind: "rename", id: item.id, title}),
         });
-        const save = confirm(() => creating
-            ? commit({kind: "create_group", title: title.value.trim(), rect: candidate()})
-            : commit({kind: "set_group_rect", id: group.id, rect: candidate()}));
-        function update() {
-            const target = candidate();
-            const valid = validGroup(state().layout, target, group?.id);
-            if (Object.values(target).every(Number.isFinite)) view.showRects([target], valid);
-            else view.clearPreview();
-            if (valid) view.revealRect(target);
-            error(valid ? "" : tr("noSpace"));
-            save.disabled = !valid;
-        }
-        [x, y, w, h].forEach(node => node?.addEventListener("input", update));
-        update();
-        (title ?? x ?? w)?.focus();
     }
 
-    function dissolve(group) {
-        const {rest, members, placements} = dissolvePlan(state().layout, group);
-        const outside = rest.cards.filter(card => !placements[card.id]);
-        setup(tr("dissolve"));
-        text(tr("dissolveCount", {count: members.length}));
-        const fields = members.map(card => {
-            const field = document.createElement("fieldset");
-            const legend = document.createElement("legend");
-            legend.textContent = card.title;
-            field.append(legend);
-            body.append(field);
-            return {card, x: number(tr("column"), placements[card.id].x + 1, 1, rest.columns, field),
-                y: number(tr("row"), placements[card.id].y + 1, 1, rest.rows, field)};
+    /** One tap resizes; sizes that do not fit where the card is stay disabled. */
+    function resizeCard(card, at) {
+        const node = nodeOf(card.id);
+        openPopover({
+            anchor: at ?? (node && view.overflow.contains(node) ? view.more : node) ?? view.byId("add"),
+            avoid: node ? [node] : [],
+            cancel: false,
+            build({body, message}) {
+                const bar = document.createElement("div");
+                bar.className = "qp-segmented";
+                bar.setAttribute("role", "group");
+                bar.setAttribute("aria-label", tr("resize"));
+                let blocked = false;
+                for (const span of [{w: 1, h: 1}, {w: 2, h: 1}, {w: 2, h: 2}]) {
+                    const current = span.w === card.span.w && span.h === card.span.h;
+                    const fits = card.place.kind === "dock" || previewCard(state().layout, card.place, span, card).valid;
+                    const control = view.button(`${span.w} × ${span.h}`);
+                    control.setAttribute("aria-pressed", String(current));
+                    control.disabled = current || !fits;
+                    control.addEventListener("click", () => commit({kind: "resize", id: card.id, span}));
+                    bar.append(control);
+                    blocked ||= !current && !fits;
+                }
+                body.append(bar);
+                message.textContent = blocked ? tr("sizeHint") : "";
+            },
         });
-        const save = confirm(() => commit({kind: "dissolve", id: group.id, placements},
-            {focus: members[0]?.id}));
-        function update() {
-            const checked = {...rest, cards: [...outside]};
-            let valid = true;
-            for (const {card, x, y} of fields) {
-                const place = gridPlace(null, x.valueAsNumber - 1, y.valueAsNumber - 1);
-                placements[card.id] = place;
-                valid = Number.isInteger(place.x) && Number.isInteger(place.y)
-                    && previewCard(checked, place, card.span).valid && valid;
-                checked.cards.push({...card, place});
-            }
-            view.showRects(fields.map(({card}) => ({...placements[card.id], ...card.span}))
-                .filter(rect => Number.isFinite(rect.x) && Number.isFinite(rect.y)), valid);
-            save.disabled = !valid;
-            error(valid ? "" : tr("dissolveSpace"));
-        }
-        fields.forEach(({x, y}) => [x, y].forEach(field => field.addEventListener("input", update)));
-        update();
-        actions.firstElementChild.focus();
+    }
+
+    function groupRect(group, mode, at) {
+        groupForm(forms, {
+            group, mode, at,
+            apply: (rect, title) => mode === "create"
+                ? commit({kind: "create_group", title, rect})
+                : commit({kind: "set_group_rect", id: group.id, rect}),
+        });
+    }
+
+    /** Every member keeps or finds a cell, so the group dissolves without asking. */
+    function dissolve(group, at) {
+        const {rest, outside, members, placements, valid} = dissolvePlan(state().layout, group);
+        const edit = {kind: "dissolve", id: group.id, placements};
+        const options = {focus: members[0]?.id};
+        if (valid) return commit(edit, options);
+        // Some members have nowhere to go: let the user place each one.
+        openPopover({
+            anchor: at ?? nodeOf(group.id), title: tr("dissolve"),
+            avoid: view.previewNodes(),
+            onClose: () => view.clearPreview(),
+            build({body, message, confirm}) {
+                text(tr("dissolveCount", {count: members.length}), body);
+                const fields = members.map(card => {
+                    const set = document.createElement("fieldset");
+                    const legend = document.createElement("legend");
+                    legend.textContent = card.title;
+                    set.append(legend);
+                    body.append(set);
+                    return {card, x: number(tr("column"), placements[card.id].x + 1, 1, rest.columns, set),
+                        y: number(tr("row"), placements[card.id].y + 1, 1, rest.rows, set)};
+                });
+                const save = confirm(() => commit(edit, options));
+                function update() {
+                    const checked = {...rest, cards: [...outside]};
+                    let ok = true;
+                    for (const {card, x, y} of fields) {
+                        const place = gridPlace(null, x.valueAsNumber - 1, y.valueAsNumber - 1);
+                        placements[card.id] = place;
+                        ok = Number.isInteger(place.x) && Number.isInteger(place.y)
+                            && previewCard(checked, place, card.span).valid && ok;
+                        checked.cards.push({...card, place});
+                    }
+                    view.showRects(fields.map(({card}) => ({...placements[card.id], ...card.span}))
+                        .filter(rect => Number.isFinite(rect.x) && Number.isFinite(rect.y)), ok);
+                    message.textContent = ok ? "" : tr("dissolveSpace");
+                    save.disabled = !ok;
+                    keepClear(view.previewNodes());
+                }
+                for (const {x, y} of fields) [x, y].forEach(field => field.addEventListener("input", update));
+                update();
+            },
+        });
+        return Promise.resolve(false);
     }
 
     function showSource(target) {
         setup(tr("source"));
-        text(targetLocation(target));
+        paragraph(targetLocation(target));
         actions.firstElementChild.focus();
     }
 
-    return {pickTarget, offerSelection, previewDrop, choosePlace, rename, resizeCard, groupRect, dissolve, showSource};
+    return {pickTarget, offerSelection, settleDrop, choosePlace, rename, resizeCard, groupRect, dissolve, showSource};
 }

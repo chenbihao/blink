@@ -1,18 +1,23 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
-    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, updateQuickPanelViewport,
-    approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
+    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, undoQuickPanel,
+    updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
 import {EVENTS} from "../shared/event-names.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
 import {applyI18n} from "../i18n/index.js";
-import {createDialogs, placeLabel, isOpen, close, error as dialogError, confirmPanelAction, editSharedUrl} from "./dialogs.js";
+import {
+    createDialogs, confirmPanelAction, editSharedUrl, isOpen, close, error as dialogError,
+} from "./dialogs.js";
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
+import {cancelEdit, isEditing} from "./inline-edit.js";
+import {placeLabel, undoLabel} from "./labels.js";
 import {CELL, gridPlace} from "./layout.js";
 import {attachMenu} from "./menu.js";
+import {followAnchor, closePopover, error as popoverError, isPopoverOpen} from "./popover.js";
 import {createSidebar} from "./sidebar.js";
 import {tr} from "./strings.js";
 import {targetLocation} from "./targets.js";
@@ -21,7 +26,9 @@ import * as view from "./view.js";
 let epoch = 0;
 let layout = null;
 let recovery = null;
+let history = null;
 let busy = false;
+let inFlight = null;
 let onTop = false;
 let settingOnTop = false;
 let appearanceRevision = 0;
@@ -30,12 +37,14 @@ const opening = new Set();
 const state = () => ({epoch, layout: view.visibleLayout(layout), recovery});
 const current = value => value !== 0 && value === epoch;
 const editable = () => !!layout && !layout.locked && !recovery;
+// The dialog, a popover and an inline edit each own input while open.
+const layerOpen = () => isOpen() || isPopoverOpen() || isEditing();
 const dialogs = createDialogs({state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy});
 const cancelDrag = attachDrag({state, commit, busy: () => busy, feedback: view.feedback});
 const external = attachExternalDrop({
-    state, allowed: () => !!epoch && !isOpen() && !busy,
-    preview: plan => dialogs.previewDrop(plan, selected => commitLayout(
-        request => commitQuickPanelDrop(request, plan.id, selected), {kind: "drop", count: selected.length})),
+    state, allowed: () => !!epoch && !layerOpen() && !busy,
+    preview: (plan, point) => dialogs.settleDrop(plan, {point, apply: (selected, duplicates) => commitLayout(
+        request => commitQuickPanelDrop(request, plan.id, selected, duplicates), {kind: "drop"})}),
     onError: async error => {
         const request = epoch;
         if (normalizeError(error).message === "layout_conflict") await refresh(request);
@@ -81,12 +90,13 @@ async function appearance() {
 
 function showError(error, fallback = "saveFailed") {
     const message = normalizeError(error).message;
-    const key = {layout_conflict: "stale", layout_locked: "locked", no_space: "noSpace",
+    const key = {layout_conflict: "stale", layout_locked: "locked", no_space: "noSpace", target_exists: "duplicate",
         invalid_target: fallback === "syncUrlInvalid" ? fallback : "invalidTarget",
         invalid_layout: "invalidLayout", open_failed: "openFailed", target_pending: "sharedPending"}[message];
-    if (message === "old_session") return;
+    if (message === "old_session" || message === "nothing_to_undo") return;
     const text = tr(key ?? fallback);
     if (isOpen()) dialogError(text);
+    else if (isPopoverOpen()) popoverError(text);
     else view.feedback(text, [], true);
 }
 
@@ -103,9 +113,12 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
             closeMenu();
             view.options.hidePopover();
             close();
+            closePopover();
+            cancelEdit();
             failed.clear();
         }
         ({layout, recovery} = result);
+        history = result.undo ?? null;
         if (recovery) {
             const message = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
             const actions = recovery === "backup" ? [[tr("restore"), () => refresh(epoch, true)]] : [];
@@ -125,30 +138,54 @@ function commit(edit, options) {
     return commitLayout((epoch, revision) => editQuickPanel(epoch, revision, edit), edit, options);
 }
 
-async function commitLayout(apply, edit, {focus = null, onCollision} = {}) {
+// Resolves once the commit in flight has landed, so what follows starts from
+// the resulting layout rather than a revision that is already stale.
+const settled = () => inFlight ?? Promise.resolve();
+
+function commitLayout(apply, edit, options) {
+    const task = applyCommit(apply, edit, options);
+    inFlight = task;
+    return task.finally(() => { if (inFlight === task) inFlight = null; });
+}
+
+// Toasts are for edits a user is most likely to want back. The menu and
+// Ctrl+Z cover the rest without a status line for every drag.
+function notice(edit, result, added) {
+    if (result.reverted) return [tr("undone", {action: undoLabel(result.reverted)}), []];
+    const actions = history && editable() ? [[tr("undo"), undo]] : [];
+    if (edit.kind === "remove") return [tr("removed"), actions];
+    if (edit.kind === "dissolve") return [tr("dissolved"), actions];
+    if (edit.kind === "drop") return [tr("dropAdded", {count: added.length}), actions];
+    const card = added.find(card => card.id === result.focus) ?? added[0];
+    return [edit.kind === "add" && card ? tr("placed", {place: placeLabel(layout, card.place)}) : "", actions];
+}
+
+async function applyCommit(apply, edit, {focus = null, onCollision} = {}) {
     if (!layout || !epoch || busy) return false;
     const request = epoch;
+    const before = layout;
     busy = true;
     try {
-        const result = await apply(request, layout.revision);
+        const result = await apply(request, before.revision);
         if (!current(request)) return false;
-        if (result.layout.revision < layout.revision) return true;
+        if (result.layout.revision < before.revision) return true;
         layout = result.layout;
+        history = result.undo ?? null;
         if (["rebind", "remove", "approve_target", "restore_binding"].includes(edit.kind)) failed.delete(edit.id);
         close();
+        closePopover();
         render();
         const object = result.focus ?? focus;
         if (object) view.focusObject(object);
         else if (edit.kind === "lock") view.optionsButton.focus({preventScroll: true});
         else if (edit.kind === "remove" || edit.kind === "dissolve") view.focusObject(null);
-        if (edit.kind === "remove") {
-            view.feedback(tr("removed"), [[tr("undo"), undo]]);
-        } else if (edit.kind === "add") {
-            const card = layout.cards.find(card => card.id === result.focus);
-            view.feedback(tr("placed", {place: placeLabel(layout, card.place)}));
-        } else if (edit.kind === "drop") {
-            view.feedback(tr("dropAdded", {count: edit.count}));
-        } else view.feedback("");
+        // Freshly landed cards flash and scroll into view, including ones that
+        // were pushed past the edge by occupied cells.
+        const landed = ["add", "drop"].includes(edit.kind)
+            ? layout.cards.filter(card => !before.cards.some(prior => prior.id === card.id)) : [];
+        if (landed.length) view.highlight(landed.map(card => card.id));
+        const [text, actions] = notice(edit, result, landed);
+        view.feedback(text, actions);
         return true;
     } catch (error) {
         if (!current(request)) return false;
@@ -165,12 +202,8 @@ async function commitLayout(apply, edit, {focus = null, onCollision} = {}) {
 }
 
 async function undo() {
-    if (!editable() || !layout.removed || busy) return;
-    const {card} = layout.removed;
-    await commit({kind: "undo", place: null}, {onCollision: () => {
-        dialogs.choosePlace({title: tr("undo"), span: card.span, notice: tr("restorePosition"),
-            apply: place => commit({kind: "undo", place})});
-    }});
+    if (!editable() || !history || busy) return;
+    await commitLayout((epoch, revision) => undoQuickPanel(epoch, revision), {kind: "undo"});
 }
 
 async function activate(card, reveal = false) {
@@ -226,6 +259,10 @@ function menuItems(id, event) {
         return sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem);
     }
     if (!layout || recovery) return [];
+    // A popover opens where the menu was, or under the focused object when
+    // the menu was requested from the keyboard.
+    const at = event.type === "contextmenu" ? {x: event.clientX, y: event.clientY}
+        : event.target.closest("[data-object],[data-resize-group]") ?? undefined;
     const card = layout.cards.find(card => card.id === id);
     const group = layout.groups.find(group => group.id === id);
     if (card) {
@@ -259,9 +296,9 @@ function menuItems(id, event) {
             ...(layout.sync?.previous?.[id] ? [item("restoreBinding", () => commit({kind: "restore_binding", id}))] : []),
             ...(!editable() ? [] : [
                 item("rename", () => dialogs.rename(card)),
-                item("resize", () => dialogs.resizeCard(card)),
+                item("resize", () => dialogs.resizeCard(card, at)),
                 item("move", () => dialogs.choosePlace({
-                    title: tr("move"), span: card.span, card, preferred: card.place,
+                    title: tr("move"), span: card.span, card, preferred: card.place, at,
                     apply: place => commit({kind: "move", id, place}),
                 })),
                 item("remove", () => commit({kind: "remove", id}), true),
@@ -270,11 +307,11 @@ function menuItems(id, event) {
     }
     if (group && editable()) {
         return [
-            item("addToGroup", () => dialogs.pickTarget({group: id})),
+            item("addToGroup", () => dialogs.pickTarget({group: id, at})),
             item("rename", () => dialogs.rename(group)),
-            item("moveGroup", () => dialogs.groupRect(group, "move")),
-            item("resize", () => dialogs.groupRect(group, "resize")),
-            item("dissolve", () => dialogs.dissolve(group), true),
+            item("moveGroup", () => dialogs.groupRect(group, "move", at)),
+            item("resize", () => dialogs.groupRect(group, "resize", at)),
+            item("dissolve", () => dialogs.dissolve(group, at), true),
         ];
     }
     const gridRect = view.grid.getBoundingClientRect();
@@ -284,13 +321,31 @@ function menuItems(id, event) {
         ? gridPlace(null, col, row) : null;
     return [
         ...(!editable() ? [] : [
-            item("add", () => dialogs.pickTarget({preferred})),
-            item("newGroup", () => dialogs.groupRect(null, "create")),
-            ...(layout.removed ? [item("undo", undo)] : []),
+            item("add", () => dialogs.pickTarget({preferred, at})),
+            item("newGroup", () => dialogs.groupRect(null, "create", at)),
+            ...(history ? [{label: tr("undoAction", {action: undoLabel(history)}), run: undo}] : []),
         ]),
         item(layout.locked ? "unlock" : "lock", lock),
         item("reset", reset),
     ];
+}
+
+// Ctrl+Z and F2 act on the panel, never on a field the user is typing in.
+function shortcut(event) {
+    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return false;
+    const key = event.key.toLowerCase();
+    if (event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && key === "z") {
+        event.preventDefault();
+        void undo();
+        return true;
+    }
+    const object = view.currentObject();
+    const target = event.key === "F2" && object && editable() && !busy
+        && (layout.cards.find(item => item.id === object) ?? layout.groups.find(item => item.id === object));
+    if (!target) return false;
+    event.preventDefault();
+    dialogs.rename(target);
+    return true;
 }
 
 function dismiss() {
@@ -299,11 +354,14 @@ function dismiss() {
     closeMenu();
     view.options.hidePopover();
     close();
+    closePopover();
+    cancelEdit();
     sidebar.hide();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     epoch = 0;
     busy = false;
     onTop = settingOnTop = false;
+    history = null;
     renderOnTop();
     opening.clear();
     view.feedback("");
@@ -371,12 +429,14 @@ view.byId("dismiss-status").addEventListener("click", () => view.feedback(""));
 view.workspace.addEventListener("scroll", () => {
     view.updateOverflow();
     noteViewport();
+    followAnchor();
 }, {passive: true});
 new ResizeObserver(() => {
     view.renderDock(layout, failed, opening);
     view.updateOverflow();
     noteViewport();
 }).observe(view.workspace);
+window.addEventListener("resize", followAnchor);
 
 document.addEventListener("click", event => {
     const id = Number(event.target.closest(".qp-card")?.dataset.object);
@@ -395,14 +455,18 @@ document.addEventListener("keydown", event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
         if (cancelDrag() || external.cancel() || closeMenu()) { event.preventDefault(); return; }
-        if (isOpen() || view.options.matches(":popover-open") || view.overflow.matches(":popover-open")) return;
+        // The dialog and light-dismissed popovers close themselves; an inline
+        // edit handles its own Escape before the event reaches the document.
+        if (layerOpen()) return;
         event.preventDefault();
         if (sidebar.escape()) return;
         void hideQuickPanel(epoch).catch(error => showError(error));
         return;
     }
     if (event.key === "Tab" && cancelDrag()) event.preventDefault();
-    if (!isOpen()) view.navigate(event);
+    if (layerOpen()) return;
+    if (shortcut(event)) return;
+    view.navigate(event);
 });
 
 await Promise.all([
@@ -420,7 +484,7 @@ await Promise.all([
         if (["language", "theme", "app.appearance", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();
     }),
     attachMenu({
-        state, itemsFor: menuItems, isCurrent: current, onError: showError,
+        state, itemsFor: menuItems, isCurrent: current, onError: showError, idle: settled,
         allowed: () => !!epoch && !isOpen() && !busy,
     }).then(close => { closeMenu = close; }),
 ]);

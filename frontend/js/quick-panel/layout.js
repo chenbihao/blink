@@ -106,18 +106,38 @@ export function groupCandidate(layout, viewport) {
 }
 
 export function dissolvePlan(layout, group) {
-    const rest = {...layout, groups: layout.groups.filter(item => item.id !== group.id),
-        cards: layout.cards.filter(card => card.place.group !== group.id)};
     const members = layout.cards.filter(card => card.place.group === group.id)
         .sort((a, b) => b.span.w * b.span.h - a.span.w * a.span.h);
+    const outside = layout.cards.filter(card => card.place.group !== group.id);
+    const rest = {...layout, groups: layout.groups.filter(item => item.id !== group.id), cards: [...outside]};
     const placements = {};
+    let valid = true;
     for (const card of members) {
         const original = positionRect(layout, card.place, {});
         const place = gridPlace(null, original.x, original.y);
         const candidate = previewCard(rest, place, card.span).valid
             ? place : firstFree(rest, null, card.span);
+        valid = valid && !!candidate;
         placements[card.id] = candidate ?? place;
         if (candidate) rest.cards.push({...card, place: candidate});
     }
-    return {rest, members, placements};
+    return {rest, outside, members, placements, valid};
+}
+
+/**
+ * How a planned drop proceeds. Only a drop that needs a choice comes back as
+ * anything but `direct`; `existing` is an all-duplicates drop the user may
+ * still add, and `rejected` is a single row with nothing to decide.
+ */
+export function dropOutcome(plan) {
+    const {rows} = plan;
+    if (!rows.length) return {kind: "rejected", status: "invalid_target"};
+    if (!plan.omitted && !plan.suggestPaste && rows.every(row => row.status === "ready")) {
+        return {kind: "direct"};
+    }
+    if (rows.length && rows.every(row => row.status === "duplicate" && row.place)) return {kind: "existing"};
+    if (rows.length === 1 && rows[0].status !== "ready") {
+        return {kind: "rejected", status: rows[0].status};
+    }
+    return {kind: "choose"};
 }

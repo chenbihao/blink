@@ -119,7 +119,7 @@ pub struct LocalTarget {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalSync {
-    ids: HashMap<u32, String>,
+    pub(super) ids: HashMap<u32, String>,
     pub(super) targets: HashMap<u32, LocalTarget>,
     pub(super) previous: HashMap<u32, Target>,
     detached: HashMap<u32, Target>,
@@ -161,10 +161,6 @@ impl LocalSync {
             .get(&id)
             .filter(|target| target.pending)
             .map(|target| &target.shared)
-    }
-
-    pub(super) fn clear_detached(&mut self, id: u32) {
-        self.detached.remove(&id);
     }
 
     fn stable_id(&self, device: &str, id: u32) -> String {
@@ -430,7 +426,6 @@ impl PortableLayout {
             .iter()
             .map(|group| group.id)
             .chain(current.cards.iter().map(|card| card.id))
-            .chain(current.removed.iter().map(|removed| removed.card.id))
             .chain(current.sync.targets.keys().copied());
         for id in existing_ids {
             known.insert(current.sync.stable_id(device, id), id);
@@ -518,15 +513,12 @@ impl PortableLayout {
                     index: *dock.get(stable).ok_or(LayoutError::Invalid)?,
                 },
             };
-            let removed = current
-                .removed
-                .as_ref()
-                .filter(|removed| removed.card.id == id);
+            // A card removed on this device keeps its binding in `detached`, so a
+            // snapshot that brings it back can launch it again.
             let binding = current
                 .bindings
                 .get(&id)
-                .or_else(|| current.sync.detached.get(&id))
-                .or_else(|| removed.and_then(|removed| removed.target.as_ref()));
+                .or_else(|| current.sync.detached.get(&id));
             let prior = current
                 .shared_target(id)
                 .or_else(|| binding.map(SharedTarget::from_local));
@@ -553,17 +545,11 @@ impl PortableLayout {
                 id,
                 title: title(
                     &data.title,
-                    current_cards
-                        .get(&id)
-                        .map(|c| c.title.as_str())
-                        .or_else(|| removed.map(|removed| removed.card.title.as_str())),
+                    current_cards.get(&id).map(|c| c.title.as_str()),
                 ),
                 span: data.span,
                 place,
             });
-            if removed.is_some() {
-                next.removed = None;
-            }
         }
         for card in &current.cards {
             if !self

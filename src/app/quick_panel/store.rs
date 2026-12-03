@@ -1,6 +1,6 @@
 use blink_domain::quick_panel::{
     DropItem, DropPlacement, DropRow, Edit, Layout, LayoutError, Place, Rect, SCHEMA_VERSION,
-    Target,
+    Target, Undo, UndoInfo, UndoKind,
 };
 use serde::Serialize;
 use std::{
@@ -20,6 +20,8 @@ pub(super) enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("recovery_required")]
     RecoveryRequired,
+    #[error("nothing_to_undo")]
+    NothingToUndo,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -34,12 +36,17 @@ enum Recovery {
 pub(crate) struct Snapshot {
     layout: Option<Layout>,
     recovery: Option<Recovery>,
+    /// The edit `Ctrl+Z` reverses next.
+    undo: Option<UndoInfo>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Commit {
     pub(super) layout: Layout,
     pub(super) focus: Option<u32>,
+    pub(super) undo: Option<UndoInfo>,
+    /// Set only when this commit was itself an undo.
+    pub(super) reverted: Option<UndoInfo>,
 }
 
 #[derive(Serialize)]
@@ -51,8 +58,26 @@ pub(crate) enum PinOutcome {
 }
 
 enum Loaded {
-    Writable { layout: Layout, on_disk: bool },
+    Writable(Writable),
     Blocked(Recovery, Option<Layout>),
+}
+
+/// The live layout, whether a previous copy exists for recovery, and the
+/// edits `Ctrl+Z` can still reverse.
+struct Writable {
+    layout: Layout,
+    on_disk: bool,
+    undo: Undo,
+}
+
+/// How a commit relates to the undo history.
+enum History {
+    /// A structural edit: remember the content that preceded it.
+    Record(UndoInfo),
+    /// Bindings and sharing have their own reverse operations.
+    Break,
+    /// Locking and undoing leave the history alone.
+    Keep,
 }
 
 pub(super) struct Store {
@@ -75,26 +100,29 @@ impl Store {
     pub(super) fn writable_layout(&self) -> Result<Layout, StoreError> {
         let mut cell = self.loaded.lock().unwrap();
         match cell.get_or_insert_with(|| self.load()) {
-            Loaded::Writable { layout, .. } => Ok(layout.clone()),
+            Loaded::Writable(state) => Ok(state.layout.clone()),
             _ => Err(StoreError::RecoveryRequired),
         }
     }
 
+    /// Used for shared layouts and approvals. They replace or re-decide local
+    /// content, so nothing recorded before them may be replayed over the result.
     pub(super) fn replace_layout(
         &self,
         revision: u64,
         replace: impl FnOnce(&Layout) -> Result<Layout, LayoutError>,
     ) -> Result<Layout, StoreError> {
         let mut cell = self.loaded.lock().unwrap();
-        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
             return Err(StoreError::RecoveryRequired);
         };
-        if layout.revision != revision {
+        if state.layout.revision != revision {
             return Err(LayoutError::Conflict.into());
         }
-        let candidate = replace(layout)?;
-        self.persist(layout, on_disk, &candidate)?;
-        Ok(candidate)
+        let candidate = replace(&state.layout)?;
+        state
+            .commit(&self.directory, candidate, None, History::Break)
+            .map(|commit| commit.layout)
     }
 
     fn load(&self) -> Loaded {
@@ -108,10 +136,11 @@ impl Store {
                 return Loaded::Blocked(Recovery::NewerVersion, None);
             }
             if let Some(layout) = valid_layout(value.clone()) {
-                return Loaded::Writable {
+                return Loaded::Writable(Writable {
                     layout,
                     on_disk: true,
-                };
+                    undo: Undo::default(),
+                });
             }
         }
         match read(&self.directory.join("state.previous.json")) {
@@ -119,10 +148,11 @@ impl Store {
                 Some(layout) => Loaded::Blocked(Recovery::Backup, Some(layout)),
                 None => Loaded::Blocked(Recovery::Unreadable, None),
             },
-            Ok(None) if matches!(primary, Ok(None)) => Loaded::Writable {
+            Ok(None) if matches!(primary, Ok(None)) => Loaded::Writable(Writable {
                 layout: Layout::default(),
                 on_disk: false,
-            },
+                undo: Undo::default(),
+            }),
             _ => Loaded::Blocked(Recovery::Unreadable, None),
         }
     }
@@ -130,13 +160,15 @@ impl Store {
     pub(super) fn snapshot(&self) -> Snapshot {
         let mut cell = self.loaded.lock().unwrap();
         match cell.get_or_insert_with(|| self.load()) {
-            Loaded::Writable { layout, .. } => Snapshot {
-                layout: Some(layout.clone()),
+            Loaded::Writable(state) => Snapshot {
+                layout: Some(state.layout.clone()),
                 recovery: None,
+                undo: state.undo.latest(),
             },
             Loaded::Blocked(reason, layout) => Snapshot {
                 layout: layout.clone(),
                 recovery: Some(*reason),
+                undo: None,
             },
         }
     }
@@ -147,16 +179,40 @@ impl Store {
         edit: Edit,
         target: Option<Target>,
     ) -> Result<Commit, StoreError> {
+        let history = match UndoKind::for_edit(&edit) {
+            Some(kind) => History::Record(UndoInfo { kind, count: 1 }),
+            None if matches!(edit, Edit::Lock { .. }) => History::Keep,
+            None => History::Break,
+        };
         let mut cell = self.loaded.lock().unwrap();
-        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
             return Err(StoreError::RecoveryRequired);
         };
-        let (candidate, focus) = layout.edit(revision, edit, target)?;
-        self.persist(layout, on_disk, &candidate)?;
-        Ok(Commit {
-            layout: candidate,
-            focus,
-        })
+        let (candidate, focus) = state.layout.edit(revision, edit, target)?;
+        state.commit(&self.directory, candidate, focus, history)
+    }
+
+    pub(super) fn undo(&self, revision: u64) -> Result<Commit, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        if state.layout.revision != revision {
+            return Err(LayoutError::Conflict.into());
+        }
+        let (candidate, focus, reverted) = state
+            .undo
+            .restore(&state.layout)
+            .map_err(|error| match error {
+                LayoutError::Invalid => StoreError::NothingToUndo,
+                error => error.into(),
+            })?;
+        let mut commit = state.commit(&self.directory, candidate, focus, History::Keep)?;
+        state.undo.pop();
+        commit.reverted = Some(reverted);
+        // Report what the next Ctrl+Z reverses, not the edit just undone.
+        commit.undo = state.undo.latest();
+        Ok(commit)
     }
 
     pub(super) fn pin_default(
@@ -166,24 +222,25 @@ impl Store {
         target: Target,
     ) -> Result<PinOutcome, StoreError> {
         let mut cell = self.loaded.lock().unwrap();
-        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
             return Err(StoreError::RecoveryRequired);
         };
-        if let Some(card) = layout
+        if let Some(card) = state
+            .layout
             .cards
             .iter()
-            .find(|card| layout.bindings.get(&card.id) == Some(&target))
+            .find(|card| state.layout.bindings.get(&card.id) == Some(&target))
         {
             return Ok(PinOutcome::Existing { id: card.id });
         }
-        if layout.locked {
+        if state.layout.locked {
             return Err(LayoutError::Locked.into());
         }
-        let Some(place) = layout.first_visible_grid_place(viewport) else {
+        let Some(place) = state.layout.first_visible_grid_place(viewport) else {
             return Ok(PinOutcome::NeedsPlace);
         };
-        let (candidate, focus) = layout.edit(
-            layout.revision,
+        let (candidate, focus) = state.layout.edit(
+            state.layout.revision,
             Edit::Add {
                 selection: 0,
                 title,
@@ -193,7 +250,15 @@ impl Store {
             Some(target),
         )?;
         let id = focus.ok_or(LayoutError::Invalid)?;
-        self.persist(layout, on_disk, &candidate)?;
+        state.commit(
+            &self.directory,
+            candidate,
+            None,
+            History::Record(UndoInfo {
+                kind: UndoKind::Add,
+                count: 1,
+            }),
+        )?;
         Ok(PinOutcome::Added { id, place })
     }
 
@@ -205,13 +270,13 @@ impl Store {
         items: Vec<DropItem>,
     ) -> Result<Vec<DropRow>, StoreError> {
         let mut cell = self.loaded.lock().unwrap();
-        let Loaded::Writable { layout, .. } = cell.get_or_insert_with(|| self.load()) else {
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
             return Err(StoreError::RecoveryRequired);
         };
-        if layout.revision != revision {
+        if state.layout.revision != revision {
             return Err(LayoutError::Conflict.into());
         }
-        Ok(layout.plan_drop(viewport, anchor, items)?)
+        Ok(state.layout.plan_drop(viewport, anchor, items)?)
     }
 
     pub(super) fn commit_drop(
@@ -219,36 +284,28 @@ impl Store {
         revision: u64,
         anchor: Place,
         placements: Vec<DropPlacement>,
+        allow_duplicates: bool,
     ) -> Result<Commit, StoreError> {
         let mut cell = self.loaded.lock().unwrap();
-        let Loaded::Writable { layout, on_disk } = cell.get_or_insert_with(|| self.load()) else {
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
             return Err(StoreError::RecoveryRequired);
         };
-        let (candidate, focus) = layout.commit_drop(revision, placements, anchor)?;
-        self.persist(layout, on_disk, &candidate)?;
-        Ok(Commit {
-            layout: candidate,
-            focus: Some(focus),
-        })
-    }
-
-    fn persist(
-        &self,
-        layout: &mut Layout,
-        on_disk: &mut bool,
-        candidate: &Layout,
-    ) -> Result<(), StoreError> {
-        if *on_disk {
-            write_json(&self.directory.join("state.previous.json"), layout)?;
-        }
-        write_json(&self.directory.join("state.json"), candidate)?;
-        *layout = candidate.clone();
-        *on_disk = true;
-        tracing::debug!(
-            revision = candidate.revision,
-            "quick panel layout committed"
-        );
-        Ok(())
+        let count = u32::try_from(placements.len()).map_err(|_| LayoutError::Invalid)?;
+        let (candidate, focus) = state.layout.commit_drop(
+            revision,
+            placements,
+            anchor,
+            allow_duplicates,
+        )?;
+        state.commit(
+            &self.directory,
+            candidate,
+            Some(focus),
+            History::Record(UndoInfo {
+                kind: UndoKind::Drop,
+                count,
+            }),
+        )
     }
 
     pub(super) fn recover(&self) -> Result<Snapshot, StoreError> {
@@ -271,20 +328,22 @@ impl Store {
         }
         write_json(&damaged, backup)?;
         let layout = backup.clone();
-        *cell = Some(Loaded::Writable {
+        *cell = Some(Loaded::Writable(Writable {
             layout: layout.clone(),
             on_disk: true,
-        });
+            undo: Undo::default(),
+        }));
         Ok(Snapshot {
             layout: Some(layout),
             recovery: None,
+            undo: None,
         })
     }
 
     pub(super) fn target(&self, revision: u64, id: u32) -> Result<Target, StoreError> {
         let mut cell = self.loaded.lock().unwrap();
         let layout = match cell.get_or_insert_with(|| self.load()) {
-            Loaded::Writable { layout, .. } => layout,
+            Loaded::Writable(state) => &state.layout,
             _ => return Err(StoreError::RecoveryRequired),
         };
         if layout.revision != revision {
@@ -292,6 +351,50 @@ impl Store {
         }
         Ok(layout.launch_target(id)?.clone())
     }
+}
+
+impl Writable {
+    /// The history changes only after the candidate is safely on disk, so a
+    /// failed write neither records an edit nor consumes one.
+    fn commit(
+        &mut self,
+        directory: &Path,
+        candidate: Layout,
+        focus: Option<u32>,
+        history: History,
+    ) -> Result<Commit, StoreError> {
+        persist(directory, &self.layout, &mut self.on_disk, &candidate)?;
+        match history {
+            History::Record(info) => self.undo.push(info, &self.layout),
+            History::Break => self.undo.clear(),
+            History::Keep => {}
+        }
+        self.layout = candidate.clone();
+        Ok(Commit {
+            layout: candidate,
+            focus,
+            undo: self.undo.latest(),
+            reverted: None,
+        })
+    }
+}
+
+fn persist(
+    directory: &Path,
+    layout: &Layout,
+    on_disk: &mut bool,
+    candidate: &Layout,
+) -> Result<(), StoreError> {
+    if *on_disk {
+        write_json(&directory.join("state.previous.json"), layout)?;
+    }
+    write_json(&directory.join("state.json"), candidate)?;
+    *on_disk = true;
+    tracing::debug!(
+        revision = candidate.revision,
+        "quick panel layout committed"
+    );
+    Ok(())
 }
 
 fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
@@ -349,6 +452,35 @@ fn timestamp() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blink_domain::quick_panel::sync::PortableLayout;
+
+    const DEVICE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn file(name: &str) -> Target {
+        Target::File {
+            path: format!("C:/tools/{name}.txt"),
+        }
+    }
+
+    fn add(store: &Store, revision: u64, name: &str, place: Place) -> Layout {
+        store
+            .edit(
+                revision,
+                Edit::Add {
+                    selection: 0,
+                    title: name.into(),
+                    place,
+                    duplicate: true,
+                },
+                Some(file(name)),
+            )
+            .unwrap()
+            .layout
+    }
+
+    fn failure(result: Result<Commit, StoreError>) -> String {
+        result.err().expect("expected a failure").to_string()
+    }
 
     #[test]
     fn corrupt_primary_blocks_edits_and_can_restore_backup() {
@@ -395,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_layout_schema_keeps_targets_and_undo() {
+    fn previous_layout_schema_keeps_targets_and_drops_its_undo_record() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().into());
         let target = Target::from_url("https://example.test").unwrap();
@@ -405,13 +537,146 @@ mod tests {
             place: Place::Dock { index: 0 },
             duplicate: false,
         }, Some(target.clone())).unwrap();
-        let layout = store.edit(1, Edit::Remove { id: 1 }, None).unwrap().layout;
-        let mut legacy = serde_json::to_value(layout).unwrap();
+        store.edit(1, Edit::Add {
+            selection: 0,
+            title: "Kept".into(),
+            place: Place::Grid { group: None, x: 0, y: 0 },
+            duplicate: false,
+        }, Some(file("kept"))).unwrap();
+        let removed = store.edit(2, Edit::Remove { id: 1 }, None).unwrap().layout;
+        // Builds before 0.30.7 persisted the last removal beside the layout.
+        let mut legacy = serde_json::to_value(&removed).unwrap();
         legacy["schema_version"] = serde_json::json!(2);
+        legacy["removed"] = serde_json::json!({"card": {"id": 1}, "target": null});
         write_json(&directory.path().join("state.json"), &legacy).unwrap();
         let reopened = Store::new(directory.path().into());
-        let restored = reopened.edit(2, Edit::Undo { place: None }, None).unwrap().layout;
-        assert_eq!(restored.schema_version, SCHEMA_VERSION);
-        assert_eq!(restored.launch_target(1), Ok(&target));
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.undo, None);
+        let layout = snapshot.layout.unwrap();
+        assert_eq!(layout.schema_version, SCHEMA_VERSION);
+        assert_eq!(layout.cards.len(), 1);
+        assert!(matches!(
+            reopened.undo(3),
+            Err(StoreError::NothingToUndo)
+        ));
+        let kept = reopened.edit(3, Edit::Rename { id: 2, title: "Name".into() }, None).unwrap().layout;
+        assert_eq!(kept.launch_target(2), Ok(&file("kept")));
+    }
+
+    #[test]
+    fn undo_walks_back_through_edits_and_restores_bindings_with_sync_bookkeeping() {
+        let store = Store::new(tempfile::tempdir().unwrap().path().into());
+        let first = add(&store, 0, "one", Place::Grid { group: None, x: 0, y: 0 });
+        // A sync merge pins the stable identity and clears the history.
+        let portable = PortableLayout::project(&first, DEVICE).unwrap();
+        store.replace_layout(first.revision, |local| {
+            portable.into_local(local, DEVICE, None)
+        }).unwrap();
+        let synced = store.writable_layout().unwrap();
+        assert_eq!(store.snapshot().undo, None);
+        let bookkeeping = serde_json::to_value(&synced.sync).unwrap();
+
+        let anchor = Place::Grid { group: None, x: 1, y: 0 };
+        let rows = store.plan_drop(synced.revision, Rect { x: 0, y: 0, w: 6, h: 4 }, anchor, vec![
+            DropItem { source: "two".into(), resolution: Some((file("two"), "two".into())) },
+            DropItem { source: "three".into(), resolution: Some((file("three"), "three".into())) },
+        ]).unwrap();
+        let dropped = store.commit_drop(
+            synced.revision,
+            anchor,
+            rows.iter().filter_map(|row| row.placement.clone()).collect(),
+            false,
+        ).unwrap();
+        assert_eq!(
+            (dropped.undo, dropped.reverted),
+            (Some(UndoInfo { kind: UndoKind::Drop, count: 2 }), None)
+        );
+        let dropped = dropped.layout;
+        assert_eq!(dropped.cards.len(), 3);
+
+        let removed = store.edit(dropped.revision, Edit::Remove { id: 1 }, None)
+            .unwrap()
+            .layout;
+        assert_eq!(removed.launch_target(1), Err(LayoutError::InvalidTarget));
+        let renamed = store.edit(removed.revision, Edit::Rename { id: 2, title: "TWO".into() }, None)
+            .unwrap()
+            .layout;
+        assert_eq!(failure(store.undo(removed.revision)), "layout_conflict");
+
+        let commit = store.undo(renamed.revision).unwrap();
+        assert_eq!(commit.reverted, Some(UndoInfo { kind: UndoKind::Rename, count: 1 }));
+        assert_eq!(commit.undo, Some(UndoInfo { kind: UndoKind::Remove, count: 1 }));
+        assert_eq!(commit.layout.cards.iter().find(|card| card.id == 2).unwrap().title, "two");
+
+        // The archived binding and the shared-target state come back together.
+        let commit = store.undo(commit.layout.revision).unwrap();
+        assert_eq!(commit.reverted, Some(UndoInfo { kind: UndoKind::Remove, count: 1 }));
+        assert_eq!(commit.focus, Some(1));
+        assert_eq!(commit.layout.launch_target(1).unwrap(), &file("one"));
+        assert_eq!(commit.layout.cards, dropped.cards);
+        assert_eq!(commit.layout.bindings, dropped.bindings);
+        assert_eq!(serde_json::to_value(&commit.layout.sync).unwrap(), bookkeeping);
+
+        let commit = store.undo(commit.layout.revision).unwrap();
+        assert_eq!(commit.reverted, Some(UndoInfo { kind: UndoKind::Drop, count: 2 }));
+        assert_eq!((commit.undo, commit.layout.cards.len()), (None, 1));
+        assert!(matches!(
+            store.undo(commit.layout.revision),
+            Err(StoreError::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn dissolving_a_group_is_a_single_undo_step() {
+        let store = Store::new(tempfile::tempdir().unwrap().path().into());
+        store.edit(0, Edit::CreateGroup {
+            title: "Work".into(),
+            rect: Rect { x: 4, y: 0, w: 2, h: 2 },
+        }, None).unwrap();
+        let placed = store.edit(1, Edit::Add {
+            selection: 0,
+            title: "Inside".into(),
+            place: Place::Grid { group: Some(1), x: 0, y: 0 },
+            duplicate: false,
+        }, Some(file("inside"))).unwrap().layout;
+        let dissolved = store.edit(2, Edit::Dissolve {
+            id: 1,
+            placements: [(2, Place::Grid { group: None, x: 0, y: 0 })].into(),
+        }, None).unwrap().layout;
+        assert!(dissolved.groups.is_empty());
+        let commit = store.undo(dissolved.revision).unwrap();
+        assert_eq!(commit.reverted, Some(UndoInfo { kind: UndoKind::Dissolve, count: 1 }));
+        assert_eq!(commit.undo, Some(UndoInfo { kind: UndoKind::Add, count: 1 }));
+        assert_eq!((commit.layout.groups, commit.layout.cards), (placed.groups, placed.cards));
+    }
+
+    #[test]
+    fn binding_edits_and_merges_break_the_history_while_locking_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        let added = add(&store, 0, "one", Place::Grid { group: None, x: 0, y: 0 });
+        let recorded = Some(UndoInfo { kind: UndoKind::Add, count: 1 });
+        let locked = store.edit(added.revision, Edit::Lock { locked: true }, None).unwrap();
+        assert_eq!((locked.undo, locked.layout.locked), (recorded, true));
+        assert_eq!(failure(store.undo(locked.layout.revision)), "layout_locked");
+        let unlocked = store.edit(locked.layout.revision, Edit::Lock { locked: false }, None).unwrap();
+        assert_eq!(unlocked.undo, recorded);
+
+        let rebound = store.edit(unlocked.layout.revision, Edit::Rebind { id: 1, selection: 0 }, Some(file("other")))
+            .unwrap();
+        assert_eq!(rebound.undo, None);
+        assert!(matches!(
+            store.undo(rebound.layout.revision),
+            Err(StoreError::NothingToUndo)
+        ));
+
+        let added = add(&store, rebound.layout.revision, "two", Place::Grid { group: None, x: 1, y: 0 });
+        let merged = store
+            .replace_layout(added.revision, |layout| Ok(layout.clone()))
+            .unwrap();
+        assert_eq!(store.snapshot().undo, None);
+        assert_eq!(merged.cards.len(), 2);
+        let state = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
+        assert!(!state.contains("removed") && !state.contains("undo"));
     }
 }

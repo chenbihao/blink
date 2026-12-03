@@ -282,11 +282,25 @@ export function navigate(event) {
     event.preventDefault();
 }
 
+const PREVIEWING = ".qp-preview,.qp-insert,.qp-insert-after,.qp-insert-empty";
+/** Nodes currently marking a placement, for a popover to stay clear of. */
+export const previewNodes = () => [...document.querySelectorAll(PREVIEWING)];
+
 export function clearPreview() {
     grid.querySelectorAll(".qp-preview").forEach(node => node.remove());
     document.querySelectorAll(".qp-insert,.qp-insert-after,.qp-insert-empty").forEach(node => {
         node.classList.remove("qp-insert", "qp-insert-after", "qp-insert-empty");
     });
+}
+
+/** Flash freshly landed cards and scroll them into view. */
+export function highlight(ids) {
+    for (const node of ids.map(id => document.querySelector(`[data-object="${id}"]`))) {
+        if (!node) continue;
+        node.classList.add("qp-new");
+        node.addEventListener("animationend", () => node.classList.remove("qp-new"), {once: true});
+        node.scrollIntoView({block: "nearest", inline: "nearest"});
+    }
 }
 
 export function showRects(rects, valid) {

@@ -31,6 +31,8 @@ pub struct DropRow {
     pub title: Option<String>,
     pub status: DropStatus,
     pub place: Option<Place>,
+    /// The card that already holds this target.
+    pub existing: Option<u32>,
     #[serde(skip)]
     pub placement: Option<DropPlacement>,
 }
@@ -61,35 +63,53 @@ impl Layout {
             }
         };
         let mut seen: HashSet<_> = self.bindings.values().cloned().collect();
-        Ok(items
-            .into_iter()
-            .map(|item| {
-                let mut row = DropRow {
-                    source: item.source,
-                    title: None,
-                    status: DropStatus::InvalidTarget,
-                    place: None,
-                    placement: None,
-                };
-                if let Some((target, title)) = item.resolution {
-                    row.title = Some(title.clone());
-                    if !seen.insert(target.clone()) {
-                        row.status = DropStatus::Duplicate;
-                    } else if let Some(place) = positions.pop_front() {
-                        row.status = DropStatus::Ready;
-                        row.place = Some(place);
-                        row.placement = Some(DropPlacement {
-                            place,
-                            target,
-                            title,
-                        });
-                    } else {
-                        row.status = DropStatus::NoSpace;
-                    }
+        let mut duplicates = Vec::new();
+        let mut rows = Vec::with_capacity(items.len());
+        for (index, item) in items.into_iter().enumerate() {
+            let mut row = DropRow {
+                source: item.source,
+                title: None,
+                status: DropStatus::InvalidTarget,
+                place: None,
+                existing: None,
+                placement: None,
+            };
+            if let Some((target, title)) = item.resolution {
+                row.title = Some(title.clone());
+                if !seen.insert(target.clone()) {
+                    row.status = DropStatus::Duplicate;
+                    row.existing = self
+                        .bindings
+                        .iter()
+                        .find_map(|(id, binding)| (binding == &target).then_some(*id));
+                    duplicates.push((index, target, title));
+                } else if let Some(place) = positions.pop_front() {
+                    row.status = DropStatus::Ready;
+                    row.place = Some(place);
+                    row.placement = Some(DropPlacement {
+                        place,
+                        target,
+                        title,
+                    });
+                } else {
+                    row.status = DropStatus::NoSpace;
                 }
-                row
-            })
-            .collect())
+            }
+            rows.push(row);
+        }
+        // A duplicate is only added on request. Its cell follows the ready rows,
+        // so their preview never moves.
+        for (index, target, title) in duplicates {
+            if let Some(place) = positions.pop_front() {
+                rows[index].place = Some(place);
+                rows[index].placement = Some(DropPlacement {
+                    place,
+                    target,
+                    title,
+                });
+            }
+        }
+        Ok(rows)
     }
 
     fn free_grid_places(
@@ -160,11 +180,14 @@ impl Layout {
         Ok(places)
     }
 
+    /// `allow_duplicates` adds the rows planned as duplicates, which is the
+    /// user's explicit "add anyway".
     pub fn commit_drop(
         &self,
         revision: u64,
         placements: Vec<DropPlacement>,
         anchor: Place,
+        allow_duplicates: bool,
     ) -> Result<(Self, u32), LayoutError> {
         if self.revision != revision {
             return Err(LayoutError::Conflict);
@@ -183,7 +206,7 @@ impl Layout {
                 },
                 _ => item.place,
             };
-            let id = next.add_card(item.target, item.title, place, false)?;
+            let id = next.add_card(item.target, item.title, place, allow_duplicates)?;
             focus.get_or_insert(id);
         }
         next.finish_edit()?;

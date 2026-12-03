@@ -930,6 +930,7 @@ export const hideQuickPanel = epoch => invoke("quick_panel_hide", {epoch});
 export const resetQuickPanelSize = epoch => invoke("quick_panel_reset_size", {epoch});
 export const getQuickPanel = (recover = false, epoch = null) => invoke("quick_panel_snapshot", {recover, epoch});
 export const editQuickPanel = (epoch, revision, edit) => invoke("quick_panel_edit", {epoch, revision, edit});
+export const undoQuickPanel = (epoch, revision) => invoke("quick_panel_undo", {epoch, revision});
 export const pickQuickPanelTarget = (epoch, kind) => invoke("quick_panel_pick", {epoch, kind});
 export function searchQuickPanel(epoch, seq, query, receive) {
     const batch = new window.__TAURI__.core.Channel(receive);
@@ -944,8 +945,9 @@ export const showQuickPanelPin = ({id = null, result = null, duplicate = false})
 export const receiveQuickPanelDrop = (epoch, enabled) => invoke("quick_panel_receive_drop", {epoch, enabled});
 export const planQuickPanelDrop = (epoch, id, revision, viewport, anchor) =>
     invoke("quick_panel_plan_drop", {epoch, id, revision, viewport, anchor});
-export const commitQuickPanelDrop = (epoch, id, selected) =>
-    invoke("quick_panel_commit_drop", {epoch, id, selected});
+// `duplicates` adds rows already pinned, after the rows the user kept checked.
+export const commitQuickPanelDrop = (epoch, id, selected, duplicates = false) =>
+    invoke("quick_panel_commit_drop", {epoch, id, selected, duplicates});
 export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
     invoke("quick_panel_open", {epoch, revision, id, reveal});
 export const approveQuickPanelTarget = (epoch, revision, id) =>

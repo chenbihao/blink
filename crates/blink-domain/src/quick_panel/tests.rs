@@ -66,10 +66,11 @@ fn drop_preview_reports_each_item_and_leaves_layout_unchanged_until_commit() {
     assert_eq!(layout.cards.len(), 1);
     let selected = vec![rows[3].placement.clone().unwrap()];
     assert_eq!(
-        layout.commit_drop(0, selected.clone(), anchor).unwrap_err(),
+        layout.commit_drop(0, selected.clone(), anchor, false)
+            .unwrap_err(),
         LayoutError::Conflict
     );
-    let (next, id) = layout.commit_drop(1, selected, anchor).unwrap();
+    let (next, id) = layout.commit_drop(1, selected, anchor, false).unwrap();
     assert_eq!((next.revision, next.cards.len()), (2, 2));
     assert_eq!(
         next.cards.iter().find(|card| card.id == id).unwrap().place,
@@ -101,7 +102,7 @@ fn confirmed_dock_items_compact_at_the_original_insertion_point_in_order() {
         .skip(1)
         .filter_map(|row| row.placement)
         .collect();
-    let (next, focus) = layout.commit_drop(2, selected, anchor).unwrap();
+    let (next, focus) = layout.commit_drop(2, selected, anchor, false).unwrap();
     assert_eq!(next.revision, 3);
     assert_eq!(next.cards[2].id, focus);
     assert_eq!(next.cards[2].place, Place::Dock { index: 1 });
@@ -225,34 +226,74 @@ fn same_span_swap_and_dock_reorder_keep_identities() {
 }
 
 #[test]
-fn undo_collision_and_stale_edits_preserve_snapshot() {
-    let layout = add(&Layout::default(), grid(0, 0, None));
-    let layout = layout.edit(1, Edit::Remove { id: 1 }, None).unwrap().0;
-    let layout = add(&layout, grid(0, 0, None));
+fn undo_walks_back_through_a_refilled_cell_without_placing_conflicts() {
+    let first = add(&Layout::default(), grid(0, 0, None));
+    let emptied = first.edit(1, Edit::Remove { id: 1 }, None).unwrap().0;
     assert_eq!(
-        layout
-            .edit(2, Edit::Undo { place: None }, None)
-            .unwrap_err(),
+        emptied.edit(0, Edit::Remove { id: 1 }, None).unwrap_err(),
         LayoutError::Conflict
     );
+    let refilled = add(&emptied, grid(0, 0, None));
+    let (restored, focus) = refilled.restored(&emptied).unwrap();
     assert_eq!(
-        layout
-            .edit(3, Edit::Undo { place: None }, None)
-            .unwrap_err(),
-        LayoutError::NoSpace
+        (restored.cards.len(), restored.revision, focus),
+        (0, refilled.revision + 1, None)
     );
-    assert_eq!(layout.removed.as_ref().unwrap().card.id, 1);
-    let (next, id) = layout
-        .edit(
-            3,
-            Edit::Undo {
-                place: Some(grid(1, 0, None)),
-            },
-            None,
+    let (restored, focus) = restored.restored(&first).unwrap();
+    assert_eq!((focus, restored.next_id), (Some(1), refilled.next_id));
+    assert_eq!(restored.cards[0].place, grid(0, 0, None));
+    assert_eq!(restored.launch_target(1).unwrap(), &target());
+}
+
+#[test]
+fn duplicates_are_planned_after_ready_rows_and_join_only_on_request() {
+    let layout = add(&Layout::default(), grid(0, 0, None));
+    let viewport = Rect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 1,
+    };
+    let anchor = grid(0, 0, None);
+    let rows = layout
+        .plan_drop(
+            viewport,
+            anchor,
+            vec![
+                DropItem {
+                    source: "already pinned".into(),
+                    resolution: Some((target(), "duplicate".into())),
+                },
+                web_drop("a"),
+                web_drop("b"),
+                web_drop("a"),
+            ],
         )
         .unwrap();
-    assert_eq!(id, Some(1));
-    assert!(next.removed.is_none());
+    assert_eq!(
+        rows.iter().map(|row| row.status).collect::<Vec<_>>(),
+        [DropStatus::Duplicate, DropStatus::Ready, DropStatus::Ready, DropStatus::Duplicate]
+    );
+    assert_eq!(rows[0].existing, Some(1));
+    assert_eq!(rows[0].place, Some(grid(3, 0, None)));
+    assert_eq!(rows[1].place, Some(grid(1, 0, None)));
+    assert_eq!(rows[2].place, Some(grid(2, 0, None)));
+    assert_eq!(rows[3].place, None);
+
+    let ready = rows[1..3].iter().filter_map(|row| row.placement.clone()).collect();
+    let next = layout.commit_drop(1, ready, anchor, false).unwrap().0;
+    assert_eq!(next.cards.len(), 3);
+    let again = next
+        .commit_drop(
+            2,
+            vec![rows[0].placement.clone().unwrap()],
+            anchor,
+            true,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(again.cards.len(), 4);
+    assert!(again.validate().is_ok());
 }
 
 #[test]

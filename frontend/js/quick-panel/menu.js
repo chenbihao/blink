@@ -3,7 +3,7 @@ import {EVENTS} from "../shared/event-names.js";
 import {listen} from "../shared/tauri.js";
 import * as view from "./view.js";
 
-export async function attachMenu({state, itemsFor, isCurrent, allowed, onError}) {
+export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, idle}) {
     let menu;
     let serial = 0;
     const target = {target: "quick-panel"};
@@ -16,7 +16,10 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError})
         return true;
     }
 
-    function open(event, keyboard) {
+    async function open(event, keyboard) {
+        // An inline rename commits when this menu takes the window's focus.
+        // Wait for that commit so the items come from the resulting layout.
+        await idle?.();
         if (!allowed()) return;
         const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item]");
         const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup) || null;

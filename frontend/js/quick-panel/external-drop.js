@@ -65,6 +65,8 @@ export function attachExternalDrop({state, allowed, preview, onError}) {
             return;
         }
         const place = dropPlaceAt(layout, payload.x, payload.y);
+        // A popover that needs a choice opens where the item was released.
+        const point = {x: payload.x, y: payload.y};
         cancel();
         if (!place) {
             view.feedback(tr("dropInPanel"), [], true);
@@ -79,7 +81,7 @@ export function attachExternalDrop({state, allowed, preview, onError}) {
                 view.feedback(tr("dropPaste"), [], true);
                 return;
             }
-            preview(plan);
+            preview(plan, point);
         } catch (error) {
             if (request === generation && state().epoch === epoch) onError(error);
         } finally {

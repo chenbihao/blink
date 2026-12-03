@@ -5,8 +5,10 @@ use thiserror::Error;
 mod drop_plan;
 pub mod sync;
 mod target;
+mod undo;
 pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
 pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
+pub use undo::{Undo, UndoInfo, UndoKind};
 
 pub const SCHEMA_VERSION: u32 = 3;
 pub const OPEN_CAPABILITY: &str = "open_quick_panel";
@@ -85,12 +87,6 @@ pub struct Group {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Removed {
-    pub card: Card,
-    pub target: Option<Target>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layout {
     pub schema_version: u32,
     pub revision: u64,
@@ -100,7 +96,6 @@ pub struct Layout {
     pub groups: Vec<Group>,
     pub cards: Vec<Card>,
     pub bindings: HashMap<u32, Target>,
-    pub removed: Option<Removed>,
     #[serde(default, skip_serializing_if = "sync::LocalSync::is_empty")]
     pub sync: sync::LocalSync,
     next_id: u32,
@@ -117,7 +112,6 @@ impl Default for Layout {
             groups: Vec::new(),
             cards: Vec::new(),
             bindings: HashMap::new(),
-            removed: None,
             sync: sync::LocalSync::default(),
             next_id: 1,
         }
@@ -179,9 +173,6 @@ pub enum Edit {
     },
     Remove {
         id: u32,
-    },
-    Undo {
-        place: Option<Place>,
     },
     CreateGroup {
         title: String,
@@ -264,17 +255,38 @@ impl Layout {
         if self.bindings.keys().any(|id| !ids.contains(id) || groups.contains_key(id)) {
             return Err(LayoutError::Invalid);
         }
-        if let Some(removed) = &self.removed
-            && (!valid_id(removed.card.id)
-                || ids.contains(&removed.card.id)
-                || !valid_title(&removed.card.title)
-                || !removed.card.span.valid()
-                || removed.target.as_ref().is_some_and(|target| !target.valid())
-                || (removed.target.is_none() && !self.sync.targets.contains_key(&removed.card.id)))
-        {
-            return Err(LayoutError::Invalid);
-        }
         Ok(())
+    }
+
+    /// Rebuild the content that preceded an edit. The lock, revision and identity
+    /// counters keep their current values: nothing is reused and no stable identity
+    /// or sync receipt is rolled back.
+    pub fn restored(&self, before: &Self) -> Result<(Self, Option<u32>), LayoutError> {
+        if self.locked {
+            return Err(LayoutError::Locked);
+        }
+        let current_cards: HashMap<u32, &Card> =
+            self.cards.iter().map(|card| (card.id, card)).collect();
+        let focus = before
+            .cards
+            .iter()
+            .find(|card| current_cards.get(&card.id).copied() != Some(card))
+            .map(|card| card.id)
+            .or_else(|| {
+                before
+                    .groups
+                    .iter()
+                    .find(|group| !self.groups.contains(group))
+                    .map(|group| group.id)
+            });
+        let mut next = before.clone();
+        next.revision = self.revision;
+        next.locked = self.locked;
+        next.next_id = self.next_id;
+        next.sync.ids.extend(self.sync.ids.clone());
+        next.sync.stamp = self.sync.stamp.clone();
+        next.finish_edit()?;
+        Ok((next, focus))
     }
 
     /// Returns a validated next revision. Failed edits leave the caller's snapshot intact.
@@ -357,27 +369,8 @@ impl Layout {
                 let card = next.cards.remove(index);
                 next.close_dock_gap(card.place);
                 next.archive_synced_binding(id);
-                let target = next.bindings.remove(&id);
-                next.removed = Some(Removed { card, target });
+                next.bindings.remove(&id);
                 None
-            }
-            Edit::Undo { place } => {
-                let Removed { mut card, target } =
-                    next.removed.take().ok_or(LayoutError::Invalid)?;
-                let place = place.unwrap_or_else(|| match card.place {
-                    Place::Dock { index } => Place::Dock {
-                        index: index.min(next.dock_len()),
-                    },
-                    place => place,
-                });
-                card.place = next.insert_place(place)?;
-                let id = card.id;
-                next.cards.push(card);
-                if let Some(target) = target {
-                    next.sync.clear_detached(id);
-                    next.bindings.insert(id, target);
-                }
-                Some(id)
             }
             Edit::CreateGroup { title, rect } => {
                 let id = next.allocate()?;

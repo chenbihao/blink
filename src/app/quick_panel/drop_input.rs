@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::HashSet, sync::Arc};
 
-use blink_domain::quick_panel::{DropItem, DropRow, Place, Rect};
+use blink_domain::quick_panel::{DropItem, DropRow, DropStatus, Place, Rect};
 use blink_infra::platform::drop_target::{DropData, DropEvent, Registration};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -221,6 +221,7 @@ pub async fn quick_panel_commit_drop(
     epoch: u64,
     id: u64,
     selected: Vec<usize>,
+    duplicates: bool,
 ) -> Result<Commit, String> {
     let panel = require_panel(&window)?;
     blocking(move || {
@@ -237,11 +238,10 @@ pub async fn quick_panel_commit_drop(
                 .cloned()
         }
         .ok_or("old_session")?;
-        if selected.is_empty() || selected.len() > plan.rows.len() {
-            return Err("invalid_layout".into());
-        }
         let indices: HashSet<_> = selected.iter().copied().collect();
-        let placements: Vec<_> = plan
+        // Only previewed rows can be chosen; an index that names anything else
+        // yields fewer placements than selections.
+        let mut placements: Vec<_> = plan
             .rows
             .iter()
             .enumerate()
@@ -251,9 +251,22 @@ pub async fn quick_panel_commit_drop(
         if placements.len() != selected.len() {
             return Err("invalid_layout".into());
         }
+        // Duplicates join only on an explicit "add anyway". They follow the
+        // selected rows, so a Dock drop keeps the order that was previewed.
+        if duplicates {
+            placements.extend(
+                plan.rows
+                    .iter()
+                    .filter(|row| row.status == DropStatus::Duplicate)
+                    .filter_map(|row| row.placement.clone()),
+            );
+        }
+        if placements.is_empty() {
+            return Err("invalid_layout".into());
+        }
         let commit = panel
             .store
-            .commit_drop(plan.revision, plan.anchor, placements)
+            .commit_drop(plan.revision, plan.anchor, placements, duplicates)
             .map_err(layout_error)?;
         let mut session = panel.session.lock().unwrap();
         if session.epoch == epoch

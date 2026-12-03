@@ -678,6 +678,33 @@ fn layout_error(error: store::StoreError) -> String {
 }
 
 #[tauri::command]
+pub async fn quick_panel_undo(
+    window: WebviewWindow,
+    epoch: u64,
+    revision: u64,
+) -> Result<Commit, String> {
+    let state = require_panel(&window)?;
+    blocking(move || {
+        {
+            let session = state.session.lock().unwrap();
+            if session.epoch != epoch || session.stage != Stage::Shown {
+                return Err("old_session".into());
+            }
+        }
+        let undone = state.store.undo(revision).map_err(layout_error);
+        if let Ok(commit) = &undone {
+            tracing::debug!(
+                revision = commit.layout.revision,
+                kind = ?commit.reverted.map(|info| info.kind),
+                "quick panel edit undone"
+            );
+        }
+        undone
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn quick_panel_pick(
     window: WebviewWindow,
     epoch: u64,

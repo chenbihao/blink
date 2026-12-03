@@ -408,9 +408,12 @@ pub async fn quick_panel_approve_target(
                 layout.approve_shared_target(id, application)
             })
             .map_err(layout_error)?;
+        // Approving re-decides a binding, which leaves nothing to undo.
         Ok(Commit {
             layout,
             focus: Some(id),
+            undo: None,
+            reverted: None,
         })
     })
     .await

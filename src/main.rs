@@ -2100,6 +2100,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::quick_panel::quick_panel_reset_size,
         app::quick_panel::quick_panel_snapshot,
         app::quick_panel::quick_panel_edit,
+        app::quick_panel::quick_panel_undo,
         app::quick_panel::quick_panel_pick,
         app::quick_panel::search::quick_panel_search,
         app::quick_panel::search::quick_panel_cancel_search,
