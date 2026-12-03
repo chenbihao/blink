@@ -69,3 +69,77 @@ fn recording_overlay_keeps_transparent_identity_when_mouse_interaction_changes()
         original
     );
 }
+
+#[test]
+fn virtual_desktop_rect_handles_mixed_dpi_and_negative_offsets() {
+    use crate::platform::screenshot::DisplayGeometry;
+
+    assert_eq!(virtual_desktop_rect(&[]), None);
+
+    let dual = vec![
+        DisplayGeometry {
+            id: 0,
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+            dpi: 96,
+            primary: true,
+        },
+        DisplayGeometry {
+            id: 1,
+            name: "Laptop".into(),
+            x: 2560,
+            y: -109,
+            w: 3072,
+            h: 1920,
+            dpi: 192,
+            primary: false,
+        },
+    ];
+    assert_eq!(virtual_desktop_rect(&dual), Some((0, -109, 5632, 1920)));
+
+    let left_secondary = vec![
+        DisplayGeometry {
+            id: 0,
+            name: "Left".into(),
+            x: -1920,
+            y: -200,
+            w: 1920,
+            h: 1080,
+            dpi: 144,
+            primary: false,
+        },
+        DisplayGeometry {
+            id: 1,
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+            dpi: 96,
+            primary: true,
+        },
+    ];
+    assert_eq!(
+        virtual_desktop_rect(&left_secondary),
+        Some((-1920, -200, 4480, 1640))
+    );
+}
+
+#[test]
+fn pack_lparam_i16_preserves_signed_coords_and_clamps_bounds() {
+    let packed = pack_lparam_i16(5632, 1920).0 as usize;
+    assert_eq!((packed & 0xFFFF) as u16, 5632);
+    assert_eq!(((packed >> 16) & 0xFFFF) as u16, 1920);
+
+    let neg = pack_lparam_i16(0, -109).0 as usize;
+    assert_eq!((neg & 0xFFFF) as u16 as i16, 0);
+    assert_eq!(((neg >> 16) & 0xFFFF) as u16 as i16, -109);
+
+    let clamped = pack_lparam_i16(100_000, -100_000).0 as usize;
+    assert_eq!((clamped & 0xFFFF) as u16 as i16, i16::MAX);
+    assert_eq!(((clamped >> 16) & 0xFFFF) as u16 as i16, i16::MIN);
+}
+

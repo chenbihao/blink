@@ -276,13 +276,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic,
-    IsWindowVisible, SET_WINDOW_POS_FLAGS, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    CallWindowProcW, DefWindowProcW, GW_CHILD, GWL_STYLE, GWLP_WNDPROC, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindowVisible, PostMessageW,
+    SET_WINDOW_POS_FLAGS, SIZE_RESTORED, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DPICHANGED, WNDPROC, WS_CAPTION, WS_THICKFRAME,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOVE,
+    WM_SIZE, WNDPROC, WS_CAPTION, WS_THICKFRAME,
 };
 
 const ST_HIDDEN: u8 = 0;
@@ -3048,15 +3051,18 @@ pub fn show_screenshot_overlay(
 
     // 注入原始物理显示器矩形（physicalDisplays），前端用 canvas 实测 renderScale 转换 CSS。
     // overlayDpi 仅诊断用，不参与坐标变换。
-    // **复用窗口时序**：place → inject meta → show → focus → 单次原子 session init。
-    // hidden/cloaked WebView2 在快速 hide→show 时可能尚未恢复；因此不再在 show 前拆成
-    // 多次 eval。窗口可见后一次性提交 meta + reset + reload，避免只显示暗罩却未进入新会话。
+    // **复用窗口时序**：place → show → 主线程后置（bounds 同步 + focus + 单次原子 session init）。
+    // tao::Window::show() 是异步投递到主线程的；把 set_focus / bounds 兜底同步 / eval 排在
+    // show 之后的同一主线程队列中，确保 ShowWindow(SW_SHOW)（及其可能触发的延迟 WM_DPICHANGED）
+    // 先落地、WindowFlags::VISIBLE 已置位，再激活焦点并启动前端会话。
     if let Some(win) = app.get_webview_window(LABEL) {
         let active_display = crate::platform::screenshot::active_display_index();
         let mut overlay_dpi = 96u32;
+        let mut win_dpi = 96u32;
         if let Ok(hwnd) = win.hwnd() {
+            let raw_hwnd = HWND(hwnd.0 as _);
             // 0.19.14：撤销 hide_screenshot_overlay 设的 cloak，否则 show 后窗口不可见
-            apply_cloak(HWND(hwnd.0 as _), false);
+            apply_cloak(raw_hwnd, false);
             // 钉扎本会话虚拟桌面矩形 + 拦截 WM_DPICHANGED（必须先于 place，见函数注释）
             pin_screenshot_overlay_geometry(
                 app,
@@ -3068,7 +3074,7 @@ pub fn show_screenshot_overlay(
             );
             // 2. place
             place_at_physical(
-                HWND(hwnd.0 as _),
+                raw_hwnd,
                 meta.virtual_x,
                 meta.virtual_y,
                 meta.width,
@@ -3077,13 +3083,15 @@ pub fn show_screenshot_overlay(
             assert_screenshot_overlay_rect(app, hwnd.0 as isize);
             // 0.20.4-fix：图片编辑器可能用 cancel_topmost 取消了置顶，
             // 截图 overlay 必须恢复 topmost 以覆盖全屏。
-            force_topmost(HWND(hwnd.0 as _));
-            overlay_dpi = crate::platform::dpi::get_dpi_for_hwnd(HWND(hwnd.0 as _));
+            force_topmost(raw_hwnd);
+            overlay_dpi = crate::platform::dpi::get_dpi_for_hwnd(raw_hwnd);
+            win_dpi = unsafe { GetDpiForWindow(raw_hwnd) };
         }
         let t_place = t0.elapsed();
         let displays_json = build_physical_displays_json();
         tracing::debug!(
             overlay_dpi,
+            win_dpi,
             physical_displays = %displays_json,
             "show_screenshot_overlay (reuse): physical displays injected"
         );
@@ -3103,14 +3111,7 @@ pub fn show_screenshot_overlay(
             active_display,
         );
         let ready = activate_window_when_ready(app, LABEL, move |win| {
-            win.show()
-                .map_err(|e| format!("显示截图 overlay 失败: {e}"))?;
-            if let Err(e) = win.set_focus() {
-                tracing::warn!(error = %e, "截图 overlay 聚焦失败");
-            }
-            win.eval(&session_js)
-                .map_err(|e| format!("启动截图前端会话失败: {e}"))?;
-            Ok(())
+            activate_screenshot_overlay_window(win, session_js)
         })?;
         let t_show = t0.elapsed();
         tracing::info!(
@@ -3148,8 +3149,9 @@ pub fn show_screenshot_overlay(
     let t_build = t0.elapsed();
 
     if let Ok(hwnd) = win.hwnd() {
+        let raw_hwnd = HWND(hwnd.0 as _);
         if !created {
-            apply_cloak(HWND(hwnd.0 as _), false);
+            apply_cloak(raw_hwnd, false);
         }
         // 钉扎虚拟桌面矩形 + 拦截 WM_DPICHANGED——首建路径 DPI 关联翻转概率最高，
         // 必须先于 place 安装（tao 的按 scale 重算会把跨屏矩形改小，见钉扎模块注释）
@@ -3162,25 +3164,32 @@ pub fn show_screenshot_overlay(
             meta.height,
         );
         place_at_physical(
-            HWND(hwnd.0 as _),
+            raw_hwnd,
             meta.virtual_x,
             meta.virtual_y,
             meta.width,
             meta.height,
         );
         assert_screenshot_overlay_rect(app, hwnd.0 as isize);
-        force_topmost(HWND(hwnd.0 as _));
+        force_topmost(raw_hwnd);
     }
     let t_place = t0.elapsed();
     // place 后读窗口实际 DPI（仅诊断用）
-    let overlay_dpi = win
+    let (overlay_dpi, win_dpi) = win
         .hwnd()
         .ok()
-        .map(|h| crate::platform::dpi::get_dpi_for_hwnd(HWND(h.0 as _)))
-        .unwrap_or(96);
+        .map(|h| {
+            let raw = HWND(h.0 as _);
+            (
+                crate::platform::dpi::get_dpi_for_hwnd(raw),
+                unsafe { GetDpiForWindow(raw) },
+            )
+        })
+        .unwrap_or((96, 96));
     let displays_json = build_physical_displays_json();
     tracing::debug!(
         overlay_dpi,
+        win_dpi,
         physical_displays = %displays_json,
         "show_screenshot_overlay (first build): physical displays injected"
     );
@@ -3201,14 +3210,7 @@ pub fn show_screenshot_overlay(
         active_display,
     );
     let ready = activate_window_when_ready(app, LABEL, move |win| {
-        win.show()
-            .map_err(|e| format!("显示截图 overlay 失败: {e}"))?;
-        if let Err(e) = win.set_focus() {
-            tracing::warn!(error = %e, "截图 overlay 聚焦失败");
-        }
-        win.eval(&session_js)
-            .map_err(|e| format!("启动截图前端会话失败: {e}"))?;
-        Ok(())
+        activate_screenshot_overlay_window(win, session_js)
     })?;
 
     tracing::info!(
@@ -3246,9 +3248,7 @@ pub fn show_image_editor_window(
     const LABEL: &str = "chord-screenshot";
     let t0 = std::time::Instant::now();
 
-    // 编辑器借用截图 overlay HWND 且只摆单屏矩形——先解除截图会话的 DPI 钉扎，
-    // 此后窗口 DPI 变化走 tao 默认行为
-    unpin_screenshot_overlay_geometry();
+    // 图片编辑器借用同一 HWND；下方会在 place 前改写钉扎矩形为目标单屏，无需解钉交给 tao 乱缩。
 
     let displays = crate::platform::screenshot::list_displays();
     // pin 来源：编辑器摆到 pin 所在显示器。原固定主屏——跨 DPI 屏时图片按编辑器
@@ -3498,6 +3498,10 @@ pub fn place_at_physical(hwnd: HWND, x: i32, y: i32, w: u32, h: u32) {
 
 /// 子类 ID（同 HWND 同 proc 需唯一，任意非零值）
 const SCREENSHOT_OVERLAY_SUBCLASS_ID: usize = 0xB11A_5C01;
+/// 内部自定义消息：WM_DPICHANGED_AFTERPARENT / ShowWindow 之后补齐顶层与 WebView2 bounds。
+const WM_APP_SYNC_OVERLAY_BOUNDS: u32 = WM_APP + 0x41;
+/// 屏幕拓扑变化（WM_DISPLAYCHANGE）后的防抖延迟（等 Windows 多屏切换稳定）。
+const DISPLAY_CHANGE_DEBOUNCE_MS: u64 = 450;
 
 /// 钉扎矩形 + 激活标志。先写矩形再置 active，保证回调读到的总是完整矩形。
 static OVERLAY_PIN_X: AtomicI32 = AtomicI32::new(0);
@@ -3507,8 +3511,241 @@ static OVERLAY_PIN_H: AtomicI32 = AtomicI32::new(0);
 static OVERLAY_PIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 已装子类的 HWND（isize）。窗口销毁重建后按 HWND 变化重装。
 static OVERLAY_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 合并去重标志：避免短时间内重复投递 WM_APP_SYNC_OVERLAY_BOUNDS。
+static OVERLAY_BOUNDS_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+/// 供 WM_DISPLAYCHANGE 回调触发防抖预摆位的 AppHandle（首次装子类时写入）。
+static OVERLAY_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+/// 屏幕拓扑变化防抖代次：连续 WM_DISPLAYCHANGE 只执行最后一次重摆位。
+static DISPLAY_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// 截图 overlay 的 WM_DPICHANGED 子类回调：会话激活时顶回虚拟桌面矩形并吞掉消息。
+#[inline]
+fn rect_tuple(rect: RECT) -> (i32, i32, i32, i32) {
+    (
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    )
+}
+
+#[inline]
+fn pack_lparam_i16(low: i32, high: i32) -> LPARAM {
+    let lo = (low.clamp(i16::MIN as i32, i16::MAX as i32) as i16) as u16 as usize;
+    let hi = (high.clamp(i16::MIN as i32, i16::MAX as i32) as i16) as u16 as usize;
+    LPARAM(((hi << 16) | lo) as isize)
+}
+
+fn virtual_desktop_rect(
+    displays: &[crate::platform::screenshot::DisplayGeometry],
+) -> Option<(i32, i32, u32, u32)> {
+    if displays.is_empty() {
+        return None;
+    }
+    let min_x = displays.iter().map(|d| d.x).min()?;
+    let min_y = displays.iter().map(|d| d.y).min()?;
+    let max_right = displays.iter().map(|d| d.x + d.w as i32).max()?;
+    let max_bottom = displays.iter().map(|d| d.y + d.h as i32).max()?;
+    let w = (max_right - min_x).max(0) as u32;
+    let h = (max_bottom - min_y).max(0) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((min_x, min_y, w, h))
+}
+
+fn first_child_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let child = unsafe { GetWindow(hwnd, GW_CHILD) }.ok()?;
+    if child.0.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(child, &mut rc) }.ok()?;
+    Some(rect_tuple(rc))
+}
+
+fn load_overlay_pin() -> (i32, i32, i32, i32) {
+    (
+        OVERLAY_PIN_X.load(Ordering::SeqCst),
+        OVERLAY_PIN_Y.load(Ordering::SeqCst),
+        OVERLAY_PIN_W.load(Ordering::SeqCst),
+        OVERLAY_PIN_H.load(Ordering::SeqCst),
+    )
+}
+
+/// 在子类回调中强制同步 WebView2 容器子窗与 wry 的 ICoreWebView2Controller bounds。
+///
+/// 原因：顶层 HWND 物理尺寸未变（drifted=false）时，WM_DPICHANGED 内重调 SetWindowPos
+/// 不会触发新的 WM_SIZE/WM_MOVE；而 wry 只在 WM_SIZE 调 controller.SetBounds、只在 WM_MOVE
+/// 调 NotifyParentWindowPositionChanged。跨 DPI 翻转（如 96→192）若漏掉这次同步，
+/// WebView2 内部 RasterizationScale 切换后渲染区会与宿主物理矩形按 DPI 比例错配。
+unsafe fn sync_overlay_webview_bounds_in_subclass(hwnd: HWND, pin: (i32, i32, i32, i32)) {
+    let mut client = RECT::default();
+    let (cw, ch) = if unsafe { GetClientRect(hwnd, &mut client) }.is_ok()
+        && client.right > client.left
+        && client.bottom > client.top
+    {
+        (client.right - client.left, client.bottom - client.top)
+    } else {
+        (pin.2.max(0), pin.3.max(0))
+    };
+
+    if let Ok(child) = unsafe { GetWindow(hwnd, GW_CHILD) }
+        && !child.0.is_null()
+    {
+        let _ = unsafe {
+            SetWindowPos(
+                child,
+                None,
+                0,
+                0,
+                cw,
+                ch,
+                SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0),
+            )
+        };
+    }
+
+    // 经 DefSubclassProc 转发给下一层 wry::parent_subclass_proc，驱动 SetBounds + NotifyParentWindowPositionChanged
+    let _ = unsafe {
+        DefSubclassProc(
+            hwnd,
+            WM_SIZE,
+            WPARAM(SIZE_RESTORED as usize),
+            pack_lparam_i16(cw, ch),
+        )
+    };
+    let _ = unsafe { DefSubclassProc(hwnd, WM_MOVE, WPARAM(0), pack_lparam_i16(pin.0, pin.1)) };
+}
+
+/// 投递一条异步同步消息到 overlay 窗口消息队列（去重合并）。
+/// 保证在 WM_DPICHANGED_AFTERPARENT / ShowWindow 完成后再次对齐顶层与 WebView2 bounds。
+fn request_overlay_bounds_sync(hwnd: HWND) {
+    if OVERLAY_BOUNDS_SYNC_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Err(e) =
+        unsafe { PostMessageW(Some(hwnd), WM_APP_SYNC_OVERLAY_BOUNDS, WPARAM(0), LPARAM(0)) }
+    {
+        OVERLAY_BOUNDS_SYNC_PENDING.store(false, Ordering::SeqCst);
+        tracing::debug!(%e, "screenshot overlay: 投递 bounds 同步消息失败");
+    }
+}
+
+/// 在主线程 FIFO 队列中严格位于 `win.show()` 之后执行 bounds 兜底同步、焦点获取与前端会话启动。
+fn activate_screenshot_overlay_window(
+    win: WebviewWindow,
+    session_js: String,
+) -> Result<(), String> {
+    win.show()
+        .map_err(|e| format!("显示截图 overlay 失败: {e}"))?;
+    let win_for_post_show = win.clone();
+    win.run_on_main_thread(move || {
+        // 若在 show 与主线程回调之间会话已被取消（ESC / hide），跳过激活避免脏 eval。
+        if crate::platform::screenshot::session_meta().is_none() {
+            tracing::debug!("screenshot overlay: 会话已结束，跳过后置激活");
+            return;
+        }
+        if let Ok(hwnd) = win_for_post_show.hwnd() {
+            request_overlay_bounds_sync(HWND(hwnd.0 as _));
+        }
+        if let Err(e) = win_for_post_show.set_focus() {
+            tracing::warn!(error = %e, "截图 overlay 聚焦失败");
+        }
+        if let Err(e) = win_for_post_show.eval(&session_js) {
+            tracing::warn!(error = %e, "启动截图前端会话失败");
+        }
+    })
+    .map_err(|e| format!("调度截图 overlay 激活失败: {e}"))?;
+    Ok(())
+}
+
+/// 屏幕拓扑变化（如合盖 2→1、开盖 1→2）后防抖刷新隐藏的截图 overlay 摆位与 DPI 预热。
+fn schedule_screenshot_overlay_display_change_refresh(app: AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        sleep(Duration::from_millis(DISPLAY_CHANGE_DEBOUNCE_MS)).await;
+        if DISPLAY_CHANGE_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        // 在 blocking 池枚举显示器，避免阻塞 tokio worker / UI 主线程
+        let rect = match tokio::task::spawn_blocking(|| {
+            let displays = crate::platform::screenshot::list_displays();
+            virtual_desktop_rect(&displays)
+        })
+        .await
+        {
+            Ok(Some(r)) => r,
+            _ => return,
+        };
+        if DISPLAY_CHANGE_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if DISPLAY_CHANGE_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if is_overlay_record_active()
+                || IMAGE_EDITOR_ACTIVE.load(Ordering::Relaxed)
+                || crate::platform::screenshot::session_meta().is_some()
+            {
+                tracing::debug!(
+                    generation,
+                    "display change refresh: overlay 会话活跃，跳过后台预摆位"
+                );
+                return;
+            }
+            let Some(win) = app_for_main.get_webview_window("chord-screenshot") else {
+                return;
+            };
+            let Ok(hwnd_val) = win.hwnd() else {
+                return;
+            };
+            let hwnd = HWND(hwnd_val.0 as _);
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                tracing::debug!(
+                    generation,
+                    "display change refresh: overlay 当前可见，跳过后台预摆位"
+                );
+                return;
+            }
+            let (x, y, w, h) = rect;
+            OVERLAY_PIN_X.store(x, Ordering::SeqCst);
+            OVERLAY_PIN_Y.store(y, Ordering::SeqCst);
+            OVERLAY_PIN_W.store(w as i32, Ordering::SeqCst);
+            OVERLAY_PIN_H.store(h as i32, Ordering::SeqCst);
+            OVERLAY_PIN_ACTIVE.store(true, Ordering::SeqCst);
+            place_at_physical(hwnd, x, y, w, h);
+            // 若页面已就绪，执行一次 DWM Cloak 包裹的微暖渲染，把 Windows 11 推迟到
+            // 下次 ShowWindow 的 WM_DPICHANGED 提前消化在后台（零闪现、不抢焦点）。
+            let warmed = is_window_page_ready("chord-screenshot");
+            if warmed {
+                apply_cloak(hwnd, true);
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                apply_cloak(hwnd, false);
+            }
+            request_overlay_bounds_sync(hwnd);
+            let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+            tracing::info!(
+                generation,
+                x,
+                y,
+                w,
+                h,
+                warmed,
+                win_dpi,
+                "display change refresh: chord-screenshot 已按最新拓扑重新预摆位"
+            );
+        });
+    });
+}
+
+/// 截图 overlay 的 WM_DPICHANGED / WM_DISPLAYCHANGE 子类回调：
+/// - 钉扎激活时拦截 WM_DPICHANGED：顶回虚拟桌面矩形、同步 WebView2 bounds 并吞掉消息；
+/// - 收到 WM_APP_SYNC_OVERLAY_BOUNDS 时在 WM_DPICHANGED_AFTERPARENT / ShowWindow 后再同步一次；
+/// - 收到 WM_DISPLAYCHANGE 时触发防抖后台预摆位（透传消息不吞）。
 unsafe extern "system" fn screenshot_overlay_dpichanged_proc(
     hwnd: HWND,
     msg: u32,
@@ -3529,25 +3766,73 @@ unsafe extern "system" fn screenshot_overlay_dpichanged_proc(
         let style = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
         style.styleNew |= WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0;
     }
+    if msg == WM_DISPLAYCHANGE {
+        if let Some(app) = OVERLAY_APP_HANDLE.get() {
+            let generation = DISPLAY_CHANGE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            tracing::debug!(
+                generation,
+                width = (lparam.0 & 0xFFFF) as u32,
+                height = ((lparam.0 >> 16) & 0xFFFF) as u32,
+                "screenshot overlay: WM_DISPLAYCHANGE 收到，调度防抖预摆位"
+            );
+            schedule_screenshot_overlay_display_change_refresh(app.clone(), generation);
+        }
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+    if msg == WM_APP_SYNC_OVERLAY_BOUNDS {
+        OVERLAY_BOUNDS_SYNC_PENDING.store(false, Ordering::SeqCst);
+        if OVERLAY_PIN_ACTIVE.load(Ordering::SeqCst) {
+            let pin = load_overlay_pin();
+            let mut cur = RECT::default();
+            let cur_ok = unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok();
+            let cur_tuple = rect_tuple(cur);
+            if !cur_ok || cur_tuple != pin {
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        pin.0,
+                        pin.1,
+                        pin.2,
+                        pin.3,
+                        SET_WINDOW_POS_FLAGS(
+                            SWP_NOZORDER.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0,
+                        ),
+                    )
+                };
+            }
+            unsafe { sync_overlay_webview_bounds_in_subclass(hwnd, pin) };
+            let child_after = first_child_rect(hwnd);
+            let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+            tracing::debug!(
+                win_dpi,
+                pin = ?pin,
+                current = ?cur_tuple,
+                child_after = ?child_after,
+                "screenshot overlay: post-DPI/show bounds sync 完成"
+            );
+        }
+        return LRESULT(0);
+    }
     if msg == WM_DPICHANGED && OVERLAY_PIN_ACTIVE.load(Ordering::SeqCst) {
-        let pin = (
-            OVERLAY_PIN_X.load(Ordering::SeqCst),
-            OVERLAY_PIN_Y.load(Ordering::SeqCst),
-            OVERLAY_PIN_W.load(Ordering::SeqCst),
-            OVERLAY_PIN_H.load(Ordering::SeqCst),
-        );
+        let pin = load_overlay_pin();
         let mut cur = RECT::default();
         let cur_ok = unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok();
-        let cur_tuple = (
-            cur.left,
-            cur.top,
-            cur.right - cur.left,
-            cur.bottom - cur.top,
-        );
+        let cur_tuple = rect_tuple(cur);
+        let suggested = if lparam.0 != 0 {
+            Some(rect_tuple(unsafe { *(lparam.0 as *const RECT) }))
+        } else {
+            None
+        };
+        let child_before = first_child_rect(hwnd);
+        let win_dpi = unsafe { GetDpiForWindow(hwnd) };
         tracing::info!(
             new_dpi = (wparam.0 & 0xFFFF) as u32,
+            win_dpi,
             pin = ?pin,
             current = ?cur_tuple,
+            suggested = ?suggested,
+            child_before = ?child_before,
             drifted = cur_ok && cur_tuple != pin,
             "screenshot overlay: WM_DPICHANGED intercepted, restore virtual-desktop rect"
         );
@@ -3562,6 +3847,10 @@ unsafe extern "system" fn screenshot_overlay_dpichanged_proc(
                 SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0),
             )
         };
+        unsafe { sync_overlay_webview_bounds_in_subclass(hwnd, pin) };
+        // Windows 在 WM_DPICHANGED 返回后才会向 WebView2 子窗派发 WM_DPICHANGED_AFTERPARENT；
+        // 投递一条后置同步消息，待子窗完成 DPI 切换后再对齐一次 SetBounds + NotifyParentWindowPositionChanged。
+        request_overlay_bounds_sync(hwnd);
         return LRESULT(0);
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -3573,6 +3862,7 @@ mod tests_recording_overlay;
 
 /// 主线程上给截图 overlay HWND 安装 DPI/录制样式拦截子类（幂等，HWND 变化后重装）。
 fn ensure_screenshot_overlay_subclass(app: &AppHandle, hwnd_raw: isize) {
+    let _ = OVERLAY_APP_HANDLE.set(app.clone());
     if OVERLAY_SUBCLASSED_HWND.load(Ordering::SeqCst) == hwnd_raw {
         return;
     }
@@ -3675,11 +3965,6 @@ fn assert_screenshot_overlay_rect(app: &AppHandle, hwnd_raw: isize) {
     }
 }
 
-/// 截图会话结束 / 图片编辑器借用 overlay 前：解除钉扎，窗口几何交还 tao 默认处理。
-fn unpin_screenshot_overlay_geometry() {
-    OVERLAY_PIN_ACTIVE.store(false, Ordering::SeqCst);
-}
-
 /// 隐藏截图覆盖窗 + 清空 SESSION（释放位图内存）。
 pub fn hide_screenshot_overlay(app: &AppHandle) {
     // 迟到的截图取消/失焦事件不能隐藏录制宿主；停止路径先显式退出录制模式。
@@ -3690,8 +3975,8 @@ pub fn hide_screenshot_overlay(app: &AppHandle) {
     super::scroll_capture::reset_capture_input(app);
     cancel_pending_window_activation("chord-screenshot");
     // 录制标志与窗口输入属性只由录制服务退出时复位；迟到隐藏不能释放新会话。
-    // 会话结束：解除 WM_DPICHANGED 钉扎（窗口 hide 后几何交还 tao 默认处理）
-    unpin_screenshot_overlay_geometry();
+    // 隐藏态保留钉扎：防止合盖/开盖触发 WM_DPICHANGED 时 tao 用已脱节的 scale_factor
+    // 改写隐藏窗口尺寸；拓扑变化由 WM_DISPLAYCHANGE 防抖重摆位统一刷新。
     if let Some(win) = app.get_webview_window("chord-screenshot") {
         if let Ok(hwnd) = win.hwnd() {
             // 0.19.14：cloak 先于 hide——DWM 瞬时从合成中剔除 overlay，
@@ -3714,8 +3999,6 @@ pub fn hide_image_editor_window(app: &AppHandle) {
     }
     super::scroll_capture::reset_capture_input(app);
     cancel_pending_window_activation("chord-screenshot");
-    // 编辑会话结束：解除编辑期钉扎（show_image_editor_window 建立，与会话同生命周期）
-    unpin_screenshot_overlay_geometry();
     if let Some(win) = app.get_webview_window("chord-screenshot") {
         let _ = win.hide();
     }
@@ -4605,17 +4888,9 @@ fn preplace_screenshot_overlay_for_dpi(app: &AppHandle) {
         return;
     };
     let displays = crate::platform::screenshot::list_displays();
-    if displays.is_empty() {
+    let Some((min_x, min_y, w, h)) = virtual_desktop_rect(&displays) else {
         return;
-    }
-    let min_x = displays.iter().map(|d| d.x).min().unwrap_or(0);
-    let min_y = displays.iter().map(|d| d.y).min().unwrap_or(0);
-    let max_right = displays.iter().map(|d| d.x + d.w as i32).max().unwrap_or(0);
-    let max_bottom = displays.iter().map(|d| d.y + d.h as i32).max().unwrap_or(0);
-    let (w, h) = ((max_right - min_x).max(0) as u32, (max_bottom - min_y).max(0) as u32);
-    if w == 0 || h == 0 {
-        return;
-    }
+    };
     // 钉扎必须先于 place——子类安装排在主线程队列里，须先于 place 触发的
     // WM_DPICHANGED，拦截才能覆盖首帧（与 show 路径同一时序约定）
     pin_screenshot_overlay_geometry(app, hwnd.0 as isize, min_x, min_y, w, h);
