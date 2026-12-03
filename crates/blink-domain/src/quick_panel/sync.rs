@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Card, DisplayMode, Group, Layout, LayoutError, Place, Rect, Span, Target, target};
+use super::{
+    Card, DisplayMode, Group, Layout, LayoutError, MAX_WORKSPACES, Place, Rect, Span, Target,
+    Workspace, target,
+};
 
 /// Version 2 added a group's display mode. Devices still share it with the
 /// builds that add workspaces, so it must stay readable across them.
@@ -130,6 +133,7 @@ pub struct LocalTarget {
 #[serde(default)]
 pub struct LocalSync {
     pub(super) ids: HashMap<u32, String>,
+    pub(super) workspace_ids: HashMap<u32, String>,
     pub(super) targets: HashMap<u32, LocalTarget>,
     pub(super) previous: HashMap<u32, Target>,
     detached: HashMap<u32, Target>,
@@ -139,18 +143,24 @@ pub struct LocalSync {
 impl LocalSync {
     pub(super) fn is_empty(&self) -> bool {
         self.ids.is_empty()
+            && self.workspace_ids.is_empty()
             && self.targets.is_empty()
             && self.previous.is_empty()
             && self.detached.is_empty()
             && self.stamp.is_none()
     }
 
-    pub(super) fn valid(&self, next_id: u32) -> bool {
+    pub(super) fn valid(&self, next_id: u32, next_workspace_id: u32) -> bool {
         let valid_id = |id: &u32| *id > 0 && *id < next_id;
+        let valid_ws_id = |id: &u32| *id > 0 && *id < next_workspace_id;
         let mut unique = HashSet::new();
+        let mut unique_ws = HashSet::new();
         self.ids
             .iter()
             .all(|(id, stable)| valid_id(id) && valid_stable_id(stable) && unique.insert(stable))
+            && self.workspace_ids.iter().all(|(id, stable)| {
+                valid_ws_id(id) && valid_stable_id(stable) && unique_ws.insert(stable)
+            })
             && self
                 .targets
                 .iter()
@@ -175,6 +185,13 @@ impl LocalSync {
 
     fn stable_id(&self, device: &str, id: u32) -> String {
         self.ids
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("{device}-{id}"))
+    }
+
+    fn workspace_stable_id(&self, device: &str, id: u32) -> String {
+        self.workspace_ids
             .get(&id)
             .cloned()
             .unwrap_or_else(|| format!("{device}-{id}"))
@@ -357,70 +374,140 @@ pub struct GroupShape {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SharedWorkspace {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, SharedGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cards: BTreeMap<String, SharedCard>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedWorkspaces {
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default)]
+    pub items: BTreeMap<String, SharedWorkspace>,
+}
+
+impl SharedWorkspaces {
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty() && self.items.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortableLayout {
     pub groups: BTreeMap<String, SharedGroup>,
     pub cards: BTreeMap<String, SharedCard>,
     pub dock: Vec<String>,
-    /// Named workspaces, reserved for a later build. This build neither reads
-    /// nor changes them: a merge passes them through, so a device running it
-    /// cannot drop what a newer device stored. A build that writes them should
-    /// always write the section, even when it holds no workspace, because an
-    /// absent section is read as "written before workspaces existed".
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub workspaces: serde_json::Map<String, serde_json::Value>,
+    /// Named workspaces. The primary workspace (`order[0]`) stores its groups
+    /// and cards at the top level for forward compatibility with 0.30.8; extra
+    /// workspaces store theirs under `workspaces.items[id]`.
+    #[serde(default, skip_serializing_if = "SharedWorkspaces::is_empty")]
+    pub workspaces: SharedWorkspaces,
 }
 
 impl PortableLayout {
     pub fn project(layout: &Layout, device: &str) -> Result<Self, LayoutError> {
         let mut portable = Self::default();
         let stable = |id| layout.sync.stable_id(device, id);
+        let ws_stable_of = |id| layout.sync.workspace_stable_id(device, id);
+        let primary_ws = layout.default_workspace_id();
+        for workspace in &layout.workspaces {
+            let ws_stable = ws_stable_of(workspace.id);
+            if portable.workspaces.items.contains_key(&ws_stable) {
+                return Err(LayoutError::Invalid);
+            }
+            portable.workspaces.order.push(ws_stable.clone());
+            portable.workspaces.items.insert(
+                ws_stable,
+                SharedWorkspace {
+                    title: portable_title(&workspace.title),
+                    groups: BTreeMap::new(),
+                    cards: BTreeMap::new(),
+                },
+            );
+        }
         let mut dock = Vec::new();
         for group in &layout.groups {
-            if portable
-                .groups
-                .insert(
-                    stable(group.id),
-                    SharedGroup {
-                        title: portable_title(&group.title),
-                        rect: group.rect,
-                        display_mode: group.display_mode,
-                    },
-                )
-                .is_some()
-            {
+            let shared_group = SharedGroup {
+                title: portable_title(&group.title),
+                rect: group.rect,
+                display_mode: group.display_mode,
+            };
+            let target_groups = if group.workspace == primary_ws {
+                &mut portable.groups
+            } else {
+                let ws_stable = ws_stable_of(group.workspace);
+                &mut portable
+                    .workspaces
+                    .items
+                    .get_mut(&ws_stable)
+                    .ok_or(LayoutError::Invalid)?
+                    .groups
+            };
+            if target_groups.insert(stable(group.id), shared_group).is_some() {
                 return Err(LayoutError::Invalid);
             }
         }
         for card in &layout.cards {
             let id = stable(card.id);
-            let place = match card.place {
-                Place::Grid { group, x, y } => SharedPlace::Grid {
-                    group: group.map(stable),
-                    x,
-                    y,
-                },
-                Place::Dock { index } => {
-                    dock.push((index, id.clone()));
-                    SharedPlace::Dock
-                }
-            };
             let target = layout
                 .shared_target(card.id)
                 .ok_or(LayoutError::InvalidTarget)?;
-            if portable
-                .cards
-                .insert(
-                    id,
-                    SharedCard {
+            match card.place {
+                Place::Grid {
+                    workspace,
+                    group,
+                    x,
+                    y,
+                } => {
+                    let shared_card = SharedCard {
                         title: portable_title(&card.title),
                         span: card.span,
-                        place,
+                        place: SharedPlace::Grid {
+                            group: group.map(stable),
+                            x,
+                            y,
+                        },
                         target,
-                    },
-                )
-                .is_some()
-            {
-                return Err(LayoutError::Invalid);
+                    };
+                    let target_cards = if workspace == primary_ws {
+                        &mut portable.cards
+                    } else {
+                        let ws_stable = ws_stable_of(workspace);
+                        &mut portable
+                            .workspaces
+                            .items
+                            .get_mut(&ws_stable)
+                            .ok_or(LayoutError::Invalid)?
+                            .cards
+                    };
+                    if target_cards.insert(id, shared_card).is_some() {
+                        return Err(LayoutError::Invalid);
+                    }
+                }
+                Place::Dock { index } => {
+                    dock.push((index, id.clone()));
+                    if portable
+                        .cards
+                        .insert(
+                            id,
+                            SharedCard {
+                                title: portable_title(&card.title),
+                                span: card.span,
+                                place: SharedPlace::Dock,
+                                target,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(LayoutError::Invalid);
+                    }
+                }
             }
         }
         dock.sort_unstable_by_key(|(index, _)| *index);
@@ -437,6 +524,17 @@ impl PortableLayout {
                 .cards
                 .values()
                 .any(|card| card.title != portable_title(&card.title))
+            || self.workspaces.items.values().any(|ws| {
+                ws.title != portable_title(&ws.title)
+                    || ws
+                        .groups
+                        .values()
+                        .any(|group| group.title != portable_title(&group.title))
+                    || ws
+                        .cards
+                        .values()
+                        .any(|card| card.title != portable_title(&card.title))
+            })
         {
             return Err(LayoutError::Invalid);
         }
@@ -466,8 +564,24 @@ impl PortableLayout {
         for id in existing_ids {
             known.insert(current.sync.stable_id(device, id), id);
         }
+
+        let mut known_ws = HashMap::new();
+        for (id, stable) in &next.sync.workspace_ids {
+            known_ws.insert(stable.clone(), *id);
+        }
+        let unsynced_default = current.sync.workspace_ids.is_empty() && current.workspaces.len() == 1;
+        if unsynced_default {
+            if let Some(primary) = self.workspaces.order.first() {
+                known_ws.insert(primary.clone(), current.workspaces[0].id);
+            }
+        } else {
+            for ws in &current.workspaces {
+                known_ws.insert(current.sync.workspace_stable_id(device, ws.id), ws.id);
+            }
+        }
+
         let mut ids = HashMap::new();
-        for stable in self.groups.keys().chain(self.cards.keys()) {
+        let mut register = |stable: &str, next: &mut Layout| -> Result<u32, LayoutError> {
             if !valid_stable_id(stable) || ids.contains_key(stable) {
                 return Err(LayoutError::Invalid);
             }
@@ -475,15 +589,135 @@ impl PortableLayout {
                 *id
             } else {
                 let id = next.allocate()?;
-                next.sync.ids.insert(id, stable.clone());
+                next.sync.ids.insert(id, stable.to_owned());
                 id
             };
-            ids.insert(stable.clone(), id);
+            ids.insert(stable.to_owned(), id);
+            Ok(id)
+        };
+
+        let mut ws_ids = HashMap::new();
+        let mut register_ws = |stable: &str, next: &mut Layout| -> Result<u32, LayoutError> {
+            if !valid_stable_id(stable) || ws_ids.contains_key(stable) {
+                return Err(LayoutError::Invalid);
+            }
+            let id = if let Some(id) = known_ws.get(stable) {
+                *id
+            } else {
+                let id = next.allocate_workspace()?;
+                next.sync.workspace_ids.insert(id, stable.to_owned());
+                id
+            };
+            ws_ids.insert(stable.to_owned(), id);
+            Ok(id)
+        };
+
+        let current_workspaces: HashMap<_, _> = current
+            .workspaces
+            .iter()
+            .map(|ws| (ws.id, ws))
+            .collect();
+        let current_cards: HashMap<_, _> =
+            current.cards.iter().map(|card| (card.id, card)).collect();
+        let current_groups: HashMap<_, _> = current
+            .groups
+            .iter()
+            .map(|group| (group.id, group))
+            .collect();
+        let title = |incoming: &str, local: Option<&str>| {
+            local
+                .filter(|local| portable_title(local) == incoming)
+                .unwrap_or(incoming)
+                .to_owned()
+        };
+
+        let mut ws_entries: Vec<(u32, Option<&str>)> = Vec::new();
+        if self.workspaces.is_empty() {
+            let default_ws = current
+                .workspaces
+                .first()
+                .cloned()
+                .unwrap_or_else(|| Workspace {
+                    id: 1,
+                    title: super::DEFAULT_WORKSPACE_TITLE.to_owned(),
+                    columns: 12,
+                    rows: 6,
+                });
+            next.workspaces = vec![Workspace {
+                id: default_ws.id,
+                title: default_ws.title,
+                columns: 12,
+                rows: 6,
+            }];
+            ws_entries.push((default_ws.id, None));
+        } else {
+            if self.workspaces.order.is_empty()
+                || self.workspaces.order.len() > MAX_WORKSPACES
+                || self.workspaces.order.len() != self.workspaces.items.len()
+            {
+                return Err(LayoutError::Invalid);
+            }
+            next.workspaces.clear();
+            for (index, ws_stable) in self.workspaces.order.iter().enumerate() {
+                let ws_data = self
+                    .workspaces
+                    .items
+                    .get(ws_stable)
+                    .ok_or(LayoutError::Invalid)?;
+                if index == 0 && (!ws_data.groups.is_empty() || !ws_data.cards.is_empty()) {
+                    return Err(LayoutError::Invalid);
+                }
+                let ws_id = register_ws(ws_stable, &mut next)?;
+                next.workspaces.push(Workspace {
+                    id: ws_id,
+                    title: title(
+                        &ws_data.title,
+                        current_workspaces.get(&ws_id).map(|w| w.title.as_str()),
+                    ),
+                    columns: 12,
+                    rows: 6,
+                });
+                ws_entries.push((ws_id, Some(ws_stable.as_str())));
+            }
         }
+
+        let primary_ws_id = ws_entries[0].0;
+        let mut all_groups: Vec<(u32, &String, &SharedGroup)> = Vec::new();
+        let mut all_cards: Vec<(u32, &String, &SharedCard)> = Vec::new();
+
+        for (stable, group) in &self.groups {
+            register(stable, &mut next)?;
+            all_groups.push((primary_ws_id, stable, group));
+        }
+        for (stable, card) in &self.cards {
+            register(stable, &mut next)?;
+            all_cards.push((primary_ws_id, stable, card));
+        }
+        for &(ws_id, ws_stable) in ws_entries.iter().skip(1) {
+            if let Some(ws_stable) = ws_stable
+                && let Some(ws_data) = self.workspaces.items.get(ws_stable)
+            {
+                for (stable, group) in &ws_data.groups {
+                    register(stable, &mut next)?;
+                    all_groups.push((ws_id, stable, group));
+                }
+                for (stable, card) in &ws_data.cards {
+                    if card.place == SharedPlace::Dock {
+                        return Err(LayoutError::Invalid);
+                    }
+                    register(stable, &mut next)?;
+                    all_cards.push((ws_id, stable, card));
+                }
+            }
+        }
+
         // Pin the stable identity of shared objects, including ones removed by the
         // incoming snapshot. Reappearing objects can reclaim their device binding.
         for (stable, id) in known {
             next.sync.ids.insert(id, stable);
+        }
+        for (stable, id) in known_ws {
+            next.sync.workspace_ids.insert(id, stable);
         }
         let dock: HashMap<_, _> = self
             .dock
@@ -501,26 +735,13 @@ impl PortableLayout {
             return Err(LayoutError::Invalid);
         }
 
-        let current_cards: HashMap<_, _> =
-            current.cards.iter().map(|card| (card.id, card)).collect();
-        let current_groups: HashMap<_, _> = current
-            .groups
-            .iter()
-            .map(|group| (group.id, group))
-            .collect();
-        let title = |incoming: &str, local: Option<&str>| {
-            local
-                .filter(|local| portable_title(local) == incoming)
-                .unwrap_or(incoming)
-                .to_owned()
-        };
-        next.groups = self
-            .groups
-            .iter()
-            .map(|(stable, group)| {
+        next.groups = all_groups
+            .into_iter()
+            .map(|(ws_id, stable, group)| {
                 let id = ids[stable];
                 Group {
                     id,
+                    workspace: ws_id,
                     title: title(
                         &group.title,
                         current_groups.get(&id).map(|g| g.title.as_str()),
@@ -530,15 +751,22 @@ impl PortableLayout {
                 }
             })
             .collect();
+
+        let incoming_card_stables: HashSet<&str> = all_cards
+            .iter()
+            .map(|(_, stable, _)| stable.as_str())
+            .collect();
+
         next.cards.clear();
         next.bindings.clear();
-        for (stable, data) in &self.cards {
+        for (ws_id, stable, data) in all_cards {
             if !data.target.valid() {
                 return Err(LayoutError::InvalidTarget);
             }
             let id = ids[stable];
             let place = match &data.place {
                 SharedPlace::Grid { group, x, y } => Place::Grid {
+                    workspace: ws_id,
                     group: group
                         .as_ref()
                         .map(|id| ids.get(id).copied().ok_or(LayoutError::NoSpace))
@@ -589,9 +817,8 @@ impl PortableLayout {
             });
         }
         for card in &current.cards {
-            if !self
-                .cards
-                .contains_key(&current.sync.stable_id(device, card.id))
+            let stable = current.sync.stable_id(device, card.id);
+            if !incoming_card_stables.contains(stable.as_str())
                 && let Some(binding) = current.bindings.get(&card.id)
             {
                 next.sync.detached.insert(card.id, binding.clone());

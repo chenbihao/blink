@@ -25,6 +25,7 @@ pub enum UndoKind {
     Group,
     Folder,
     Mode,
+    Workspace,
 }
 
 impl UndoKind {
@@ -34,14 +35,21 @@ impl UndoKind {
         match edit {
             Edit::Add { .. } => Some(Self::Add),
             Edit::Remove { .. } => Some(Self::Remove),
-            Edit::Move { .. } => Some(Self::Move),
+            Edit::Move { .. }
+            | Edit::MoveGroupWorkspace { .. }
+            | Edit::MoveCardToWorkspace { .. } => Some(Self::Move),
             Edit::Resize { .. } => Some(Self::Resize),
-            Edit::Rename { .. } => Some(Self::Rename),
+            Edit::Rename { .. } | Edit::RenameWorkspace { .. } => Some(Self::Rename),
             Edit::CreateGroup { .. } | Edit::SetGroupRect { .. } => Some(Self::Group),
             Edit::CreateFolder { .. } => Some(Self::Folder),
             Edit::SetGroupMode { .. } => Some(Self::Mode),
             Edit::Dissolve { .. } => Some(Self::Dissolve),
-            Edit::Lock { .. } | Edit::Rebind { .. } | Edit::ShareUrl { .. }
+            Edit::CreateWorkspace { .. }
+            | Edit::ReorderWorkspaces { .. }
+            | Edit::RemoveWorkspace { .. } => Some(Self::Workspace),
+            Edit::Lock { .. }
+            | Edit::Rebind { .. }
+            | Edit::ShareUrl { .. }
             | Edit::RestoreBinding { .. } => None,
         }
     }
@@ -119,7 +127,7 @@ mod tests {
                 Edit::Add {
                     selection: 1,
                     title: name.into(),
-                    place: Place::Grid { group: None, x, y: 0 },
+                    place: Place::Grid { workspace: 1, group: None, x, y: 0 },
                     duplicate: true,
                 },
                 Some(target(name)),

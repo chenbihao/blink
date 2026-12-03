@@ -59,7 +59,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 
 .qp-title {
-    flex: 1;
+    flex: 0 0 auto;
     align-self: stretch;
     display: flex;
     align-items: center;
@@ -69,6 +69,74 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     font-weight: 600;
 }
 .qp-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+
+.qp-toolbar-spacer {
+    flex: 1 1 8px;
+    align-self: stretch;
+    min-width: 8px;
+}
+
+.qp-workspaces {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    max-width: 55%;
+    flex: 0 1 auto;
+}
+.qp-workspaces[data-single] { max-width: none; }
+.qp-workspaces[data-single] .qp-workspace-tabs { display: none; }
+
+.qp-workspace-tabs {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 2px;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    padding: 2px;
+    border-radius: var(--qp-control-radius);
+    background: color-mix(in srgb, var(--surface) 45%, transparent);
+    border: 1px solid var(--qp-line);
+}
+.qp-workspace-tabs::-webkit-scrollbar { display: none; }
+
+.qp-workspace-tab {
+    flex: 0 0 auto;
+    min-width: 0 !important;
+    min-height: 26px !important;
+    max-width: 132px;
+    padding: 3px var(--space-sm) !important;
+    font-size: var(--text-sm) !important;
+    color: var(--text-muted);
+    border-radius: calc(var(--qp-control-radius) - 2px) !important;
+}
+.qp-workspace-tab span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.qp-workspace-tab[aria-selected="true"] {
+    color: var(--text);
+    font-weight: 600;
+    background: var(--qp-tab-active-bg);
+    border-color: var(--qp-line);
+}
+.qp-workspace-tab[data-drop-target] {
+    color: var(--accent);
+    background: var(--accent-bg);
+    border-color: var(--accent);
+}
+.qp-workspace-add {
+    flex: 0 0 auto;
+    min-width: 28px !important;
+    min-height: 28px !important;
+    padding: 4px !important;
+    color: var(--text-muted);
+}
+.qp-workspace-add:hover { color: var(--text); }
 
 .qp-window button, :is(.qp-dialog, .qp-popover) button {
     display: inline-flex;

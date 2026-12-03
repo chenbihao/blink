@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {
-    areaPlace, canvasSize, CELL, dissolvePlan, dockPlace, dropOutcome, expandPlan, folderPlace, folderSlot, gridPlace,
-    groupHead, members, modeCandidate, shownMembers, SINGLE, stackCandidate, stream, validGroup,
+    activeWorkspace, areaPlace, canvasSize, CELL, dissolvePlan, dockPlace, dropOutcome, expandPlan, folderPlace,
+    folderSlot, gridPlace, groupHead, members, modeCandidate, shownMembers, SINGLE, stackCandidate, stream,
+    validGroup, workspaceView,
 } from "./layout.js";
 
 const layout = {columns: 24, rows: 16, groups: [], cards: []};
@@ -200,6 +201,31 @@ test("switching a group's mode finds a rect where it stands, or further away, or
     const five = {...open, cards: [1, 2, 3, 4, 5].map(id => at(id, 1, id - 1, 0))};
     assert.deepEqual(modeCandidate(five, {...compact, display_mode: "large"}, "expanded", viewport), {x: 0, y: 0, w: 3, h: 3});
     assert.deepEqual(modeCandidate(open, compact, "expanded", viewport), {x: 0, y: 0, w: 1, h: 2});
+});
+
+test("workspaceView filters grid cards and groups by workspace while keeping global Dock", () => {
+    const full = {
+        columns: 12, rows: 6,
+        workspaces: [
+            {id: 1, title: "默认", columns: 12, rows: 6},
+            {id: 2, title: "工作", columns: 14, rows: 8},
+        ],
+        groups: [
+            {id: 10, workspace: 1, title: "G1", rect: {x: 0, y: 0, w: 2, h: 2}},
+            {id: 11, workspace: 2, title: "G2", rect: {x: 0, y: 0, w: 2, h: 2}},
+        ],
+        cards: [
+            {id: 1, span: {w: 1, h: 1}, place: gridPlace(null, 0, 0, 1)},
+            {id: 2, span: {w: 1, h: 1}, place: gridPlace(null, 0, 0, 2)},
+            {id: 3, span: {w: 1, h: 1}, place: dockPlace(0)},
+        ],
+    };
+    const ws2 = workspaceView(full, 2);
+    assert.equal(ws2.activeWorkspaceId, 2);
+    assert.equal(ws2.columns, 14);
+    assert.deepEqual(ws2.groups.map(g => g.id), [11]);
+    assert.deepEqual(ws2.cards.map(c => c.id), [2, 3]);
+    assert.equal(activeWorkspace(full, 999).id, 1);
 });
 
 test("a folder is exactly as large as its mode and its members move with it", () => {

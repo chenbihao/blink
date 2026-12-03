@@ -1,7 +1,8 @@
 import {getCurrentWindow} from "../shared/tauri.js";
 import {renderIcon} from "../shared/icon.js";
 import {
-    canvasSize, CELL, dockCards, groupHead, inFolder, isFolder, positionRect, setGroupHead, shownMembers,
+    activeWorkspace, canvasSize, CELL, dockCards, groupHead, inFolder, isFolder, MAX_WORKSPACES,
+    positionRect, setGroupHead, shownMembers, workspaceView,
 } from "./layout.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
@@ -15,6 +16,9 @@ export const more = byId("more");
 export const options = byId("options");
 export const optionsButton = byId("options-button");
 export const popover = byId("popover");
+export const workspacesNav = byId("workspaces");
+export const workspaceTabs = byId("workspace-tabs");
+export const workspaceAdd = byId("workspace-add");
 const add = byId("add");
 const toolbarGroup = byId("group");
 const lock = byId("lock");
@@ -108,13 +112,39 @@ function headingHeight() {
     return pixels;
 }
 
-export function render(layout, locked, failed, opening, usage) {
+function renderWorkspaces(rawLayout, activeId, locked) {
+    if (!workspacesNav || !workspaceTabs || !workspaceAdd) return;
+    workspacesNav.setAttribute("aria-label", tr("workspaces"));
+    const list = rawLayout?.workspaces ?? [];
+    const single = list.length <= 1;
+    workspacesNav.toggleAttribute("data-single", single);
+    workspaceTabs.replaceChildren(...list.map(ws => {
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = "qp-workspace-tab";
+        tab.setAttribute("role", "tab");
+        tab.dataset.workspaceId = ws.id;
+        tab.setAttribute("aria-selected", String(ws.id === activeId));
+        tab.tabIndex = ws.id === activeId ? 0 : -1;
+        tab.title = ws.title;
+        const label = document.createElement("span");
+        label.textContent = ws.title;
+        tab.append(label);
+        return tab;
+    }));
+    button(tr("newWorkspace"), "plus", false, workspaceAdd);
+    workspaceAdd.disabled = locked || !rawLayout || list.length >= MAX_WORKSPACES;
+}
+
+export function render(rawLayout, locked, failed, opening, usage, activeWorkspaceId = null) {
+    const layout = workspaceView(rawLayout, activeWorkspaceId);
     renderedLayout = layout;
     const active = document.activeElement;
     const home = active?.closest("#popover") ?? document;
     const restore = visibleObjects().includes(active) ? Number(active.dataset.object) : null;
     byId("title-text").textContent = tr("title");
     byId("title").title = tr("title");
+    renderWorkspaces(rawLayout, layout?.activeWorkspaceId ?? activeWorkspace(rawLayout, activeWorkspaceId).id, locked);
     button(tr("add"), "plus", true, add).classList.add("qp-primary");
     button(tr("newGroup"), "folder", true, toolbarGroup);
     button(tr(layout?.locked ? "unlock" : "lock"), layout?.locked ? "shield" : "lock", true, lock);

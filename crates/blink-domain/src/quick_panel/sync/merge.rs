@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{PortableLayout, SharedCard, SharedGroup, SharedPlace};
+use super::{
+    PortableLayout, SharedCard, SharedGroup, SharedPlace, SharedWorkspace, SharedWorkspaces,
+};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +20,8 @@ pub enum Choice {
 pub enum Field {
     Card,
     Group,
+    Workspace,
+    WorkspaceOrder,
     Title,
     Place,
     Span,
@@ -32,6 +36,8 @@ impl Field {
         match self {
             Self::Card => "card",
             Self::Group => "group",
+            Self::Workspace => "workspace",
+            Self::WorkspaceOrder => "workspace_order",
             Self::Title => "title",
             Self::Place => "place",
             Self::Span => "span",
@@ -107,6 +113,95 @@ impl Decisions<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LocatedGroup {
+    workspace: Option<String>,
+    group: SharedGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LocatedPlace {
+    workspace: Option<String>,
+    place: SharedPlace,
+}
+
+struct Normalized {
+    order: Vec<String>,
+    titles: BTreeMap<String, String>,
+    groups: BTreeMap<String, LocatedGroup>,
+    cards: BTreeMap<String, (Option<String>, SharedCard)>,
+    dock: Vec<String>,
+}
+
+fn normalize(layout: &PortableLayout, fallback_ws: Option<&str>) -> Normalized {
+    let mut order = Vec::new();
+    let mut titles = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let mut cards = BTreeMap::new();
+
+    let primary_ws = layout
+        .workspaces
+        .order
+        .first()
+        .cloned()
+        .or_else(|| fallback_ws.map(str::to_owned));
+
+    if layout.workspaces.is_empty() {
+        if let Some(ws) = &primary_ws {
+            order.push(ws.clone());
+            titles.insert(ws.clone(), crate::quick_panel::DEFAULT_WORKSPACE_TITLE.to_owned());
+        }
+    } else {
+        for ws in &layout.workspaces.order {
+            if let Some(item) = layout.workspaces.items.get(ws) {
+                order.push(ws.clone());
+                titles.insert(ws.clone(), item.title.clone());
+            }
+        }
+    }
+
+    for (id, group) in &layout.groups {
+        groups.insert(
+            id.clone(),
+            LocatedGroup {
+                workspace: primary_ws.clone(),
+                group: group.clone(),
+            },
+        );
+    }
+    for (id, card) in &layout.cards {
+        let ws = match card.place {
+            SharedPlace::Dock => None,
+            SharedPlace::Grid { .. } => primary_ws.clone(),
+        };
+        cards.insert(id.clone(), (ws, card.clone()));
+    }
+    for ws in layout.workspaces.order.iter().skip(1) {
+        if let Some(item) = layout.workspaces.items.get(ws) {
+            for (id, group) in &item.groups {
+                groups.insert(
+                    id.clone(),
+                    LocatedGroup {
+                        workspace: Some(ws.clone()),
+                        group: group.clone(),
+                    },
+                );
+            }
+            for (id, card) in &item.cards {
+                cards.insert(id.clone(), (Some(ws.clone()), card.clone()));
+            }
+        }
+    }
+
+    Normalized {
+        order,
+        titles,
+        groups,
+        cards,
+        dock: layout.dock.clone(),
+    }
+}
+
 pub fn merge(
     base: &PortableLayout,
     local: &PortableLayout,
@@ -117,60 +212,228 @@ pub fn merge(
         choices,
         conflicts: Vec::new(),
     };
-    let mut layout = PortableLayout {
-        // Workspaces belong to a later build. This build has none of its own,
-        // so the remote ones are kept as they are; only a snapshot that never
-        // knew about them leaves the shared baseline in place.
-        workspaces: if remote.workspaces.is_empty() {
-            base.workspaces.clone()
-        } else {
-            remote.workspaces.clone()
-        },
-        ..PortableLayout::default()
+    let has_workspaces = !base.workspaces.is_empty()
+        || !local.workspaces.is_empty()
+        || !remote.workspaces.is_empty();
+    let fallback_ws = if has_workspaces {
+        base.workspaces
+            .order
+            .first()
+            .or_else(|| local.workspaces.order.first())
+            .or_else(|| remote.workspaces.order.first())
+            .map(String::as_str)
+    } else {
+        None
     };
-    for id in keys(&base.groups, &local.groups, &remote.groups) {
-        let (b, l, r) = (
-            base.groups.get(id),
-            local.groups.get(id),
-            remote.groups.get(id),
-        );
-        let title = l.or(r).map(|group| group.title.as_str());
-        let group = match (b, l, r) {
-            (Some(b), Some(l), Some(r)) => {
-                let shape = decisions.value(id, Field::GroupRect, title, &b.shape(), &l.shape(), &r.shape());
-                Some(SharedGroup {
-                    title: decisions.value(id, Field::Title, title, &b.title, &l.title, &r.title),
-                    rect: shape.rect,
-                    display_mode: shape.display_mode,
-                })
+    let nb = normalize(base, fallback_ws);
+    let nl = normalize(local, fallback_ws);
+    let mut nr = normalize(remote, fallback_ws);
+
+    // First-time sync between two independent single-workspace devices aligns
+    // their default workspaces instead of creating a duplicate default tab.
+    if base.workspaces.is_empty()
+        && nl.order.len() == 1
+        && nr.order.len() == 1
+        && nl.order[0] != nr.order[0]
+    {
+        let target_ws = nl.order[0].clone();
+        let old_ws = nr.order[0].clone();
+        nr.order[0] = target_ws.clone();
+        if let Some(title) = nr.titles.remove(&old_ws) {
+            nr.titles.insert(target_ws.clone(), title);
+        }
+        for group in nr.groups.values_mut() {
+            if group.workspace.as_deref() == Some(old_ws.as_str()) {
+                group.workspace = Some(target_ws.clone());
             }
-            _ => decisions
-                .value(id, Field::Group, title, &b, &l, &r)
-                .cloned(),
-        };
-        if let Some(group) = group {
-            layout.groups.insert(id.clone(), group);
+        }
+        for (ws, _) in nr.cards.values_mut() {
+            if ws.as_deref() == Some(old_ws.as_str()) {
+                *ws = Some(target_ws.clone());
+            }
         }
     }
-    let local_reordered = reordered(&base.dock, &local.dock);
-    let remote_reordered = reordered(&base.dock, &remote.dock);
-    for id in keys(&base.cards, &local.cards, &remote.cards) {
-        let (b, l, r) = (
-            base.cards.get(id),
-            local.cards.get(id),
-            remote.cards.get(id),
+
+    // 1. Merge workspaces (titles + membership + order).
+    let mut merged_ws_titles = BTreeMap::new();
+    if has_workspaces {
+        for id in keys(&nb.titles, &nl.titles, &nr.titles) {
+            let (b, l, r) = (nb.titles.get(id), nl.titles.get(id), nr.titles.get(id));
+            let title = l.or(r).map(String::as_str);
+            let resolved = match (b, l, r) {
+                (Some(b), Some(l), Some(r)) => {
+                    Some(decisions.value(id, Field::Title, title, b, l, r))
+                }
+                _ => decisions
+                    .value(id, Field::Workspace, title, &b, &l, &r)
+                    .cloned(),
+            };
+            if let Some(ws_title) = resolved {
+                merged_ws_titles.insert(id.clone(), ws_title);
+            }
+        }
+    }
+
+    let ws_order = if has_workspaces {
+        let surviving: BTreeSet<_> = merged_ws_titles.keys().collect();
+        let filter_ws = |order: &[String]| -> Vec<String> {
+            order
+                .iter()
+                .filter(|id| surviving.contains(id))
+                .cloned()
+                .collect()
+        };
+        let (bo, lo, ro) = (
+            filter_ws(&nb.order),
+            filter_ws(&nl.order),
+            filter_ws(&nr.order),
         );
-        let title = l.or(r).map(|card| card.title.as_str());
+        let remote_set: HashSet<_> = ro.iter().collect();
+        let common: HashSet<_> = lo.iter().filter(|id| remote_set.contains(id)).collect();
+        let anchors = |order: &[String]| -> Vec<String> {
+            order
+                .iter()
+                .filter(|id| common.contains(id))
+                .cloned()
+                .collect()
+        };
+        let (ba, la, ra) = (anchors(&bo), anchors(&lo), anchors(&ro));
+        let primary = if la == ra || ra == ba {
+            &lo
+        } else if la == ba {
+            &ro
+        } else {
+            let selected = decisions.choose("order", Field::WorkspaceOrder, None, &lo, &ro);
+            if selected == ro { &ro } else { &lo }
+        };
+        let secondary = if std::ptr::eq(primary, &lo) { &ro } else { &lo };
+        let mut order = combine_dock_orders(primary, secondary);
+        for id in merged_ws_titles.keys() {
+            if !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        order
+    } else {
+        Vec::new()
+    };
+    let primary_ws = ws_order.first().cloned();
+    let surviving_ws: HashSet<&str> = ws_order.iter().map(String::as_str).collect();
+
+    // 2. Merge groups across workspaces.
+    let mut merged_groups: BTreeMap<String, LocatedGroup> = BTreeMap::new();
+    for id in keys(&nb.groups, &nl.groups, &nr.groups) {
+        let (b, l, r) = (nb.groups.get(id), nl.groups.get(id), nr.groups.get(id));
+        let title = l.or(r).map(|g| g.group.title.as_str());
+        let group = match (b, l, r) {
+            (Some(b), Some(l), Some(r)) => {
+                let (ws, shape) = if b.workspace == l.workspace && l.workspace == r.workspace {
+                    let shape = decisions.value(
+                        id,
+                        Field::GroupRect,
+                        title,
+                        &b.group.shape(),
+                        &l.group.shape(),
+                        &r.group.shape(),
+                    );
+                    (b.workspace.clone(), shape)
+                } else {
+                    let b_shape = (&b.workspace, b.group.shape());
+                    let l_shape = (&l.workspace, l.group.shape());
+                    let r_shape = (&r.workspace, r.group.shape());
+                    let (ws, shape) = decisions.value(
+                        id,
+                        Field::GroupRect,
+                        title,
+                        &b_shape,
+                        &l_shape,
+                        &r_shape,
+                    );
+                    (ws.clone(), shape)
+                };
+                Some(LocatedGroup {
+                    workspace: ws,
+                    group: SharedGroup {
+                        title: decisions.value(
+                            id,
+                            Field::Title,
+                            title,
+                            &b.group.title,
+                            &l.group.title,
+                            &r.group.title,
+                        ),
+                        rect: shape.rect,
+                        display_mode: shape.display_mode,
+                    },
+                })
+            }
+            _ => decisions.value(id, Field::Group, title, &b, &l, &r).cloned(),
+        };
+        if let Some(group) = group {
+            let alive = match &group.workspace {
+                Some(ws) if has_workspaces => surviving_ws.contains(ws.as_str()),
+                _ => true,
+            };
+            if alive {
+                merged_groups.insert(id.clone(), group);
+            }
+        }
+    }
+
+    // 3. Merge cards across workspaces & Dock.
+    let local_reordered = reordered(&nb.dock, &nl.dock);
+    let remote_reordered = reordered(&nb.dock, &nr.dock);
+    let mut merged_cards: BTreeMap<String, (Option<String>, SharedCard)> = BTreeMap::new();
+    for id in keys(&nb.cards, &nl.cards, &nr.cards) {
+        let (b, l, r) = (nb.cards.get(id), nl.cards.get(id), nr.cards.get(id));
+        let title = l.or(r).map(|(_, card)| card.title.as_str());
         let card = match (b, l, r) {
-            (Some(b), Some(l), Some(r)) => Some(SharedCard {
-                title: decisions.value(id, Field::Title, title, &b.title, &l.title, &r.title),
-                span: decisions.value(id, Field::Span, title, &b.span, &l.span, &r.span),
-                place: decisions.value(id, Field::Place, title, &b.place, &l.place, &r.place),
-                target: decisions.value(id, Field::Target, title, &b.target, &l.target, &r.target),
-            }),
+            (Some((bw, b)), Some((lw, l)), Some((rw, r))) => {
+                let (ws, place) = if bw == lw && lw == rw {
+                    let place =
+                        decisions.value(id, Field::Place, title, &b.place, &l.place, &r.place);
+                    (bw.clone(), place)
+                } else {
+                    let bp = LocatedPlace {
+                        workspace: bw.clone(),
+                        place: b.place.clone(),
+                    };
+                    let lp = LocatedPlace {
+                        workspace: lw.clone(),
+                        place: l.place.clone(),
+                    };
+                    let rp = LocatedPlace {
+                        workspace: rw.clone(),
+                        place: r.place.clone(),
+                    };
+                    let resolved = decisions.value(id, Field::Place, title, &bp, &lp, &rp);
+                    (resolved.workspace, resolved.place)
+                };
+                Some((
+                    ws,
+                    SharedCard {
+                        title: decisions.value(
+                            id,
+                            Field::Title,
+                            title,
+                            &b.title,
+                            &l.title,
+                            &r.title,
+                        ),
+                        span: decisions.value(id, Field::Span, title, &b.span, &l.span, &r.span),
+                        place,
+                        target: decisions.value(
+                            id,
+                            Field::Target,
+                            title,
+                            &b.target,
+                            &l.target,
+                            &r.target,
+                        ),
+                    },
+                ))
+            }
             _ => {
-                // A Dock reorder changes placement even though the card's wire
-                // placement only names the Dock. Treat deletion vs reorder as edit.
                 if b.is_some()
                     && ((l.is_none() && r == b && remote_reordered.contains(id))
                         || (r.is_none() && l == b && local_reordered.contains(id)))
@@ -181,26 +444,32 @@ pub fn merge(
                 }
             }
         };
-        if let Some(card) = card {
-            layout.cards.insert(id.clone(), card);
+        if let Some((ws, card)) = card {
+            let alive = match (&card.place, &ws) {
+                (SharedPlace::Dock, _) => true,
+                (_, Some(ws)) if has_workspaces => surviving_ws.contains(ws.as_str()),
+                _ => true,
+            };
+            if alive {
+                merged_cards.insert(id.clone(), (ws, card));
+            }
         }
     }
 
-    let dock_ids: BTreeSet<_> = layout
-        .cards
+    // 4. Merge global Dock order.
+    let dock_ids: BTreeSet<_> = merged_cards
         .iter()
-        .filter(|(_, card)| card.place == SharedPlace::Dock)
+        .filter(|(_, (_, card))| card.place == SharedPlace::Dock)
         .map(|(id, _)| id)
         .collect();
-    let filtered = |layout: &PortableLayout| {
-        layout
-            .dock
+    let filtered = |order: &[String]| {
+        order
             .iter()
             .filter(|id| dock_ids.contains(id))
             .cloned()
             .collect::<Vec<_>>()
     };
-    let (b, l, r) = (filtered(base), filtered(local), filtered(remote));
+    let (b, l, r) = (filtered(&nb.dock), filtered(&nl.dock), filtered(&nr.dock));
     let remote_ids: HashSet<_> = r.iter().collect();
     let common: HashSet<_> = l.iter().filter(|id| remote_ids.contains(id)).collect();
     let anchors = |order: &[String]| {
@@ -211,8 +480,6 @@ pub fn merge(
             .collect::<Vec<_>>()
     };
     let (ba, la, ra) = (anchors(&b), anchors(&l), anchors(&r));
-    // One-sided additions retain their position relative to the next surviving
-    // anchor. Conflicting relative orders of shared cards require a decision.
     let primary = if la == ra || ra == ba {
         &l
     } else if la == ba {
@@ -222,37 +489,162 @@ pub fn merge(
         if selected == r { &r } else { &l }
     };
     let secondary = if std::ptr::eq(primary, &l) { &r } else { &l };
-    layout.dock = combine_dock_orders(primary, secondary);
+    let merged_dock = combine_dock_orders(primary, secondary);
 
-    // A folder's list and the cells of an area follow from the merge itself.
-    // Only what still does not fit afterwards is a placement to decide on.
-    geometry::settle(&mut layout);
-    if decisions.conflicts.is_empty() && layout.validate().is_err() {
-        let local = geometry::resolve(&layout, local);
-        let remote = geometry::resolve(&layout, remote);
-        let key = "geometry:layout";
-        let availability = (local.is_some(), remote.is_some());
-        let resolved = match choices.get(key) {
-            Some(Choice::Local) => local,
-            Some(Choice::Remote) => remote,
-            None => None,
-        };
-        if let Some(resolved) = resolved {
-            layout = resolved;
+    // 5. Reassemble into PortableLayout and settle/resolve geometry per workspace.
+    let mut layout = PortableLayout {
+        groups: BTreeMap::new(),
+        cards: BTreeMap::new(),
+        dock: merged_dock,
+        workspaces: if has_workspaces {
+            SharedWorkspaces {
+                order: ws_order.clone(),
+                items: ws_order
+                    .iter()
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            SharedWorkspace {
+                                title: merged_ws_titles.get(id).cloned().unwrap_or_default(),
+                                groups: BTreeMap::new(),
+                                cards: BTreeMap::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
         } else {
-            decisions.conflicts.push(Conflict {
-                key: key.into(),
-                field: Field::Geometry,
-                title: None,
-                local: serde_json::Value::Bool(availability.0),
-                remote: serde_json::Value::Bool(availability.1),
-            });
+            SharedWorkspaces::default()
+        },
+    };
+
+    for (id, lg) in merged_groups {
+        if !has_workspaces || lg.workspace == primary_ws {
+            layout.groups.insert(id, lg.group);
+        } else if let Some(ws) = lg.workspace
+            && let Some(item) = layout.workspaces.items.get_mut(&ws)
+        {
+            item.groups.insert(id, lg.group);
         }
     }
+    for (id, (ws, card)) in merged_cards {
+        if card.place == SharedPlace::Dock || !has_workspaces || ws == primary_ws {
+            layout.cards.insert(id, card);
+        } else if let Some(ws) = ws
+            && let Some(item) = layout.workspaces.items.get_mut(&ws)
+        {
+            item.cards.insert(id, card);
+        }
+    }
+
+    // Settle and resolve geometry per workspace independently.
+    let settle_and_resolve = |slice: &mut PortableLayout,
+                              local_slice: &PortableLayout,
+                              remote_slice: &PortableLayout,
+                              conflict_key: &str,
+                              title: Option<&str>,
+                              decisions: &mut Decisions<'_>| {
+        geometry::settle(slice);
+        if decisions.conflicts.is_empty() && slice.validate().is_err() {
+            let local_res = geometry::resolve(slice, local_slice);
+            let remote_res = geometry::resolve(slice, remote_slice);
+            let availability = (local_res.is_some(), remote_res.is_some());
+            let resolved = match decisions.choices.get(conflict_key) {
+                Some(Choice::Local) => local_res,
+                Some(Choice::Remote) => remote_res,
+                None => None,
+            };
+            if let Some(resolved) = resolved {
+                *slice = resolved;
+            } else {
+                decisions.conflicts.push(Conflict {
+                    key: conflict_key.to_owned(),
+                    field: Field::Geometry,
+                    title: title.map(str::to_owned),
+                    local: serde_json::Value::Bool(availability.0),
+                    remote: serde_json::Value::Bool(availability.1),
+                });
+            }
+        }
+    };
+
+    // Primary workspace (top-level groups/cards + Dock).
+    let mut primary_slice = PortableLayout {
+        groups: std::mem::take(&mut layout.groups),
+        cards: std::mem::take(&mut layout.cards),
+        dock: std::mem::take(&mut layout.dock),
+        workspaces: SharedWorkspaces::default(),
+    };
+    let local_primary = workspace_slice(&nl, primary_ws.as_deref(), true);
+    let remote_primary = workspace_slice(&nr, primary_ws.as_deref(), true);
+    let primary_key = if ws_order.len() > 1 {
+        format!("geometry:{}", ws_order[0])
+    } else {
+        "geometry:layout".to_owned()
+    };
+    let primary_title = primary_ws
+        .as_ref()
+        .and_then(|id| merged_ws_titles.get(id))
+        .map(String::as_str);
+    settle_and_resolve(
+        &mut primary_slice,
+        &local_primary,
+        &remote_primary,
+        &primary_key,
+        if ws_order.len() > 1 { primary_title } else { None },
+        &mut decisions,
+    );
+    layout.groups = primary_slice.groups;
+    layout.cards = primary_slice.cards;
+    layout.dock = primary_slice.dock;
+
+    // Extra workspaces.
+    for ws_id in ws_order.iter().skip(1) {
+        if let Some(item) = layout.workspaces.items.get_mut(ws_id) {
+            let mut ws_slice = PortableLayout {
+                groups: std::mem::take(&mut item.groups),
+                cards: std::mem::take(&mut item.cards),
+                dock: Vec::new(),
+                workspaces: SharedWorkspaces::default(),
+            };
+            let local_ws = workspace_slice(&nl, Some(ws_id.as_str()), false);
+            let remote_ws = workspace_slice(&nr, Some(ws_id.as_str()), false);
+            let key = format!("geometry:{ws_id}");
+            settle_and_resolve(
+                &mut ws_slice,
+                &local_ws,
+                &remote_ws,
+                &key,
+                Some(item.title.as_str()),
+                &mut decisions,
+            );
+            item.groups = ws_slice.groups;
+            item.cards = ws_slice.cards;
+        }
+    }
+
     Merge {
         layout: decisions.conflicts.is_empty().then_some(layout),
         conflicts: decisions.conflicts,
     }
+}
+
+fn workspace_slice(norm: &Normalized, ws: Option<&str>, include_dock: bool) -> PortableLayout {
+    let mut slice = PortableLayout::default();
+    for (id, lg) in &norm.groups {
+        if lg.workspace.as_deref() == ws {
+            slice.groups.insert(id.clone(), lg.group.clone());
+        }
+    }
+    for (id, (card_ws, card)) in &norm.cards {
+        if (include_dock && card.place == SharedPlace::Dock) || card_ws.as_deref() == ws {
+            slice.cards.insert(id.clone(), card.clone());
+        }
+    }
+    if include_dock {
+        slice.dock = norm.dock.clone();
+    }
+    slice
 }
 
 fn combine_dock_orders(primary: &[String], secondary: &[String]) -> Vec<String> {

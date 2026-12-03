@@ -1,7 +1,12 @@
 use super::*;
 
 fn grid(x: u32, y: u32, group: Option<u32>) -> Place {
-    Place::Grid { group, x, y }
+    Place::Grid {
+        workspace: 1,
+        group,
+        x,
+        y,
+    }
 }
 
 fn target() -> Target {
@@ -144,6 +149,7 @@ fn placing_in_newly_visible_cells_extends_only_the_occupied_canvas() {
         .edit(
             expanded.revision,
             Edit::CreateGroup {
+                workspace: 1,
                 title: "工作".into(),
                 rect: group,
             },
@@ -302,6 +308,7 @@ fn dissolve_commits_all_members_and_group_removal_together() {
         .edit(
             0,
             Edit::CreateGroup {
+                workspace: 1,
                 title: "工作".into(),
                 rect: Rect {
                     x: 1,
@@ -398,6 +405,7 @@ fn folder(layout: &Layout, title: &str, mode: DisplayMode, members: &[u32]) -> L
         .edit(
             layout.revision,
             Edit::CreateFolder {
+                workspace: 1,
                 title: title.into(),
                 mode,
                 rect: match mode {
@@ -426,7 +434,7 @@ fn inside(layout: &Layout, group: u32) -> Vec<(u32, u32)> {
 }
 
 fn entry(group: u32, x: u32) -> Place {
-    Place::Grid { group: Some(group), x, y: 0 }
+    Place::Grid { workspace: 1, group: Some(group), x, y: 0 }
 }
 
 #[test]
@@ -475,13 +483,13 @@ fn a_folder_lists_its_members_and_closes_the_gap_when_one_leaves() {
 #[test]
 fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
     let area = Rect { x: 0, y: 0, w: 3, h: 4 };
-    let mut layout = Layout::default().edit(0, Edit::CreateGroup { title: "Work".into(), rect: area }, None).unwrap().0;
+    let mut layout = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Work".into(), rect: area }, None).unwrap().0;
     for (x, y) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
         layout = add(&layout, grid(x, y, Some(1)));
     }
     let compact = Rect { x: 0, y: 0, w: 1, h: 1 };
     let folded = layout.edit(layout.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Compact, rect: compact }, None).unwrap().0;
-    assert_eq!(folded.groups[0], Group { id: 1, title: "Work".into(), rect: compact, display_mode: DisplayMode::Compact });
+    assert_eq!(folded.groups[0], Group { id: 1, workspace: 1, title: "Work".into(), rect: compact, display_mode: DisplayMode::Compact });
     assert_eq!(inside(&folded, 1), [(2, 0), (3, 1), (4, 2), (5, 3), (6, 4)]);
     // Switching between folder sizes only moves and resizes the folder.
     let large = folded.edit(folded.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Large, rect: LARGE }, None).unwrap().0;
@@ -500,7 +508,7 @@ fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
     );
     // A wide member keeps its size and takes the first gap that fits it.
     let wide = Rect { x: 5, y: 0, w: 4, h: 3 };
-    let mut layout = expanded.edit(expanded.revision, Edit::CreateGroup { title: "Wide".into(), rect: wide }, None).unwrap().0;
+    let mut layout = expanded.edit(expanded.revision, Edit::CreateGroup { workspace: 1, title: "Wide".into(), rect: wide }, None).unwrap().0;
     for (x, y, span) in [(0, 0, Span::SINGLE), (1, 0, Span { w: 2, h: 2 }), (3, 0, Span::SINGLE), (0, 1, Span::SINGLE)] {
         let next = add(&layout, grid(x, y, Some(7)));
         let id = next.next_id - 1;
@@ -516,7 +524,7 @@ fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
     let back = list.edit(list.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Expanded, rect: wide }, None).unwrap().0;
     assert_eq!(back.cards[5..9], layout.cards[5..9]);
     // Nothing in it, nothing to fold.
-    let empty = Layout::default().edit(0, Edit::CreateGroup { title: "Empty".into(), rect: area }, None).unwrap().0;
+    let empty = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Empty".into(), rect: area }, None).unwrap().0;
     assert_eq!(
         empty.edit(1, Edit::SetGroupMode { id: 1, mode: DisplayMode::Large, rect: LARGE }, None).unwrap_err(),
         LayoutError::Invalid
@@ -560,7 +568,7 @@ fn a_folder_must_have_the_shape_of_its_mode_and_a_dense_list_of_members() {
     let mut broken = layout.clone();
     broken.groups[0].rect.w = 2;
     assert_eq!(broken.validate().unwrap_err(), LayoutError::Invalid);
-    for place in [grid(0, 1, Some(2)), grid(1, 0, Some(2)), Place::Grid { group: Some(7), x: 0, y: 0 }, Place::Dock { index: 0 }] {
+    for place in [grid(0, 1, Some(2)), grid(1, 0, Some(2)), Place::Grid { workspace: 1, group: Some(7), x: 0, y: 0 }, Place::Dock { index: 0 }] {
         let mut broken = layout.clone();
         broken.cards[0].place = place;
         assert!(broken.validate().is_err(), "{place:?}");
@@ -573,3 +581,76 @@ fn a_folder_must_have_the_shape_of_its_mode_and_a_dense_list_of_members() {
     assert_eq!(upgraded.groups[0].display_mode, DisplayMode::Expanded);
     upgraded.validate().unwrap();
 }
+
+#[test]
+fn workspaces_isolate_duplicates_support_cross_workspace_moves_and_undo() {
+    let layout = add(&Layout::default(), grid(0, 0, None));
+    // Create a second workspace and rename it.
+    let (layout, ws2) = layout
+        .edit(layout.revision, Edit::CreateWorkspace { title: "Work".into() }, None)
+        .unwrap();
+    let ws2 = ws2.unwrap();
+    let (layout, _) = layout
+        .edit(layout.revision, Edit::RenameWorkspace { id: ws2, title: "工作".into() }, None)
+        .unwrap();
+    assert_eq!(layout.workspace(ws2).unwrap().title, "工作");
+
+    // Same target is allowed in a different workspace, rejected in the same workspace.
+    let (layout, card2) = layout
+        .edit(
+            layout.revision,
+            Edit::Add {
+                selection: 1,
+                title: "Same".into(),
+                place: Place::Grid { workspace: ws2, group: None, x: 0, y: 0 },
+                duplicate: false,
+            },
+            Some(target()),
+        )
+        .unwrap();
+    assert!(card2.is_some());
+    assert_eq!(
+        layout
+            .edit(
+                layout.revision,
+                Edit::Add {
+                    selection: 1,
+                    title: "Dup".into(),
+                    place: Place::Grid { workspace: ws2, group: None, x: 1, y: 0 },
+                    duplicate: false,
+                },
+                Some(target()),
+            )
+            .unwrap_err(),
+        LayoutError::Duplicate
+    );
+
+    // Move card 1 from workspace 1 to workspace 2 via MoveCardToWorkspace.
+    let before_move = layout.clone();
+    let (moved, _) = layout
+        .edit(layout.revision, Edit::MoveCardToWorkspace { id: 1, workspace: ws2 }, None)
+        .unwrap();
+    assert_eq!(moved.card_workspace(1), Some(ws2));
+    let (undone, _) = moved.restored(&before_move).unwrap();
+    assert_eq!(undone.card_workspace(1), Some(1));
+
+    // Reorder workspaces and remove workspace 2 migrating its contents to workspace 1.
+    let (reordered, _) = moved
+        .edit(moved.revision, Edit::ReorderWorkspaces { order: vec![ws2, 1] }, None)
+        .unwrap();
+    assert_eq!(reordered.workspaces[0].id, ws2);
+    let (merged, _) = reordered
+        .edit(reordered.revision, Edit::RemoveWorkspace { id: ws2, target: Some(1) }, None)
+        .unwrap();
+    assert_eq!(merged.workspaces.len(), 1);
+    assert_eq!(merged.cards.len(), 2);
+    assert!(merged.cards.iter().all(|c| matches!(c.place, Place::Grid { workspace: 1, .. })));
+    // Cannot remove the last workspace.
+    assert_eq!(
+        merged
+            .edit(merged.revision, Edit::RemoveWorkspace { id: 1, target: None }, None)
+            .unwrap_err(),
+        LayoutError::Invalid
+    );
+}
+

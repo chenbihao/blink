@@ -129,6 +129,7 @@ fn add(session: &Session, name: &str, x: u32) {
             selection: 0,
             title: name.into(),
             place: Place::Grid {
+                workspace: 1,
                 group: None,
                 x,
                 y: 0,
@@ -365,6 +366,7 @@ async fn an_earlier_format_is_read_and_the_next_upload_writes_the_current_one() 
         .edit(
             0,
             Edit::CreateGroup {
+                workspace: 1,
                 title: "Tools".into(),
                 rect: Rect {
                     x: 0,

@@ -30,7 +30,40 @@ export function canvasSize(layout, viewport, expansion) {
     return {columns: Math.min(columns, MAX_COLUMNS), rows: Math.min(rows, MAX_ROWS)};
 }
 
-export const gridPlace = (group, x, y) => ({kind: "grid", group, x, y});
+export const MAX_WORKSPACES = 16;
+
+/** Return the active workspace object, falling back to the first or a synthetic default. */
+export function activeWorkspace(layout, workspaceId = null) {
+    const list = layout?.workspaces;
+    if (Array.isArray(list) && list.length) {
+        return list.find(ws => ws.id === workspaceId) ?? list[0];
+    }
+    return {id: 1, title: "", columns: layout?.columns ?? 12, rows: layout?.rows ?? 6};
+}
+
+/**
+ * Project a full multi-workspace layout into a single-workspace view for the
+ * active grid canvas while keeping global Dock cards intact.
+ */
+export function workspaceView(layout, workspaceId = null) {
+    if (!layout) return null;
+    const ws = activeWorkspace(layout, workspaceId);
+    const hasWorkspaces = Array.isArray(layout.workspaces) && layout.workspaces.length > 0;
+    if (!hasWorkspaces) return {...layout, activeWorkspaceId: ws.id};
+    const inWs = value => value == null || value === 0 || value === ws.id;
+    return {
+        ...layout,
+        activeWorkspaceId: ws.id,
+        columns: ws.columns,
+        rows: ws.rows,
+        groups: layout.groups.filter(group => inWs(group.workspace)),
+        cards: layout.cards.filter(card => card.place.kind === "dock" || inWs(card.place.workspace)),
+    };
+}
+
+export const gridPlace = (group, x, y, workspace) => (
+    workspace == null ? {kind: "grid", group, x, y} : {kind: "grid", workspace, group, x, y}
+);
 export const dockPlace = index => ({kind: "dock", index});
 export const dockCards = layout => layout.cards.filter(card => card.place.kind === "dock")
     .sort((a, b) => a.place.index - b.place.index);

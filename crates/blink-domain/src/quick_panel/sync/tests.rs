@@ -6,6 +6,7 @@ const B: &str = "22222222222222222222222222222222";
 
 fn grid(x: u32) -> Place {
     Place::Grid {
+        workspace: 1,
         group: None,
         x,
         y: 0,
@@ -421,6 +422,7 @@ fn same_device_counters_do_not_collide_and_dock_order_changes_conflict() {
 
 fn cell(x: u32, y: u32) -> Place {
     Place::Grid {
+        workspace: 1,
         group: None,
         x,
         y,
@@ -429,6 +431,7 @@ fn cell(x: u32, y: u32) -> Place {
 
 fn inside(group: u32, x: u32, y: u32) -> Place {
     Place::Grid {
+        workspace: 1,
         group: Some(group),
         x,
         y,
@@ -438,7 +441,7 @@ fn inside(group: u32, x: u32, y: u32) -> Place {
 fn shared(place: &Place) -> SharedPlace {
     match place {
         Place::Dock { .. } => SharedPlace::Dock,
-        Place::Grid { group, x, y } => SharedPlace::Grid {
+        Place::Grid { group, x, y, .. } => SharedPlace::Grid {
             group: group.map(|id| format!("{A}-{id}")),
             x: *x,
             y: *y,
@@ -451,6 +454,7 @@ fn area(title: &str, rect: Rect) -> Layout {
         .edit(
             0,
             Edit::CreateGroup {
+                workspace: 1,
                 title: title.into(),
                 rect,
             },
@@ -468,6 +472,7 @@ fn folder(title: &str, members: &[u32]) -> Layout {
         .edit(
             layout.revision,
             Edit::CreateFolder {
+                workspace: 1,
                 title: title.into(),
                 mode: DisplayMode::Large,
                 rect: Rect {
@@ -657,35 +662,73 @@ fn folding_and_moving_the_same_group_ask_about_its_whole_shape() {
 }
 
 #[test]
-fn workspaces_pass_through_a_merge_untouched() {
-    let local = add(&Layout::default(), file("a.txt"), "A", grid(0));
-    let base = project(&local, A);
-    // Whatever a later build stores there is not this build's to read.
-    let stored: serde_json::Map<String, serde_json::Value> = serde_json::json!({
-        "order": ["w9"],
-        "items": {"w9": {"title": "Later"}}
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-    let mut remote = base.clone();
-    remote.workspaces = stored.clone();
-    let merged = merge(&base, &base, &remote, &BTreeMap::new()).layout.unwrap();
-    assert_eq!(merged.workspaces, stored);
+fn workspaces_merge_order_titles_and_per_workspace_geometry_independently() {
+    let base_layout = add(&Layout::default(), file("a.txt"), "A", grid(0));
+    let base = project(&base_layout, A);
 
-    // A remote that never knew about them leaves the shared ones in place.
-    let merged = merge(&remote, &base, &base, &BTreeMap::new()).layout.unwrap();
-    assert_eq!(merged.workspaces, stored);
+    // Local adds workspace "Work" and a card in it.
+    let (local_layout, work_id) = base_layout
+        .edit(
+            base_layout.revision,
+            Edit::CreateWorkspace {
+                title: "Work".into(),
+            },
+            None,
+        )
+        .unwrap();
+    let work_id = work_id.unwrap();
+    let local_layout = add(
+        &local_layout,
+        file("work.txt"),
+        "WorkCard",
+        Place::Grid {
+            workspace: work_id,
+            group: None,
+            x: 0,
+            y: 0,
+        },
+    );
+    let local = project(&local_layout, A);
 
-    // This build writes none and omits the section while it holds none.
-    assert!(base.workspaces.is_empty());
-    assert!(!serde_json::to_string(&base).unwrap().contains("workspaces"));
-    let back: PortableLayout = serde_json::from_value(serde_json::to_value(&remote).unwrap()).unwrap();
-    assert_eq!(back, remote);
-    back.validate().unwrap();
+    // Remote adds workspace "Play" and a card in it.
+    let (remote_layout, play_id) = base_layout
+        .edit(
+            base_layout.revision,
+            Edit::CreateWorkspace {
+                title: "Play".into(),
+            },
+            None,
+        )
+        .unwrap();
+    let play_id = play_id.unwrap();
+    let remote_layout = add(
+        &remote_layout,
+        file("play.txt"),
+        "PlayCard",
+        Place::Grid {
+            workspace: play_id,
+            group: None,
+            x: 0,
+            y: 0,
+        },
+    );
+    let remote = project(&remote_layout, B);
 
-    // Only the reserved section is read; other unknown fields still stop a snapshot.
-    let mut extra = serde_json::to_value(&base).unwrap();
-    extra["workspace_order"] = serde_json::json!(["w9"]);
-    assert!(serde_json::from_value::<PortableLayout>(extra).is_err());
+    let merged = merge(&base, &local, &remote, &BTreeMap::new()).layout.unwrap();
+    assert_eq!(merged.workspaces.order.len(), 3);
+    assert_eq!(merged.workspaces.items.len(), 3);
+    merged.validate().unwrap();
+
+    // Roundtrip to local layout preserves all 3 workspaces and cards.
+    let applied = merged.into_local(&local_layout, A, None).unwrap();
+    assert_eq!(applied.workspaces.len(), 3);
+    assert_eq!(applied.cards.len(), 3);
+
+    // Legacy v1/0.30.8 snapshot with empty workspaces still validates and applies.
+    let mut legacy = base.clone();
+    legacy.workspaces = SharedWorkspaces::default();
+    legacy.validate().unwrap();
+    let legacy_applied = legacy.into_local(&Layout::default(), A, None).unwrap();
+    assert_eq!(legacy_applied.workspaces.len(), 1);
+    assert_eq!(legacy_applied.cards.len(), 1);
 }

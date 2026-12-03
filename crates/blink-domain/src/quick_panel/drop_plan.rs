@@ -38,8 +38,9 @@ pub struct DropRow {
 }
 
 impl Layout {
-    pub fn first_visible_grid_place(&self, viewport: Rect) -> Option<Place> {
-        self.free_grid_places(viewport, None, viewport.x, viewport.y, 1)
+    pub fn first_visible_grid_place(&self, workspace: u32, viewport: Rect) -> Option<Place> {
+        let workspace = self.resolve_workspace(workspace).ok()?;
+        self.free_grid_places(workspace, viewport, None, viewport.x, viewport.y, 1)
             .ok()?
             .pop_front()
     }
@@ -53,16 +54,39 @@ impl Layout {
         if self.locked {
             return Err(LayoutError::Locked);
         }
+        let anchor = self.normalize_place(anchor)?;
         let mut positions = match anchor {
             Place::Dock { index } if index <= self.dock_len() => (index..index + items.len())
                 .map(|index| Place::Dock { index })
                 .collect(),
             Place::Dock { .. } => return Err(LayoutError::NoSpace),
-            Place::Grid { group, x, y } => {
-                self.free_grid_places(viewport, group, x, y, items.len())?
-            }
+            Place::Grid {
+                workspace,
+                group,
+                x,
+                y,
+            } => self.free_grid_places(workspace, viewport, group, x, y, items.len())?,
         };
-        let mut seen: HashSet<_> = self.bindings.values().cloned().collect();
+        let mut seen: HashSet<_> = match anchor {
+            Place::Grid { workspace, .. } => self
+                .cards
+                .iter()
+                .filter_map(|card| match card.place {
+                    Place::Grid { workspace: ws, .. } if ws == workspace => {
+                        self.bindings.get(&card.id).cloned()
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Place::Dock { .. } => self
+                .cards
+                .iter()
+                .filter_map(|card| match card.place {
+                    Place::Dock { .. } => self.bindings.get(&card.id).cloned(),
+                    _ => None,
+                })
+                .collect(),
+        };
         let mut duplicates = Vec::new();
         let mut rows = Vec::with_capacity(items.len());
         for (index, item) in items.into_iter().enumerate() {
@@ -78,10 +102,7 @@ impl Layout {
                 row.title = Some(title.clone());
                 if !seen.insert(target.clone()) {
                     row.status = DropStatus::Duplicate;
-                    row.existing = self
-                        .bindings
-                        .iter()
-                        .find_map(|(id, binding)| (binding == &target).then_some(*id));
+                    row.existing = self.find_duplicate_for_place(anchor, &target);
                     duplicates.push((index, target, title));
                 } else if let Some(place) = positions.pop_front() {
                     row.status = DropStatus::Ready;
@@ -114,6 +135,7 @@ impl Layout {
 
     fn free_grid_places(
         &self,
+        workspace: u32,
         viewport: Rect,
         group: Option<u32>,
         x: u32,
@@ -133,7 +155,12 @@ impl Layout {
                     return Err(LayoutError::NoSpace);
                 }
                 return Ok((x..x.saturating_add(limit as u32))
-                    .map(|x| Place::Grid { group: Some(group), x, y: 0 })
+                    .map(|x| Place::Grid {
+                        workspace: target.workspace,
+                        group: Some(group),
+                        x,
+                        y: 0,
+                    })
                     .collect());
             }
             let rect = target.rect;
@@ -156,13 +183,18 @@ impl Layout {
         }
         let mut occupied = HashSet::new();
         let rects = self.cards.iter().filter_map(|card| match card.place {
-            Place::Grid { group: owner, x, y } if owner == group => Some(card.span.rect(x, y)),
+            Place::Grid {
+                workspace: ws,
+                group: owner,
+                x,
+                y,
+            } if ws == workspace && owner == group => Some(card.span.rect(x, y)),
             _ => None,
         });
         let group_rects = self
             .groups
             .iter()
-            .filter(|_| group.is_none())
+            .filter(|g| group.is_none() && g.workspace == workspace)
             .map(|g| g.rect);
         for rect in rects.chain(group_rects) {
             for dy in rect.y..rect.y + rect.h {
@@ -177,6 +209,7 @@ impl Layout {
             for column in start..end_x {
                 if !occupied.contains(&(column, row)) {
                     places.push_back(Place::Grid {
+                        workspace,
                         group,
                         x: column,
                         y: row,

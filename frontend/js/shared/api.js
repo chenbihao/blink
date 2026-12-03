@@ -952,6 +952,8 @@ export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
     invoke("quick_panel_open", {epoch, revision, id, reveal});
 export const setQuickPanelSortMode = (epoch, group, mode) =>
     invoke("quick_panel_set_sort_mode", {epoch, group, mode});
+export const setQuickPanelActiveWorkspace = (epoch, workspace) =>
+    invoke("quick_panel_set_active_workspace", {epoch, workspace});
 export const approveQuickPanelTarget = (epoch, revision, id) =>
     invoke("quick_panel_approve_target", {epoch, revision, id});
 export const syncQuickPanel = request => invoke("quick_panel_sync", {request});

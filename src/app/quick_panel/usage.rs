@@ -28,11 +28,14 @@ pub(crate) struct Launches {
     pub last_used_at: u64,
 }
 
-/// What the panel reads: the counts and the sort order of every folder.
+/// What the panel reads: the counts, the sort order of every folder, and the
+/// last active workspace on this device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Usage {
     pub cards: BTreeMap<u32, Launches>,
     pub folders: BTreeMap<u32, SortMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_workspace: Option<u32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -41,6 +44,8 @@ struct Saved {
     format_version: u32,
     cards: BTreeMap<u32, Launches>,
     folders: BTreeMap<u32, SortMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_workspace: Option<u32>,
 }
 
 impl Saved {
@@ -68,6 +73,22 @@ impl UsageStore {
         }
     }
 
+    pub(super) fn active_workspace(&self) -> Option<u32> {
+        let mut state = self.state.lock().unwrap();
+        self.loaded(&mut state).active_workspace
+    }
+
+    pub(super) fn set_active_workspace(&self, workspace: u32) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let saved = self.loaded(&mut state);
+        if saved.active_workspace == Some(workspace) {
+            return Ok(());
+        }
+        saved.active_workspace = Some(workspace);
+        saved.format_version = FORMAT_VERSION;
+        write_json(&self.path, saved).map_err(|e| io::Error::other(e.to_string()))
+    }
+
     /// Counts and sort orders, without entries no layout can refer to again.
     /// `next_id` is [`u32::MAX`] when no layout is loaded.
     pub(super) fn view(&self, next_id: u32) -> Usage {
@@ -76,6 +97,7 @@ impl UsageStore {
         let usage = Usage {
             cards: self.loaded(&mut state).cards.clone(),
             folders: self.loaded(&mut state).folders.clone(),
+            active_workspace: self.loaded(&mut state).active_workspace,
         };
         // Keep the file from growing with entries nobody can read.
         if forgotten {

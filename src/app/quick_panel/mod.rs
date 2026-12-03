@@ -877,6 +877,29 @@ pub async fn quick_panel_set_sort_mode(
     .await
 }
 
+/// Remember which workspace is active on this device without touching layout revision.
+#[tauri::command]
+pub async fn quick_panel_set_active_workspace(
+    window: WebviewWindow,
+    epoch: u64,
+    workspace: u32,
+) -> Result<(), String> {
+    let state = require_panel(&window)?;
+    blocking(move || {
+        {
+            let session = state.session.lock().unwrap();
+            if session.epoch != epoch || session.stage != Stage::Shown {
+                return Err("old_session".into());
+            }
+        }
+        state
+            .store
+            .set_active_workspace(workspace)
+            .map_err(layout_error)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,8 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
-    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, setQuickPanelSortMode,
-    undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
+    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, setQuickPanelActiveWorkspace,
+    setQuickPanelSortMode, undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop,
+    receiveQuickPanelDrop,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
@@ -14,9 +15,11 @@ import {
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
 import {createFolders} from "./folders.js";
-import {cancelEdit, isEditing} from "./inline-edit.js";
+import {cancelEdit, isEditing, startEdit} from "./inline-edit.js";
 import {placeLabel, undoLabel} from "./labels.js";
-import {CELL, folderPlace, gridPlace, groupOf, isFolder, members} from "./layout.js";
+import {
+    activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members, workspaceView,
+} from "./layout.js";
 import {attachMenu} from "./menu.js";
 import {followAnchor, closePopover, error as popoverError, isPopoverOpen} from "./popover.js";
 import {createSidebar} from "./sidebar.js";
@@ -38,15 +41,28 @@ let appearanceRevision = 0;
 // pointer: the new order waits for the next time the panel opens.
 let usage = null;
 let counted = false;
+let activeWorkspaceId = null;
+const scrollMemory = new Map();
 const failed = new Set();
 const opening = new Set();
-const state = () => ({epoch, layout: view.visibleLayout(layout), recovery, usage});
+const currentWorkspaceId = () => activeWorkspace(layout, activeWorkspaceId).id;
+const state = () => ({
+    epoch,
+    layout: view.visibleLayout(workspaceView(layout, activeWorkspaceId)),
+    fullLayout: layout,
+    activeWorkspaceId: currentWorkspaceId(),
+    recovery,
+    usage,
+});
 const current = value => value !== 0 && value === epoch;
 const editable = () => !!layout && !layout.locked && !recovery;
 // The dialog, a popover and an inline edit each own input while open.
 const layerOpen = () => isOpen() || isPopoverOpen() || isEditing();
 const dialogs = createDialogs({state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy});
-const cancelDrag = attachDrag({state, commit, busy: () => busy, feedback: view.feedback});
+const cancelDrag = attachDrag({
+    state, commit, busy: () => busy, feedback: view.feedback,
+    switchWorkspace: id => switchWorkspace(id, {persist: true}),
+});
 const external = attachExternalDrop({
     state, allowed: () => !!epoch && !layerOpen() && !busy,
     preview: (plan, point) => dialogs.settleDrop(plan, {point, apply: (selected, duplicates) => commitLayout(
@@ -71,11 +87,42 @@ function noteViewport() {
 }
 
 function render() {
-    view.render(layout, !editable(), failed, opening, usage);
+    if (layout?.workspaces?.length) {
+        activeWorkspaceId = activeWorkspace(layout, activeWorkspaceId).id;
+    }
+    view.render(layout, !editable(), failed, opening, usage, activeWorkspaceId);
     renderOnTop();
     sidebar.render();
     // The grid is new nodes, and so is the anchor a flyout hangs from.
     folders.rendered();
+}
+
+function switchWorkspace(id, {persist = true, focusTab = false} = {}) {
+    if (!layout?.workspaces?.some(ws => ws.id === id)) return false;
+    const prev = currentWorkspaceId();
+    if (prev === id) return false;
+    scrollMemory.set(prev, {left: view.workspace.scrollLeft, top: view.workspace.scrollTop});
+    if (folders.isOpen()) closePopover();
+    cancelEdit();
+    activeWorkspaceId = id;
+    render();
+    const saved = scrollMemory.get(id) ?? {left: 0, top: 0};
+    view.workspace.scrollTo(saved.left, saved.top);
+    if (persist && epoch) {
+        void setQuickPanelActiveWorkspace(epoch, id).catch(() => {});
+    }
+    if (focusTab) {
+        view.workspaceTabs?.querySelector(`[data-workspace-id="${id}"]`)?.focus({preventScroll: true});
+    }
+    return true;
+}
+
+function stepWorkspace(delta, focusTab = false) {
+    const list = layout?.workspaces ?? [];
+    if (list.length <= 1) return false;
+    const index = list.findIndex(ws => ws.id === currentWorkspaceId());
+    const next = list[(index + delta + list.length) % list.length];
+    return switchWorkspace(next.id, {persist: true, focusTab});
 }
 
 function renderOnTop() {
@@ -131,6 +178,9 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
         if (!counted) {
             usage = result.usage ?? null;
             counted = true;
+            if (activeWorkspaceId == null && usage?.active_workspace != null) {
+                activeWorkspaceId = usage.active_workspace;
+            }
         }
         if (recovery) {
             const message = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
@@ -147,8 +197,20 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
     }
 }
 
+function withWorkspace(edit) {
+    const ws = currentWorkspaceId();
+    if (edit.place?.kind === "grid" && edit.place.workspace == null) {
+        return {...edit, place: {...edit.place, workspace: ws}};
+    }
+    if ((edit.kind === "create_group" || edit.kind === "create_folder") && edit.workspace == null) {
+        return {...edit, workspace: ws};
+    }
+    return edit;
+}
+
 function commit(edit, options) {
-    return commitLayout((epoch, revision) => editQuickPanel(epoch, revision, edit), edit, options);
+    const normalized = withWorkspace(edit);
+    return commitLayout((epoch, revision) => editQuickPanel(epoch, revision, normalized), normalized, options);
 }
 
 // Resolves once the commit in flight has landed, so what follows starts from
@@ -171,6 +233,12 @@ function notice(edit, result, added) {
     if (edit.kind === "drop") return [tr("dropAdded", {count: added.length}), actions];
     if (edit.kind === "create_folder") return [tr("folderCreated", {title: edit.title}), actions];
     if (edit.kind === "set_group_mode") return [tr("groupModeSet", {mode: tr("mode_" + edit.mode)}), actions];
+    if (edit.kind === "create_workspace") return [tr("workspaceCreated", {title: edit.title}), actions];
+    if (edit.kind === "remove_workspace") return [tr("workspaceDeleted"), actions];
+    if (edit.kind === "move_card_to_workspace" || edit.kind === "move_group_workspace") {
+        const ws = layout.workspaces?.find(item => item.id === edit.workspace);
+        return [ws ? tr("workspaceMoved", {title: ws.title}) : "", actions];
+    }
     const card = added.find(card => card.id === result.focus) ?? added[0];
     return [edit.kind === "add" && card ? tr("placed", {place: placeLabel(layout, card.place)}) : "", actions];
 }
@@ -186,6 +254,10 @@ async function applyCommit(apply, edit, {focus = null, onCollision} = {}) {
         if (result.layout.revision < before.revision) return true;
         layout = result.layout;
         history = result.undo ?? null;
+        if (edit.kind === "create_workspace" && result.focus) {
+            activeWorkspaceId = result.focus;
+            if (epoch) void setQuickPanelActiveWorkspace(epoch, result.focus).catch(() => {});
+        }
         if (["rebind", "remove", "approve_target", "restore_binding"].includes(edit.kind)) failed.delete(edit.id);
         close();
         // A form is done with once it commits. A folder's flyout shows the
@@ -375,6 +447,17 @@ function menuItems(id, event) {
             item("dissolve", () => dialogs.dissolve(group, at), true),
         ];
     }
+    const wsTab = event.target.closest?.(".qp-workspace-tab");
+    if (wsTab && editable()) {
+        const ws = layout.workspaces?.find(item => item.id === Number(wsTab.dataset.workspaceId));
+        if (ws) {
+            return [
+                item("renameWorkspace", () => renameWorkspaceInline(ws)),
+                ...((layout.workspaces?.length ?? 0) > 1
+                    ? [item("deleteWorkspace", () => removeWorkspace(ws), true)] : []),
+            ];
+        }
+    }
     const gridRect = view.grid.getBoundingClientRect();
     const col = Math.floor((event.clientX - gridRect.x) / CELL);
     const row = Math.floor((event.clientY - gridRect.y) / CELL);
@@ -399,6 +482,15 @@ function shortcut(event) {
         event.preventDefault();
         void undo();
         return true;
+    }
+    const wsTab = document.activeElement?.closest?.(".qp-workspace-tab");
+    if (event.key === "F2" && wsTab && editable() && !busy) {
+        const ws = layout.workspaces?.find(item => item.id === Number(wsTab.dataset.workspaceId));
+        if (ws) {
+            event.preventDefault();
+            renameWorkspaceInline(ws);
+            return true;
+        }
     }
     const object = view.currentObject();
     const target = event.key === "F2" && object && editable() && !busy
@@ -461,11 +553,56 @@ window.showQuickPanel = async (session, intent) => {
 // A card a folder keeps to itself is reached by opening the folder on it.
 function focusCard(id) {
     const card = layout.cards.find(card => card.id === id);
+    if (card?.place.kind === "grid" && card.place.workspace && card.place.workspace !== currentWorkspaceId()) {
+        switchWorkspace(card.place.workspace, {persist: true});
+    }
     const owner = card?.place.kind === "grid" ? groupOf(layout, card.place.group) : null;
     if (isFolder(owner) && !view.grid.querySelector(`[data-folder="${owner.id}"] [data-object="${id}"]`)) {
         folders.show(owner.id);
         folders.restore(id);
     } else view.focusObject(id);
+}
+
+function renameWorkspaceInline(ws) {
+    if (!editable() || !ws) return;
+    const tab = view.workspaceTabs?.querySelector(`[data-workspace-id="${ws.id}"]`);
+    if (!tab) return;
+    startEdit(tab, ws.title, title => commit({kind: "rename_workspace", id: ws.id, title}));
+}
+
+async function createWorkspace() {
+    if (!editable() || busy) return;
+    const list = layout.workspaces ?? [];
+    if (list.length >= MAX_WORKSPACES) {
+        view.feedback(tr("workspaceLimit"), [], true);
+        return;
+    }
+    const title = tr("workspaceDefault", {index: list.length + 1});
+    const ok = await commit({kind: "create_workspace", title});
+    if (ok) {
+        const created = layout.workspaces?.find(ws => ws.id === activeWorkspaceId);
+        if (created) renameWorkspaceInline(created);
+    }
+}
+
+function removeWorkspace(ws) {
+    if (!editable() || !ws || (layout.workspaces?.length ?? 0) <= 1) return;
+    const count = layout.cards.filter(card => card.place.kind === "grid" && card.place.workspace === ws.id).length;
+    if (count === 0) {
+        void commit({kind: "remove_workspace", id: ws.id, target: null});
+        return;
+    }
+    const fallback = layout.workspaces.find(item => item.id !== ws.id);
+    confirmPanelAction(
+        tr("deleteWorkspaceTitle", {title: ws.title}),
+        tr("deleteWorkspaceHint", {count}),
+        tr("deleteWorkspaceMove", {target: fallback.title}),
+        () => commit({kind: "remove_workspace", id: ws.id, target: fallback.id}),
+        {
+            label: tr("deleteWorkspaceDrop"),
+            run: () => commit({kind: "remove_workspace", id: ws.id, target: null}),
+        },
+    );
 }
 
 async function toggleOnTop() {
@@ -488,6 +625,22 @@ async function toggleOnTop() {
 }
 
 view.byId("add").addEventListener("click", () => dialogs.pickTarget());
+view.workspaceAdd?.addEventListener("click", () => void createWorkspace());
+view.workspaceTabs?.addEventListener("click", event => {
+    const tab = event.target.closest(".qp-workspace-tab");
+    if (tab) switchWorkspace(Number(tab.dataset.workspaceId), {persist: true});
+});
+view.workspaceTabs?.addEventListener("dblclick", event => {
+    const tab = event.target.closest(".qp-workspace-tab");
+    const ws = tab && layout?.workspaces?.find(item => item.id === Number(tab.dataset.workspaceId));
+    if (ws) renameWorkspaceInline(ws);
+});
+view.workspaceTabs?.addEventListener("wheel", event => {
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        view.workspaceTabs.scrollLeft += event.deltaY;
+        event.preventDefault();
+    }
+}, {passive: false});
 view.options.addEventListener("click", event => {
     const action = event.target.closest("button")?.id;
     if (!action) return;
@@ -542,7 +695,20 @@ document.addEventListener("keydown", event => {
         void hideQuickPanel(epoch).catch(error => showError(error));
         return;
     }
-    if (event.key === "Tab" && cancelDrag()) event.preventDefault();
+    if (event.key === "Tab" && !event.altKey && !event.metaKey) {
+        if (cancelDrag()) { event.preventDefault(); return; }
+        const multi = (layout?.workspaces?.length ?? 0) > 1;
+        const inInput = !!event.target.closest?.("input, textarea, select, [contenteditable]");
+        if (multi && !layerOpen() && !inInput) {
+            const inGridOrTabs = !!event.target.closest?.("#workspace, #workspaces")
+                || event.target === document.body;
+            if (event.ctrlKey || inGridOrTabs) {
+                event.preventDefault();
+                stepWorkspace(event.shiftKey ? -1 : 1, !!event.target.closest?.("#workspaces"));
+                return;
+            }
+        }
+    }
     // A folder's flyout is for looking through it: arrows and Ctrl+Z work inside it.
     if (folders.navigate(event)) return;
     if (folders.isOpen() && shortcut(event)) return;

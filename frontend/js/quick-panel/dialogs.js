@@ -82,9 +82,14 @@ function setup(label) {
     if (!dialog.open) dialog.showModal();
 }
 
-export function confirmPanelAction(title, description, label, run) {
+export function confirmPanelAction(title, description, label, run, extra = null) {
     setup(title);
     paragraph(description);
+    if (extra) {
+        button(extra.label, async () => {
+            if (await extra.run()) close();
+        });
+    }
     confirm(async () => {
         if (await run()) close();
     }, label);

@@ -104,14 +104,15 @@ impl Layout {
     /// Write a folder's member list back onto its cards. Other groups keep
     /// their cells.
     pub(super) fn write_order(&mut self, group: u32, order: &[u32]) {
-        if !self.is_folded(Some(group)) {
+        let Some(ws) = self.group(group).filter(|g| g.display_mode.folded()).map(|g| g.workspace) else {
             return;
-        }
+        };
         for card in &mut self.cards {
             if matches!(card.place, Place::Grid { group: Some(owner), .. } if owner == group)
                 && let Some(x) = order.iter().position(|id| *id == card.id)
             {
                 card.place = Place::Grid {
+                    workspace: ws,
                     group: Some(group),
                     x: x as u32,
                     y: 0,
@@ -150,9 +151,11 @@ impl Layout {
                     .ok_or(LayoutError::Invalid)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let workspace = self.group(group).ok_or(LayoutError::Invalid)?.workspace;
         let placed = stream(&members, (rect.w, rect.h - 1)).ok_or(LayoutError::NoSpace)?;
         for (id, x, y) in placed {
             self.card_mut(id)?.place = Place::Grid {
+                workspace,
                 group: Some(group),
                 x,
                 y,

@@ -250,6 +250,18 @@ impl Store {
         Ok(commit)
     }
 
+    pub(super) fn set_active_workspace(&self, workspace: u32) -> Result<(), StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        if state.layout.workspace(workspace).is_none() {
+            return Err(LayoutError::Invalid.into());
+        }
+        self.usage.set_active_workspace(workspace)?;
+        Ok(())
+    }
+
     pub(super) fn pin_default(
         &self,
         viewport: Rect,
@@ -260,18 +272,18 @@ impl Store {
         let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
             return Err(StoreError::RecoveryRequired);
         };
-        if let Some(card) = state
-            .layout
-            .cards
-            .iter()
-            .find(|card| state.layout.bindings.get(&card.id) == Some(&target))
-        {
-            return Ok(PinOutcome::Existing { id: card.id });
+        let active_ws = self
+            .usage
+            .active_workspace()
+            .filter(|id| state.layout.workspace(*id).is_some())
+            .unwrap_or_else(|| state.layout.default_workspace_id());
+        if let Some(id) = state.layout.find_duplicate_in_workspace(active_ws, &target) {
+            return Ok(PinOutcome::Existing { id });
         }
         if state.layout.locked {
             return Err(LayoutError::Locked.into());
         }
-        let Some(place) = state.layout.first_visible_grid_place(viewport) else {
+        let Some(place) = state.layout.first_visible_grid_place(active_ws, viewport) else {
             return Ok(PinOutcome::NeedsPlace);
         };
         let (candidate, focus) = state.layout.edit(
@@ -444,11 +456,7 @@ fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
 
 fn valid_layout(value: serde_json::Value) -> Option<Layout> {
     let mut layout: Layout = serde_json::from_value(value).ok()?;
-    // Each earlier schema only added fields that read as their defaults, and
-    // every group without a mode is an area.
-    if matches!(layout.schema_version, 1 | 2 | 3) {
-        layout.schema_version = SCHEMA_VERSION;
-    }
+    layout.migrate().ok()?;
     layout.validate().ok()?;
     Some(layout)
 }
@@ -579,7 +587,7 @@ mod tests {
         store.edit(1, Edit::Add {
             selection: 0,
             title: "Kept".into(),
-            place: Place::Grid { group: None, x: 0, y: 0 },
+            place: Place::Grid { workspace: 1, group: None, x: 0, y: 0 },
             duplicate: false,
         }, Some(file("kept"))).unwrap();
         let removed = store.edit(2, Edit::Remove { id: 1 }, None).unwrap().layout;
@@ -605,7 +613,7 @@ mod tests {
     #[test]
     fn undo_walks_back_through_edits_and_restores_bindings_with_sync_bookkeeping() {
         let store = Store::new(tempfile::tempdir().unwrap().path().into());
-        let first = add(&store, 0, "one", Place::Grid { group: None, x: 0, y: 0 });
+        let first = add(&store, 0, "one", Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
         // A sync merge pins the stable identity and clears the history.
         let portable = PortableLayout::project(&first, DEVICE).unwrap();
         store.replace_layout(first.revision, |local| {
@@ -615,7 +623,7 @@ mod tests {
         assert_eq!(store.snapshot().undo, None);
         let bookkeeping = serde_json::to_value(&synced.sync).unwrap();
 
-        let anchor = Place::Grid { group: None, x: 1, y: 0 };
+        let anchor = Place::Grid { workspace: 1, group: None, x: 1, y: 0 };
         let rows = store.plan_drop(synced.revision, Rect { x: 0, y: 0, w: 6, h: 4 }, anchor, vec![
             DropItem { source: "two".into(), resolution: Some((file("two"), "two".into())) },
             DropItem { source: "three".into(), resolution: Some((file("three"), "three".into())) },
@@ -669,18 +677,19 @@ mod tests {
     fn dissolving_a_group_is_a_single_undo_step() {
         let store = Store::new(tempfile::tempdir().unwrap().path().into());
         store.edit(0, Edit::CreateGroup {
+            workspace: 1,
             title: "Work".into(),
             rect: Rect { x: 4, y: 0, w: 2, h: 2 },
         }, None).unwrap();
         let placed = store.edit(1, Edit::Add {
             selection: 0,
             title: "Inside".into(),
-            place: Place::Grid { group: Some(1), x: 0, y: 0 },
+            place: Place::Grid { workspace: 1, group: Some(1), x: 0, y: 0 },
             duplicate: false,
         }, Some(file("inside"))).unwrap().layout;
         let dissolved = store.edit(2, Edit::Dissolve {
             id: 1,
-            placements: [(2, Place::Grid { group: None, x: 0, y: 0 })].into(),
+            placements: [(2, Place::Grid { workspace: 1, group: None, x: 0, y: 0 })].into(),
         }, None).unwrap().layout;
         assert!(dissolved.groups.is_empty());
         let commit = store.undo(dissolved.revision).unwrap();
@@ -693,7 +702,7 @@ mod tests {
     fn binding_edits_and_merges_break_the_history_while_locking_does_not() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().into());
-        let added = add(&store, 0, "one", Place::Grid { group: None, x: 0, y: 0 });
+        let added = add(&store, 0, "one", Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
         let recorded = Some(UndoInfo { kind: UndoKind::Add, count: 1 });
         let locked = store.edit(added.revision, Edit::Lock { locked: true }, None).unwrap();
         assert_eq!((locked.undo, locked.layout.locked), (recorded, true));
@@ -709,7 +718,7 @@ mod tests {
             Err(StoreError::NothingToUndo)
         ));
 
-        let added = add(&store, rebound.layout.revision, "two", Place::Grid { group: None, x: 1, y: 0 });
+        let added = add(&store, rebound.layout.revision, "two", Place::Grid { workspace: 1, group: None, x: 1, y: 0 });
         let merged = store
             .replace_layout(added.revision, |layout| Ok(layout.clone()))
             .unwrap();
@@ -724,13 +733,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().into());
         store.edit(0, Edit::CreateGroup {
+            workspace: 1,
             title: "Work".into(),
             rect: Rect { x: 0, y: 0, w: 2, h: 2 },
         }, None).unwrap();
         let placed = store.edit(1, Edit::Add {
             selection: 0,
             title: "Inside".into(),
-            place: Place::Grid { group: Some(1), x: 0, y: 0 },
+            place: Place::Grid { workspace: 1, group: Some(1), x: 0, y: 0 },
             duplicate: false,
         }, Some(file("inside"))).unwrap().layout;
         // What 0.30.7 wrote down: no group had a display mode.
@@ -763,10 +773,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().into());
         store.edit(0, Edit::CreateGroup {
+            workspace: 1,
             title: "Work".into(),
             rect: Rect { x: 4, y: 0, w: 2, h: 2 },
         }, None).unwrap();
-        let placed = add(&store, 1, "one", Place::Grid { group: None, x: 0, y: 0 });
+        let placed = add(&store, 1, "one", Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
         store.record_launch(2);
         store.record_launch(2);
         let usage = store.set_sort_mode(1, SortMode::Frequent).unwrap();
@@ -786,5 +797,36 @@ mod tests {
         assert!(names.contains(&"usage.json".to_owned()), "{names:?}");
         let state = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
         assert!(!state.contains("hit_count") && !state.contains("sort_mode"));
+    }
+
+    #[test]
+    fn active_workspace_persists_locally_and_pins_into_active_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        let created = store
+            .edit(0, Edit::CreateWorkspace { title: "Work".into() }, None)
+            .unwrap();
+        let ws2 = created.focus.unwrap();
+        let rev_before = created.layout.revision;
+
+        store.set_active_workspace(ws2).unwrap();
+        let snap = store.snapshot();
+        assert_eq!(snap.usage.active_workspace, Some(ws2));
+        assert_eq!(snap.layout.as_ref().unwrap().revision, rev_before);
+
+        // Pinning lands in the active workspace and deduplicates within it only.
+        let outcome = store
+            .pin_default(Rect { x: 0, y: 0, w: 6, h: 4 }, "Doc".into(), file("doc"))
+            .unwrap();
+        match outcome {
+            PinOutcome::Added { place: Place::Grid { workspace, .. }, .. } => assert_eq!(workspace, ws2),
+            _ => panic!("expected added in active workspace"),
+        }
+        // Switching back to workspace 1 allows pinning the same target there.
+        store.set_active_workspace(1).unwrap();
+        let outcome2 = store
+            .pin_default(Rect { x: 0, y: 0, w: 6, h: 4 }, "Doc".into(), file("doc"))
+            .unwrap();
+        assert!(matches!(outcome2, PinOutcome::Added { place: Place::Grid { workspace: 1, .. }, .. }));
     }
 }

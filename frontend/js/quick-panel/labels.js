@@ -11,6 +11,7 @@ export function placeLabel(layout, place) {
 const UNDO = {
     add: "undoAdd", drop: "undoDrop", remove: "undoRemove", dissolve: "undoDissolve",
     move: "undoMove", resize: "undoResize", rename: "undoRename", group: "undoGroup",
+    folder: "undoFolder", mode: "undoMode", workspace: "undoWorkspace",
     create_folder: "undoFolder", set_group_mode: "undoMode",
 };
 

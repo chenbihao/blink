@@ -12,10 +12,12 @@ pub use folder::DisplayMode;
 pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
 pub use undo::{Undo, UndoInfo, UndoKind};
 
-/// Version 4 gave groups a display mode: an area, or a folder holding a list.
-pub const SCHEMA_VERSION: u32 = 4;
+/// Version 5 added named workspaces with independent grids sharing one Dock.
+pub const SCHEMA_VERSION: u32 = 5;
 pub const OPEN_CAPABILITY: &str = "open_quick_panel";
 pub const CHORD_ID: &str = "quick_panel";
+pub const MAX_WORKSPACES: usize = 16;
+const DEFAULT_WORKSPACE_TITLE: &str = "默认";
 const MAX_COLUMNS: u32 = 128;
 const MAX_ROWS: u32 = 512;
 const MAX_REVISION: u64 = (1 << 53) - 1;
@@ -71,8 +73,23 @@ impl Span {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Place {
     /// Inside a folder `x` is the member's position in its list and `y` is 0.
-    Grid { group: Option<u32>, x: u32, y: u32 },
+    Grid {
+        /// Owning workspace. Zero in legacy JSON migrates to the default workspace.
+        #[serde(default)]
+        workspace: u32,
+        group: Option<u32>,
+        x: u32,
+        y: u32,
+    },
     Dock { index: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Workspace {
+    pub id: u32,
+    pub title: String,
+    pub columns: u32,
+    pub rows: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,11 +103,18 @@ pub struct Card {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Group {
     pub id: u32,
+    /// Owning workspace. Zero in legacy JSON migrates to the default workspace.
+    #[serde(default)]
+    pub workspace: u32,
     pub title: String,
     pub rect: Rect,
     /// Groups saved before folders existed are expanded areas.
     #[serde(default)]
     pub display_mode: DisplayMode,
+}
+
+fn default_next_workspace_id() -> u32 {
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,12 +124,16 @@ pub struct Layout {
     pub locked: bool,
     pub columns: u32,
     pub rows: u32,
+    #[serde(default)]
+    pub workspaces: Vec<Workspace>,
     pub groups: Vec<Group>,
     pub cards: Vec<Card>,
     pub bindings: HashMap<u32, Target>,
     #[serde(default, skip_serializing_if = "sync::LocalSync::is_empty")]
     pub sync: sync::LocalSync,
     next_id: u32,
+    #[serde(default = "default_next_workspace_id")]
+    next_workspace_id: u32,
 }
 
 impl Default for Layout {
@@ -116,11 +144,18 @@ impl Default for Layout {
             locked: false,
             columns: 12,
             rows: 6,
+            workspaces: vec![Workspace {
+                id: 1,
+                title: DEFAULT_WORKSPACE_TITLE.to_owned(),
+                columns: 12,
+                rows: 6,
+            }],
             groups: Vec::new(),
             cards: Vec::new(),
             bindings: HashMap::new(),
             sync: sync::LocalSync::default(),
             next_id: 1,
+            next_workspace_id: 2,
         }
     }
 }
@@ -182,6 +217,8 @@ pub enum Edit {
         id: u32,
     },
     CreateGroup {
+        #[serde(default)]
+        workspace: u32,
         title: String,
         rect: Rect,
     },
@@ -191,6 +228,8 @@ pub enum Edit {
     },
     /// Gather existing cards into a new folder, in the given order.
     CreateFolder {
+        #[serde(default)]
+        workspace: u32,
         title: String,
         mode: DisplayMode,
         rect: Rect,
@@ -206,6 +245,29 @@ pub enum Edit {
         id: u32,
         placements: HashMap<u32, Place>,
     },
+    CreateWorkspace {
+        title: String,
+    },
+    RenameWorkspace {
+        id: u32,
+        title: String,
+    },
+    ReorderWorkspaces {
+        order: Vec<u32>,
+    },
+    RemoveWorkspace {
+        id: u32,
+        target: Option<u32>,
+    },
+    MoveGroupWorkspace {
+        id: u32,
+        workspace: u32,
+        rect: Option<Rect>,
+    },
+    MoveCardToWorkspace {
+        id: u32,
+        workspace: u32,
+    },
 }
 
 impl Layout {
@@ -214,18 +276,99 @@ impl Layout {
         self.next_id
     }
 
+    pub fn default_workspace_id(&self) -> u32 {
+        self.workspaces.first().map_or(1, |workspace| workspace.id)
+    }
+
+    pub fn workspace(&self, id: u32) -> Option<&Workspace> {
+        self.workspaces.iter().find(|workspace| workspace.id == id)
+    }
+
+    fn workspace_mut(&mut self, id: u32) -> Option<&mut Workspace> {
+        self.workspaces.iter_mut().find(|workspace| workspace.id == id)
+    }
+
+    pub fn resolve_workspace(&self, id: u32) -> Result<u32, LayoutError> {
+        if id == 0 {
+            return self
+                .workspaces
+                .first()
+                .map(|workspace| workspace.id)
+                .ok_or(LayoutError::Invalid);
+        }
+        self.workspace(id)
+            .map(|workspace| workspace.id)
+            .ok_or(LayoutError::Invalid)
+    }
+
+    pub fn card_workspace(&self, id: u32) -> Option<u32> {
+        self.cards.iter().find(|card| card.id == id).and_then(|card| match card.place {
+            Place::Grid { workspace, .. } => Some(workspace),
+            Place::Dock { .. } => None,
+        })
+    }
+
+    /// Upgrade a schema v1..=v4 layout in place to v5 with a default workspace.
+    pub fn migrate(&mut self) -> Result<(), LayoutError> {
+        if matches!(self.schema_version, 1..=4) {
+            let ws_id = if let Some(first) = self.workspaces.first() {
+                first.id
+            } else {
+                self.workspaces.push(Workspace {
+                    id: 1,
+                    title: DEFAULT_WORKSPACE_TITLE.to_owned(),
+                    columns: self.columns.clamp(12, MAX_COLUMNS),
+                    rows: self.rows.clamp(6, MAX_ROWS),
+                });
+                self.next_workspace_id = self.next_workspace_id.max(2);
+                1
+            };
+            for group in &mut self.groups {
+                if group.workspace == 0 {
+                    group.workspace = ws_id;
+                }
+            }
+            for card in &mut self.cards {
+                if let Place::Grid { workspace, .. } = &mut card.place
+                    && *workspace == 0
+                {
+                    *workspace = ws_id;
+                }
+            }
+            self.schema_version = SCHEMA_VERSION;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), LayoutError> {
         if self.schema_version != SCHEMA_VERSION
             || self.revision > MAX_REVISION
             || !(12..=MAX_COLUMNS).contains(&self.columns)
             || !(6..=MAX_ROWS).contains(&self.rows)
+            || self.workspaces.is_empty()
+            || self.workspaces.len() > MAX_WORKSPACES
             || self.next_id == 0
-            || !self.sync.valid(self.next_id)
+            || self.next_workspace_id == 0
+            || !self.sync.valid(self.next_id, self.next_workspace_id)
             || self.bindings.len() > self.cards.len()
         {
             return Err(LayoutError::Invalid);
         }
         let valid_id = |id| id > 0 && id < self.next_id;
+        let valid_ws_id = |id| id > 0 && id < self.next_workspace_id;
+        let mut ws_ids = std::collections::HashSet::new();
+        let mut workspace_bounds = HashMap::new();
+        for workspace in &self.workspaces {
+            if !valid_ws_id(workspace.id)
+                || !ws_ids.insert(workspace.id)
+                || !valid_title(&workspace.title)
+                || !(12..=MAX_COLUMNS).contains(&workspace.columns)
+                || !(6..=MAX_ROWS).contains(&workspace.rows)
+            {
+                return Err(LayoutError::Invalid);
+            }
+            workspace_bounds.insert(workspace.id, (workspace.columns, workspace.rows));
+        }
         let mut ids = std::collections::HashSet::new();
         let mut groups = HashMap::new();
         let mut cells = std::collections::HashSet::new();
@@ -233,6 +376,9 @@ impl Layout {
         // Positions taken in each folder. They have to add up to a dense list.
         let mut positions: HashMap<u32, Vec<u32>> = HashMap::new();
         for group in &self.groups {
+            let Some(&(ws_w, ws_h)) = workspace_bounds.get(&group.workspace) else {
+                return Err(LayoutError::Invalid);
+            };
             let rect = group.rect;
             // A folder is exactly as large as its mode. An area needs a
             // heading row and at least one row below it.
@@ -244,12 +390,12 @@ impl Layout {
                 || !ids.insert(group.id)
                 || !valid_title(&group.title)
                 || !shaped
-                || !rect.fits(self.columns, self.rows)
+                || !rect.fits(ws_w, ws_h)
             {
                 return Err(LayoutError::Invalid);
             }
-            groups.insert(group.id, (rect, group.display_mode));
-            occupy(&mut cells, None, rect)?;
+            groups.insert(group.id, (group.workspace, rect, group.display_mode));
+            occupy(&mut cells, group.workspace, None, rect)?;
         }
         for card in &self.cards {
             if !valid_id(card.id)
@@ -266,10 +412,22 @@ impl Layout {
             match card.place {
                 Place::Dock { index } if dock.insert(index) => {}
                 Place::Dock { .. } => return Err(LayoutError::NoSpace),
-                Place::Grid { group, x, y } => {
+                Place::Grid {
+                    workspace,
+                    group,
+                    x,
+                    y,
+                } => {
+                    let Some(&(ws_w, ws_h)) = workspace_bounds.get(&workspace) else {
+                        return Err(LayoutError::Invalid);
+                    };
                     let (w, h) = match group {
                         Some(id) => {
-                            let (rect, mode) = groups.get(&id).ok_or(LayoutError::NoSpace)?;
+                            let (group_ws, rect, mode) =
+                                groups.get(&id).ok_or(LayoutError::NoSpace)?;
+                            if *group_ws != workspace {
+                                return Err(LayoutError::Invalid);
+                            }
                             if mode.folded() {
                                 if y != 0 {
                                     return Err(LayoutError::Invalid);
@@ -279,13 +437,13 @@ impl Layout {
                             }
                             (rect.w, rect.h - 1)
                         }
-                        None => (self.columns, self.rows),
+                        None => (ws_w, ws_h),
                     };
                     let rect = card.span.rect(x, y);
                     if !rect.fits(w, h) {
                         return Err(LayoutError::NoSpace);
                     }
-                    occupy(&mut cells, group, rect)?;
+                    occupy(&mut cells, workspace, group, rect)?;
                 }
             }
         }
@@ -299,7 +457,7 @@ impl Layout {
         // A folder exists to hold something.
         if groups
             .iter()
-            .any(|(id, (_, mode))| mode.folded() && !positions.contains_key(id))
+            .any(|(id, (_, _, mode))| mode.folded() && !positions.contains_key(id))
         {
             return Err(LayoutError::Invalid);
         }
@@ -337,7 +495,9 @@ impl Layout {
         next.revision = self.revision;
         next.locked = self.locked;
         next.next_id = self.next_id;
+        next.next_workspace_id = self.next_workspace_id;
         next.sync.ids.extend(self.sync.ids.clone());
+        next.sync.workspace_ids.extend(self.sync.workspace_ids.clone());
         next.sync.stamp = self.sync.stamp.clone();
         next.finish_edit()?;
         Ok((next, focus))
@@ -430,10 +590,16 @@ impl Layout {
                 next.bindings.remove(&id);
                 None
             }
-            Edit::CreateGroup { title, rect } => {
+            Edit::CreateGroup {
+                workspace,
+                title,
+                rect,
+            } => {
+                let workspace = next.resolve_workspace(workspace)?;
                 let id = next.allocate()?;
                 next.groups.push(Group {
                     id,
+                    workspace,
                     title,
                     rect,
                     display_mode: DisplayMode::Expanded,
@@ -449,6 +615,7 @@ impl Layout {
                 Some(id)
             }
             Edit::CreateFolder {
+                workspace,
                 title,
                 mode,
                 rect,
@@ -457,6 +624,7 @@ impl Layout {
                 if !mode.folded() || members.is_empty() {
                     return Err(LayoutError::Invalid);
                 }
+                let workspace = next.resolve_workspace(workspace)?;
                 let unique: std::collections::HashSet<_> = members.iter().collect();
                 if unique.len() != members.len() {
                     return Err(LayoutError::Invalid);
@@ -464,6 +632,7 @@ impl Layout {
                 let id = next.allocate()?;
                 next.groups.push(Group {
                     id,
+                    workspace,
                     title,
                     rect,
                     display_mode: mode,
@@ -472,6 +641,7 @@ impl Layout {
                     next.move_card(
                         member,
                         Place::Grid {
+                            workspace,
                             group: Some(id),
                             x: x as u32,
                             y: 0,
@@ -520,15 +690,27 @@ impl Layout {
                     .iter()
                     .position(|g| g.id == id)
                     .ok_or(LayoutError::Invalid)?;
-                next.groups.remove(index);
+                let group_ws = next.groups.remove(index).workspace;
                 let mut updated = 0;
                 for card in &mut next.cards {
                     if matches!(card.place, Place::Grid { group: Some(group), .. } if group == id) {
                         let place = *placements.get(&card.id).ok_or(LayoutError::Invalid)?;
-                        if !matches!(place, Place::Grid { group: None, .. }) {
+                        let Place::Grid {
+                            workspace,
+                            group: None,
+                            x,
+                            y,
+                        } = place
+                        else {
                             return Err(LayoutError::Invalid);
-                        }
-                        card.place = place;
+                        };
+                        let target_ws = if workspace == 0 { group_ws } else { workspace };
+                        card.place = Place::Grid {
+                            workspace: target_ws,
+                            group: None,
+                            x,
+                            y,
+                        };
                         updated += 1;
                     }
                 }
@@ -537,9 +719,174 @@ impl Layout {
                 }
                 None
             }
+            Edit::CreateWorkspace { title } => {
+                if next.workspaces.len() >= MAX_WORKSPACES {
+                    return Err(LayoutError::NoSpace);
+                }
+                let id = next.allocate_workspace()?;
+                next.workspaces.push(Workspace {
+                    id,
+                    title,
+                    columns: 12,
+                    rows: 6,
+                });
+                Some(id)
+            }
+            Edit::RenameWorkspace { id, title } => {
+                next.workspace_mut(id).ok_or(LayoutError::Invalid)?.title = title;
+                Some(id)
+            }
+            Edit::ReorderWorkspaces { order } => {
+                if order.len() != next.workspaces.len() {
+                    return Err(LayoutError::Invalid);
+                }
+                let mut reordered = Vec::with_capacity(order.len());
+                let mut seen = std::collections::HashSet::with_capacity(order.len());
+                for id in order {
+                    if !seen.insert(id) {
+                        return Err(LayoutError::Invalid);
+                    }
+                    let ws = next
+                        .workspace(id)
+                        .cloned()
+                        .ok_or(LayoutError::Invalid)?;
+                    reordered.push(ws);
+                }
+                next.workspaces = reordered;
+                None
+            }
+            Edit::RemoveWorkspace { id, target } => {
+                if next.workspaces.len() <= 1 || next.workspace(id).is_none() {
+                    return Err(LayoutError::Invalid);
+                }
+                if let Some(dest) = target {
+                    if dest == id || next.workspace(dest).is_none() {
+                        return Err(LayoutError::Invalid);
+                    }
+                    next.move_workspace_contents(id, dest)?;
+                } else {
+                    let removed_cards: Vec<u32> = next
+                        .cards
+                        .iter()
+                        .filter_map(|card| match card.place {
+                            Place::Grid { workspace, .. } if workspace == id => Some(card.id),
+                            _ => None,
+                        })
+                        .collect();
+                    next.groups.retain(|group| group.workspace != id);
+                    next.cards.retain(|card| !removed_cards.contains(&card.id));
+                    for card_id in removed_cards {
+                        next.archive_synced_binding(card_id);
+                        next.bindings.remove(&card_id);
+                    }
+                }
+                next.workspaces.retain(|workspace| workspace.id != id);
+                None
+            }
+            Edit::MoveGroupWorkspace {
+                id,
+                workspace,
+                rect,
+            } => {
+                let target_ws = next.resolve_workspace(workspace)?;
+                let group_rect = next
+                    .groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .ok_or(LayoutError::Invalid)?
+                    .rect;
+                let dest_rect = match rect {
+                    Some(rect) => rect,
+                    None => next.find_free_rect(target_ws, group_rect.w, group_rect.h)?,
+                };
+                let group = next
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.id == id)
+                    .ok_or(LayoutError::Invalid)?;
+                group.workspace = target_ws;
+                group.rect = dest_rect;
+                for card in &mut next.cards {
+                    if let Place::Grid {
+                        workspace: card_ws,
+                        group: Some(owner),
+                        ..
+                    } = &mut card.place
+                        && *owner == id
+                    {
+                        *card_ws = target_ws;
+                    }
+                }
+                Some(id)
+            }
+            Edit::MoveCardToWorkspace { id, workspace } => {
+                let target_ws = next.resolve_workspace(workspace)?;
+                let span = next.card_mut(id)?.span;
+                let dest = next.find_free_rect(target_ws, span.w, span.h)?;
+                next.move_card(
+                    id,
+                    Place::Grid {
+                        workspace: target_ws,
+                        group: None,
+                        x: dest.x,
+                        y: dest.y,
+                    },
+                )?;
+                Some(id)
+            }
         };
         next.finish_edit()?;
         Ok((next, focus))
+    }
+
+    fn normalize_place(&self, place: Place) -> Result<Place, LayoutError> {
+        match place {
+            Place::Dock { .. } => Ok(place),
+            Place::Grid {
+                workspace,
+                group,
+                x,
+                y,
+            } => {
+                let workspace = match group {
+                    Some(group_id) => {
+                        let group_ws = self.group(group_id).ok_or(LayoutError::NoSpace)?.workspace;
+                        if workspace != 0 && workspace != group_ws {
+                            return Err(LayoutError::Invalid);
+                        }
+                        group_ws
+                    }
+                    None => self.resolve_workspace(workspace)?,
+                };
+                Ok(Place::Grid {
+                    workspace,
+                    group,
+                    x,
+                    y,
+                })
+            }
+        }
+    }
+
+    pub fn find_duplicate_in_workspace(&self, workspace: u32, target: &Target) -> Option<u32> {
+        self.cards.iter().find_map(|card| match card.place {
+            Place::Grid { workspace: ws, .. }
+                if ws == workspace && self.bindings.get(&card.id) == Some(target) =>
+            {
+                Some(card.id)
+            }
+            _ => None,
+        })
+    }
+
+    fn find_duplicate_for_place(&self, place: Place, target: &Target) -> Option<u32> {
+        match place {
+            Place::Grid { workspace, .. } => self.find_duplicate_in_workspace(workspace, target),
+            Place::Dock { .. } => self.cards.iter().find_map(|card| match card.place {
+                Place::Dock { .. } if self.bindings.get(&card.id) == Some(target) => Some(card.id),
+                _ => None,
+            }),
+        }
     }
 
     fn add_card(
@@ -549,7 +896,8 @@ impl Layout {
         place: Place,
         duplicate: bool,
     ) -> Result<u32, LayoutError> {
-        if !duplicate && self.bindings.values().any(|existing| existing == &target) {
+        let place = self.normalize_place(place)?;
+        if !duplicate && self.find_duplicate_for_place(place, &target).is_some() {
             return Err(LayoutError::Duplicate);
         }
         let id = self.allocate()?;
@@ -573,22 +921,140 @@ impl Layout {
     fn include_occupied_cells(&mut self) {
         // Resizing the viewport does not edit the layout. A committed placement can
         // extend the scrollable canvas, preserving its coordinates in smaller windows.
-        let group_rects = self.groups.iter().map(|group| group.rect);
-        let card_rects = self.cards.iter().filter_map(|card| match card.place {
-            Place::Grid { group: None, x, y } => Some(card.span.rect(x, y)),
-            _ => None,
-        });
-        for rect in group_rects.chain(card_rects) {
-            self.columns = self
-                .columns
-                .max(rect.x.saturating_add(rect.w).min(MAX_COLUMNS));
-            self.rows = self.rows.max(rect.y.saturating_add(rect.h).min(MAX_ROWS));
+        for workspace in &mut self.workspaces {
+            let group_rects = self
+                .groups
+                .iter()
+                .filter(|group| group.workspace == workspace.id)
+                .map(|group| group.rect);
+            let card_rects = self.cards.iter().filter_map(|card| match card.place {
+                Place::Grid {
+                    workspace: ws,
+                    group: None,
+                    x,
+                    y,
+                } if ws == workspace.id => Some(card.span.rect(x, y)),
+                _ => None,
+            });
+            for rect in group_rects.chain(card_rects) {
+                workspace.columns = workspace
+                    .columns
+                    .max(rect.x.saturating_add(rect.w).min(MAX_COLUMNS));
+                workspace.rows = workspace
+                    .rows
+                    .max(rect.y.saturating_add(rect.h).min(MAX_ROWS));
+            }
         }
+        if let Some(first) = self.workspaces.first() {
+            self.columns = first.columns;
+            self.rows = first.rows;
+        }
+    }
+
+    fn find_free_rect(&self, workspace: u32, w: u32, h: u32) -> Result<Rect, LayoutError> {
+        let ws = self.workspace(workspace).ok_or(LayoutError::Invalid)?;
+        if w == 0 || h == 0 || w > ws.columns || h > MAX_ROWS {
+            return Err(LayoutError::NoSpace);
+        }
+        let mut occupied = std::collections::HashSet::new();
+        for group in self.groups.iter().filter(|g| g.workspace == workspace) {
+            for dy in group.rect.y..group.rect.y + group.rect.h {
+                for dx in group.rect.x..group.rect.x + group.rect.w {
+                    occupied.insert((dx, dy));
+                }
+            }
+        }
+        for card in &self.cards {
+            if let Place::Grid {
+                workspace: card_ws,
+                group: None,
+                x,
+                y,
+            } = card.place
+                && card_ws == workspace
+            {
+                let rect = card.span.rect(x, y);
+                for dy in rect.y..rect.y + rect.h {
+                    for dx in rect.x..rect.x + rect.w {
+                        occupied.insert((dx, dy));
+                    }
+                }
+            }
+        }
+        let max_x = ws.columns - w;
+        let max_y = MAX_ROWS - h;
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                let clear = (y..y + h)
+                    .all(|dy| (x..x + w).all(|dx| !occupied.contains(&(dx, dy))));
+                if clear {
+                    return Ok(Rect { x, y, w, h });
+                }
+            }
+        }
+        Err(LayoutError::NoSpace)
+    }
+
+    fn move_workspace_contents(&mut self, from: u32, dest: u32) -> Result<(), LayoutError> {
+        let group_ids: Vec<(u32, u32, u32)> = self
+            .groups
+            .iter()
+            .filter(|g| g.workspace == from)
+            .map(|g| (g.id, g.rect.w, g.rect.h))
+            .collect();
+        for (group_id, w, h) in group_ids {
+            let rect = self.find_free_rect(dest, w, h)?;
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
+                group.workspace = dest;
+                group.rect = rect;
+            }
+            for card in &mut self.cards {
+                if let Place::Grid {
+                    workspace,
+                    group: Some(owner),
+                    ..
+                } = &mut card.place
+                    && *owner == group_id
+                {
+                    *workspace = dest;
+                }
+            }
+        }
+        let loose_cards: Vec<(u32, Span)> = self
+            .cards
+            .iter()
+            .filter_map(|card| match card.place {
+                Place::Grid {
+                    workspace,
+                    group: None,
+                    ..
+                } if workspace == from => Some((card.id, card.span)),
+                _ => None,
+            })
+            .collect();
+        for (card_id, span) in loose_cards {
+            let rect = self.find_free_rect(dest, span.w, span.h)?;
+            if let Some(card) = self.cards.iter_mut().find(|c| c.id == card_id) {
+                card.place = Place::Grid {
+                    workspace: dest,
+                    group: None,
+                    x: rect.x,
+                    y: rect.y,
+                };
+            }
+        }
+        Ok(())
     }
 
     fn allocate(&mut self) -> Result<u32, LayoutError> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(LayoutError::Invalid)?;
+        Ok(id)
+    }
+
+    fn allocate_workspace(&mut self) -> Result<u32, LayoutError> {
+        let id = self.next_workspace_id;
+        self.next_workspace_id = id.checked_add(1).ok_or(LayoutError::Invalid)?;
         Ok(id)
     }
 
@@ -624,6 +1090,7 @@ impl Layout {
                 Ok(place)
             }
             Place::Grid {
+                workspace,
                 group: Some(group),
                 x,
                 y,
@@ -639,6 +1106,7 @@ impl Layout {
                 order.insert(at, id);
                 self.write_order(group, &order);
                 Ok(Place::Grid {
+                    workspace,
                     group: Some(group),
                     x,
                     y: 0,
@@ -660,14 +1128,8 @@ impl Layout {
         }
     }
 
-    fn move_card(&mut self, id: u32, mut place: Place) -> Result<(), LayoutError> {
-        if let Place::Grid {
-            group: Some(group), ..
-        } = place
-            && self.group(group).is_none()
-        {
-            return Err(LayoutError::NoSpace);
-        }
+    fn move_card(&mut self, id: u32, place: Place) -> Result<(), LayoutError> {
+        let mut place = self.normalize_place(place)?;
         let index = self
             .cards
             .iter()
@@ -681,14 +1143,19 @@ impl Layout {
             Place::Grid { group, .. } => !self.is_folded(group),
             Place::Dock { .. } => false,
         };
-        if let Place::Grid { group, x, y } = place
+        if let Place::Grid {
+            workspace,
+            group,
+            x,
+            y,
+        } = place
             && cell
             && matches!(before, Place::Grid { .. })
             && card.span.rect(x, y).fits(MAX_COLUMNS, MAX_ROWS)
         {
             let mut collisions = self.cards.iter_mut().filter(|other| {
-                matches!(other.place, Place::Grid { group: g, x: ox, y: oy }
-                    if g == group && other.span.rect(ox, oy).overlaps(card.span.rect(x, y)))
+                matches!(other.place, Place::Grid { workspace: ows, group: g, x: ox, y: oy }
+                    if ows == workspace && g == group && other.span.rect(ox, oy).overlaps(card.span.rect(x, y)))
             });
             if let Some(other) = collisions.next()
                 && other.span == card.span
@@ -729,13 +1196,14 @@ fn valid_title(title: &str) -> bool {
 }
 
 fn occupy(
-    cells: &mut std::collections::HashSet<(Option<u32>, u32, u32)>,
+    cells: &mut std::collections::HashSet<(u32, Option<u32>, u32, u32)>,
+    workspace: u32,
     group: Option<u32>,
     rect: Rect,
 ) -> Result<(), LayoutError> {
     for y in rect.y..rect.y + rect.h {
         for x in rect.x..rect.x + rect.w {
-            if !cells.insert((group, x, y)) {
+            if !cells.insert((workspace, group, x, y)) {
                 return Err(LayoutError::NoSpace);
             }
         }

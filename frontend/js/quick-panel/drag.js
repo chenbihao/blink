@@ -11,9 +11,10 @@ import {tr} from "./strings.js";
 // middle for a moment makes a folder. The middle is what keeps a quick swap
 // from becoming one.
 const DWELL = 300;
+const WORKSPACE_DWELL = 400;
 const ZONE = 0.5;
 
-const samePlace = (a, b) => ["kind", "group", "x", "y", "index"].every(key => a[key] === b[key]);
+const samePlace = (a, b) => ["kind", "workspace", "group", "x", "y", "index"].every(key => a[key] === b[key]);
 
 function gridAt(x, y) {
     const area = view.workspace.getBoundingClientRect();
@@ -62,7 +63,7 @@ export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}, card = null) {
     return areaPlace(group, col, row, y - view.grid.getBoundingClientRect().top, offset);
 }
 
-export function attachDrag({state, commit, busy, feedback}) {
+export function attachDrag({state, commit, busy, feedback, switchWorkspace = () => false}) {
     let drag;
     let suppressClick = false;
     let frame = 0;
@@ -70,11 +71,28 @@ export function attachDrag({state, commit, busy, feedback}) {
     // Dock overflow can rebuild its slots while the pointer is down.
     const capture = document.body;
 
+    function clearWorkspaceDrop() {
+        clearTimeout(drag?.wsDwell?.timer);
+        if (drag) drag.wsDwell = null;
+        for (const tab of document.querySelectorAll(".qp-workspace-tab[data-drop-target]")) {
+            tab.removeAttribute("data-drop-target");
+        }
+    }
+
     function start(event) {
         if (event.button !== 0) return;
         suppressClick = false;
         const {layout, epoch, recovery, usage} = state();
         if (!layout || layout.locked || recovery || busy()) return;
+        const wsTab = event.target.closest(".qp-workspace-tab");
+        if (wsTab && (layout.workspaces?.length ?? 0) > 1) {
+            drag = {
+                wsTab: Number(wsTab.dataset.workspaceId),
+                epoch, layout, pointer: event.pointerId,
+                startX: event.clientX, startY: event.clientY, active: false,
+            };
+            return;
+        }
         const grip = event.target.closest("[data-resize-group]");
         const object = event.target.closest("[data-object]");
         // A folder's empty cells and its "more" cell drag the folder, as its name does.
@@ -160,6 +178,63 @@ export function attachDrag({state, commit, busy, feedback}) {
         if (!drag?.active) return;
         drag.edit = null;
         drag.still = false;
+        if (drag.wsTab != null) {
+            clearWorkspaceDrop();
+            const over = document.elementFromPoint(drag.x, drag.y)?.closest(".qp-workspace-tab");
+            const overId = over ? Number(over.dataset.workspaceId) : null;
+            if (!over || overId === drag.wsTab) {
+                drag.still = true;
+                return;
+            }
+            over.setAttribute("data-drop-target", "");
+            const ids = (drag.layout.workspaces ?? []).map(ws => ws.id);
+            const from = ids.indexOf(drag.wsTab);
+            const to = ids.indexOf(overId);
+            if (from >= 0 && to >= 0 && from !== to) {
+                const next = ids.filter(id => id !== drag.wsTab);
+                const rect = over.getBoundingClientRect();
+                const insertAt = next.indexOf(overId) + (drag.x > rect.left + rect.width / 2 ? 1 : 0);
+                next.splice(insertAt, 0, drag.wsTab);
+                if (next.some((id, index) => id !== ids[index])) {
+                    drag.edit = {kind: "reorder_workspaces", order: next};
+                } else {
+                    drag.still = true;
+                }
+            }
+            return;
+        }
+        // Dropping or dwelling on another workspace tab moves across workspaces.
+        const wsTab = !drag.resize && !drag.home
+            ? document.elementFromPoint(drag.x, drag.y)?.closest(".qp-workspace-tab") : null;
+        const wsTargetId = wsTab ? Number(wsTab.dataset.workspaceId) : null;
+        if (wsTab && wsTargetId && wsTargetId !== drag.layout.activeWorkspaceId) {
+            clearDwell();
+            view.clearPreview();
+            for (const tab of document.querySelectorAll(".qp-workspace-tab[data-drop-target]")) {
+                if (tab !== wsTab) tab.removeAttribute("data-drop-target");
+            }
+            wsTab.setAttribute("data-drop-target", "");
+            if (drag.card) {
+                drag.edit = {kind: "move_card_to_workspace", id: drag.card.id, workspace: wsTargetId};
+            } else if (drag.group) {
+                drag.edit = {kind: "move_group_workspace", id: drag.group.id, workspace: wsTargetId, rect: null};
+            }
+            if (drag.wsDwell?.target !== wsTargetId) {
+                clearTimeout(drag.wsDwell?.timer);
+                const wsDwell = {target: wsTargetId, timer: 0};
+                wsDwell.timer = setTimeout(() => {
+                    if (drag?.wsDwell !== wsDwell) return;
+                    if (switchWorkspace(wsTargetId)) {
+                        drag.layout = state().layout;
+                        clearWorkspaceDrop();
+                        preview();
+                    }
+                }, WORKSPACE_DWELL);
+                drag.wsDwell = wsDwell;
+            }
+            return;
+        }
+        clearWorkspaceDrop();
         const target = destination(drag.x, drag.y);
         if (!target) {
             clearDwell();
@@ -175,7 +250,12 @@ export function attachDrag({state, commit, busy, feedback}) {
             const shown = group.display_mode === "expanded" ? view.groupFrame(target.rect) : target.rect;
             const drawable = {...shown, w: Math.max(1, shown.w), h: Math.max(1, shown.h)};
             view.showRects([drawable], valid);
-            if (valid) drag.edit = {kind: "set_group_rect", id: group.id, rect: target.rect};
+            if (valid) {
+                const crossWs = layout.activeWorkspaceId && group.workspace && group.workspace !== layout.activeWorkspaceId;
+                drag.edit = crossWs
+                    ? {kind: "move_group_workspace", id: group.id, workspace: layout.activeWorkspaceId, rect: target.rect}
+                    : {kind: "set_group_rect", id: group.id, rect: target.rect};
+            }
             return;
         }
         if (target.tile) {
@@ -237,6 +317,7 @@ export function attachDrag({state, commit, busy, feedback}) {
 
     function cancel() {
         const item = drag;
+        clearWorkspaceDrop();
         drag = null;
         cancelAnimationFrame(frame);
         if (!item?.active) return false;
