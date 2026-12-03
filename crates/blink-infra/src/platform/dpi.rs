@@ -53,3 +53,37 @@ pub fn logical_to_physical(logical: f64, dpi: u32) -> i32 {
 pub fn physical_to_logical(physical: f64, dpi: u32) -> f64 {
     physical / scale_factor(dpi)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_factor_covers_common_windows_presets_and_floor_guard() {
+        assert_eq!(scale_factor(0), 1.0);
+        assert_eq!(scale_factor(72), 1.0);
+        assert_eq!(scale_factor(96), 1.0);
+        assert_eq!(scale_factor(120), 1.25);
+        assert_eq!(scale_factor(144), 1.5);
+        assert_eq!(scale_factor(168), 1.75);
+        assert_eq!(scale_factor(192), 2.0);
+    }
+
+    #[test]
+    fn logical_and_physical_round_trip_across_mixed_dpi() {
+        for (dpi, expected_phys) in [
+            (96, 864),
+            (120, 1080),
+            (144, 1296),
+            (168, 1512),
+            (192, 1728),
+        ] {
+            let phys = logical_to_physical(864.0, dpi);
+            assert_eq!(phys, expected_phys, "dpi={dpi}");
+            let back = physical_to_logical(f64::from(phys), dpi);
+            assert!((back - 864.0).abs() < 1e-9, "dpi={dpi} back={back}");
+        }
+        // 负坐标同样按目标屏 DPI 正常换算
+        assert_eq!(logical_to_physical(-100.0, 144), -150);
+    }
+}

@@ -608,7 +608,7 @@ pub async fn quick_panel_reset_size(window: WebviewWindow, epoch: u64) -> Result
     on_ui(&window.app_handle().clone(), move |app| {
         let state = panel(app);
         if state.shown(epoch) {
-            state.positions.place(&window, None, true);
+            state.positions.reset_size(&window);
         }
         Ok(())
     })

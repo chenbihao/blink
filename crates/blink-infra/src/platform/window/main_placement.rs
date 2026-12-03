@@ -5,16 +5,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
-};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect, IsWindowVisible,
-    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    GA_ROOT, GetAncestor, GetForegroundWindow, IsWindowVisible,
 };
 
+use super::monitor_placement::{
+    self, AppliedGeometry, PhysicalRect, TargetMonitorPolicy,
+};
 use crate::event_names::EventNames;
 use crate::platform::caret::{self, ClipboardAnchor, ClipboardPopupSide};
 use crate::platform::dpi;
@@ -171,7 +170,7 @@ pub(super) fn prepare_clipboard(
     let width = dpi::logical_to_physical(width, target_dpi);
     let height = dpi::logical_to_physical(height, target_dpi);
     let (x, y) = launcher_popup_origin(&work, width, height, target_dpi);
-    apply_geometry(hwnd, x, y, width, height, target_dpi)?;
+    apply_geometry(hwnd, x, y, width, height, target_dpi, Some(work))?;
     tracing::debug!(x, y, width, height, "clipboard-mode: 首帧对齐普通主窗口");
     Ok(ClipboardPlacement {
         owner,
@@ -245,6 +244,7 @@ fn resize(
         placement.2,
         placement.3,
         placement.4,
+        Some(placement.5),
     )?;
     if request.clipboard && (applied.changed || first_ready) {
         tracing::debug!(
@@ -253,8 +253,8 @@ fn resize(
             source,
             x = applied.rect.left,
             y = applied.rect.top,
-            width = applied.rect.right - applied.rect.left,
-            height = applied.rect.bottom - applied.rect.top,
+            width = applied.rect.width(),
+            height = applied.rect.height(),
             changed = applied.changed,
             "clipboard-mode: 已提交窗口布局"
         );
@@ -273,7 +273,7 @@ fn placement_for_layout(
     hwnd: HWND,
     width: f64,
     height: f64,
-) -> Result<(i32, i32, i32, i32, u32), String> {
+) -> Result<(i32, i32, i32, i32, u32, RECT), String> {
     let current = window_rect(hwnd)?;
     if let Some(clipboard) = session.clipboard.as_mut() {
         if clipboard.side.is_none()
@@ -315,14 +315,14 @@ fn placement_for_layout(
         } else {
             launcher_popup_origin(&clipboard.work, w, h, clipboard.dpi)
         };
-        return Ok((x, y, w, h, clipboard.dpi));
+        return Ok((x, y, w, h, clipboard.dpi, clipboard.work));
     }
     let (work, current_dpi) =
         monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
     let w = dpi::logical_to_physical(width, current_dpi);
     let h = dpi::logical_to_physical(height, current_dpi);
     let (x, y) = clamp_origin(current.left, current.top, w, h, &work);
-    Ok((x, y, w, h, current_dpi))
+    Ok((x, y, w, h, current_dpi, work))
 }
 
 fn placement_source(session: &LayoutSession) -> &'static str {
@@ -388,20 +388,20 @@ pub fn spawn_main_window_caret_refine(
                 let result = placement_for_layout(
                     session,
                     hwnd,
-                    f64::from(rect.right - rect.left) * 96.0 / current_dpi,
-                    f64::from(rect.bottom - rect.top) * 96.0 / current_dpi,
+                    f64::from(rect.width()) * 96.0 / current_dpi,
+                    f64::from(rect.height()) * 96.0 / current_dpi,
                 );
                 let source = placement_source(session);
                 drop(state);
-                if let Ok((x, y, w, h, target_dpi)) = result {
-                    match apply_geometry(hwnd, x, y, w, h, target_dpi) {
+                if let Ok((x, y, w, h, target_dpi, target_work)) = result {
+                    match apply_geometry(hwnd, x, y, w, h, target_dpi, Some(target_work)) {
                         Ok(applied) => tracing::debug!(
                             revision,
                             source,
                             x = applied.rect.left,
                             y = applied.rect.top,
-                            width = applied.rect.right - applied.rect.left,
-                            height = applied.rect.bottom - applied.rect.top,
+                            width = applied.rect.width(),
+                            height = applied.rect.height(),
                             changed = applied.changed,
                             "clipboard-mode: 已提交光标校准布局"
                         ),
@@ -426,37 +426,20 @@ fn foreground_is_main(hwnd: HWND) -> bool {
     }
 }
 
-fn window_rect(hwnd: HWND) -> Result<RECT, String> {
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| e.to_string())?;
-    Ok(rect)
+fn window_rect(hwnd: HWND) -> Result<PhysicalRect, String> {
+    monitor_placement::window_rect(hwnd)
 }
 
 fn monitor_info(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<(RECT, u32), String> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe { GetMonitorInfoW(monitor, &mut info) }
-        .ok()
-        .map_err(|e| e.to_string())?;
-    Ok((info.rcWork, dpi::get_dpi_for_hmonitor(monitor).max(1)))
+    let snapshot = monitor_placement::monitor_snapshot(monitor)?;
+    Ok((snapshot.work_area.to_win32(), snapshot.dpi))
 }
 
 /// 普通主窗与剪贴板兜底共用选屏规则：鼠标所在屏，获取失败时主屏。
 pub(super) fn launcher_monitor(cursor: Option<(i32, i32)>) -> Result<(RECT, u32), String> {
-    let point = cursor.map(|(x, y)| POINT { x, y });
-    let monitor = unsafe {
-        MonitorFromPoint(
-            point.unwrap_or_default(),
-            if point.is_some() {
-                MONITOR_DEFAULTTONEAREST
-            } else {
-                MONITOR_DEFAULTTOPRIMARY
-            },
-        )
-    };
-    monitor_info(monitor)
+    let snapshot =
+        monitor_placement::resolve_target_monitor(TargetMonitorPolicy::CursorFirst, cursor)?;
+    Ok((snapshot.work_area.to_win32(), snapshot.dpi))
 }
 
 /// 搜索栏以普通 launcher 的基准高度定位，内容向下展开；只有越出工作区时
@@ -478,15 +461,7 @@ pub(super) fn launcher_popup_origin(
 }
 
 fn clamp_origin(x: i32, y: i32, width: i32, height: i32, work: &RECT) -> (i32, i32) {
-    (
-        x.clamp(work.left, (work.right - width).max(work.left)),
-        y.clamp(work.top, (work.bottom - height).max(work.top)),
-    )
-}
-
-struct AppliedGeometry {
-    rect: RECT,
-    changed: bool,
+    PhysicalRect::from_win32(*work).clamp_origin(x, y, width, height)
 }
 
 fn apply_geometry(
@@ -496,41 +471,17 @@ fn apply_geometry(
     width: i32,
     height: i32,
     target_dpi: u32,
+    target_work: Option<RECT>,
 ) -> Result<AppliedGeometry, String> {
-    let original = window_rect(hwnd)?;
-    let flags = SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0);
-    // 先完成跨屏 DPI 切换，再设置目标屏物理尺寸，避免旧屏缩放二次放大尺寸。
-    if dpi::get_dpi_for_hwnd(hwnd) != target_dpi {
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                x,
-                y,
-                0,
-                0,
-                SET_WINDOW_POS_FLAGS(flags.0 | SWP_NOSIZE.0),
-            )
-        }
-        .map_err(|e| e.to_string())?;
-    }
-    let rect = window_rect(hwnd)?;
-    let changed = (
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-    ) != (x, y, width, height);
-    if changed {
-        unsafe { SetWindowPos(hwnd, None, x, y, width, height, flags) }
-            .map_err(|e| e.to_string())?;
-    }
-    let rect = window_rect(hwnd)?;
-    Ok(AppliedGeometry {
-        changed: (original.left, original.top, original.right, original.bottom)
-            != (rect.left, rect.top, rect.right, rect.bottom),
-        rect,
-    })
+    monitor_placement::apply_window_geometry_for_dpi(
+        hwnd,
+        x,
+        y,
+        width,
+        height,
+        target_dpi,
+        target_work.map(PhysicalRect::from_win32),
+    )
 }
 
 #[cfg(test)]

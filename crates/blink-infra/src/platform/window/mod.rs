@@ -13,6 +13,17 @@ pub mod scroll_capture;
 mod main_placement;
 
 #[cfg(target_os = "windows")]
+mod monitor_placement;
+
+#[cfg(target_os = "windows")]
+pub use monitor_placement::{
+    AppliedGeometry, ForegroundWindowProbe, MonitorSnapshot, PhysicalRect, TargetMonitorPolicy,
+    apply_window_geometry_for_dpi, covers_virtual_desktop, is_minimized_sentinel_rect,
+    is_shell_window_class, is_usable_foreground_window, monitor_for_hwnd, monitor_for_point,
+    monitor_snapshot, primary_monitor_snapshot, resolve_target_monitor, window_rect,
+};
+
+#[cfg(target_os = "windows")]
 mod main_glass;
 
 #[cfg(target_os = "windows")]

@@ -272,7 +272,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    MonitorFromPoint,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::MARGINS;
@@ -1357,24 +1357,12 @@ fn launcher_position(_win: &WebviewWindow) -> Option<PhysicalPosition<i32>> {
 /// 与 `launcher_position` 同逻辑，但接受任意宽高（供便签窗口使用）。
 /// `launcher_position` 硬编码主窗口尺寸（BASE_W/BASE_H_LOGICAL），此函数通用化。
 fn compute_center_position(phys_w: i32, phys_h: i32) -> Option<(i32, i32)> {
-    unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        let hmon = if GetCursorPos(&mut pt).is_ok() {
-            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-        } else {
-            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
-        };
-
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let rc = mi.rcWork;
-            let cx = rc.left + (rc.right - rc.left) / 2;
-            let cy = rc.top + (rc.bottom - rc.top) / 2;
-            return Some((cx - phys_w / 2, cy - phys_h / 2));
-        }
-    }
-    None
+    super::monitor_placement::resolve_target_monitor(
+        super::monitor_placement::TargetMonitorPolicy::CursorFirst,
+        None,
+    )
+    .ok()
+    .map(|monitor| monitor.work_area.center_origin(phys_w, phys_h))
 }
 
 /// 便签标题栏高度（CSS 像素），与 `sticky.css` 中 `.sticky-titlebar { height: 32px }` 对齐。
@@ -1433,29 +1421,18 @@ pub fn clamp_to_work_area(win: &WebviewWindow) {
 /// `clamp_to_work_area` 的主线程实现：GetWindowRect 读位置尺寸（物理像素，
 /// 与 SetWindowPos 同坐标系）→ 工作区钳制 → SetWindowPos。
 unsafe fn clamp_hwnd_to_work_area(hwnd: HWND) {
-    unsafe {
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return;
-        }
-        let mut rect = std::mem::zeroed();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return;
-        }
-        let work = mi.rcWork; // 工作区(排除任务栏)
-        let width = i64::from(rect.right - rect.left);
-        let height = i64::from(rect.bottom - rect.top);
-        let left = i64::from(work.left);
-        let top = i64::from(work.top);
-        let right = i64::from(work.right);
-        let bottom = i64::from(work.bottom);
-        let max_x = (right - width).max(left);
-        let max_y = (bottom - height).max(top);
-        let new_x = i64::from(rect.left).clamp(left, max_x) as i32;
-        let new_y = i64::from(rect.top).clamp(top, max_y) as i32;
-        if new_x != rect.left || new_y != rect.top {
+    let Ok(monitor) = super::monitor_placement::monitor_for_hwnd(hwnd) else {
+        return;
+    };
+    let Ok(rect) = super::monitor_placement::window_rect(hwnd) else {
+        return;
+    };
+    let work = monitor.work_area;
+    let width = rect.width();
+    let height = rect.height();
+    let (new_x, new_y) = work.clamp_origin(rect.left, rect.top, width, height);
+    if new_x != rect.left || new_y != rect.top {
+        unsafe {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1465,20 +1442,20 @@ unsafe fn clamp_hwnd_to_work_area(hwnd: HWND) {
                 0,
                 SET_WINDOW_POS_FLAGS(SWP_NOSIZE.0 | SWP_NOZORDER.0 | SWP_NOACTIVATE.0),
             );
-            tracing::debug!(
-                old_x = rect.left,
-                old_y = rect.top,
-                new_x,
-                new_y,
-                work_left = work.left,
-                work_top = work.top,
-                work_right = work.right,
-                work_bottom = work.bottom,
-                width = width as i32,
-                height = height as i32,
-                "窗口已限制到显示器工作区"
-            );
         }
+        tracing::debug!(
+            old_x = rect.left,
+            old_y = rect.top,
+            new_x,
+            new_y,
+            work_left = work.left,
+            work_top = work.top,
+            work_right = work.right,
+            work_bottom = work.bottom,
+            width,
+            height,
+            "窗口已限制到显示器工作区"
+        );
     }
 }
 
@@ -2715,27 +2692,22 @@ pub fn flush_all_sticky_windows(app: &AppHandle) -> usize {
     count
 }
 
-/// 计算便签在当前前台窗口所在显示器工作区的居中坐标（0.16.11）。
+/// 计算便签在当前活跃显示器工作区的居中坐标（0.16.11；0.30.6 接入 `ActiveWindowOrCursor`）。
 ///
-/// 新建便签时调用，让便签出现在用户当前关注的屏幕中心而非 (0,0) 角落。
+/// 新建便签时调用，让便签出现在用户当前关注的屏幕中心而非 (0,0) 角落；
+/// 前台为桌面壳（`Progman`/`WorkerW`）、任务栏、最小化/cloaked 或全虚拟桌面壳窗口时
+/// 自动回退光标所在显示器，避免点击副屏空白处后漂移回主屏。
 /// 返回 (x, y) 物理像素。
 pub fn center_of_active_monitor(width: i32, height: i32) -> (i32, i32) {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        let hmon = if hwnd.is_invalid() {
-            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
-        } else {
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-        };
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return (0, 0);
+    match super::monitor_placement::resolve_target_monitor(
+        super::monitor_placement::TargetMonitorPolicy::ActiveWindowOrCursor,
+        None,
+    ) {
+        Ok(monitor) => monitor.work_area.center_origin(width, height),
+        Err(error) => {
+            tracing::debug!(%error, "center_of_active_monitor: 解析目标显示器失败，回退 (0, 0)");
+            (0, 0)
         }
-        let work = mi.rcWork;
-        let x = work.left + (work.right - work.left - width) / 2;
-        let y = work.top + (work.bottom - work.top - height) / 2;
-        (x, y)
     }
 }
 

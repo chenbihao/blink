@@ -297,3 +297,18 @@ string_slice = "deny"  # 直接按字节切片字符串 → 编译失败
 - 资源保护依据实际占用、增长与可用空间，素材盘/目标盘及中间文件分别核算；低空间或查询失败时共同暂停并保留可用素材，恢复后由用户手动继续。大小估算只是有界抽样提示，不能替代执行期空间检查或视作磁盘预留。
 
 > 媒体格式、预算参数、采集取舍与验证边界见 [0.28 phase §3.6–§3.13/§五/§六](../phases/0.28-plugin-platform-and-tools.md)。
+
+---
+
+## 十一、多屏选屏、Per-Monitor DPI 与跨屏定位（强制）
+
+> **真源**：`crates/blink-infra/src/platform/window/monitor_placement.rs`（选屏、桌面壳过滤、实时显示器快照、工作区钳制与跨屏两步定位）与 `crates/blink-infra/src/platform/dpi.rs`（Per-Monitor DPI 换算）。前端混合 DPI 坐标契约见 [spec-frontend.md §5.6](spec-frontend.md#56-混合-dpi-与跨屏浮层强制)，前后端合围闭环。
+
+- **显式选屏策略，禁止裸调 `GetForegroundWindow()` 定位**：窗口定位必须通过 `resolve_target_monitor(TargetMonitorPolicy, cursor_override)` 声明交互语义：
+  - `TargetMonitorPolicy::CursorFirst`：热键/鼠标即时唤起的面板类窗口（主窗口、剪贴板兜底、快捷面板）优先跟随唤起瞬间光标所在屏，光标不可用时回退主屏；
+  - `TargetMonitorPolicy::ActiveWindowOrCursor`：依托当前工作窗口上下文的新建窗口（如新建便签）优先可信前台窗口所在屏，不可信时回退光标所在屏，再回退主屏。
+- **桌面壳与异常前台窗口过滤**：`ActiveWindowOrCursor` 必须过滤桌面壳（`Progman`、`WorkerW`）、主/副屏任务栏（`Shell_TrayWnd`、`Shell_SecondaryTrayWnd`）、不可见/最小化（`IsIconic` 或 `(-32000, -32000)` 哨兵矩形）、DWM `cloaked`、空矩形，以及多屏环境下覆盖全虚拟桌面的壳窗口（单屏最大化与单副屏最大化不得误杀）。反例：点击副屏桌面空白处后裸取 `GetForegroundWindow()` 矩形中心，因 `WorkerW`/`Progman` 跨全虚拟桌面导致窗口漂移回主屏。
+- **实时 Win32 工作区与 Per-Monitor DPI 换算**：物理边界、可见工作区（`rcWork`，排除任务栏）与目标屏有效 DPI 必须实时取自 Win32 `GetMonitorInfoW(MONITORINFOEXW)` + `GetDpiForMonitor`（`MonitorSnapshot`），禁止依赖 `tao` 缓存的显示器快照或混用旧屏 `outer_size()`；逻辑 DIP 与物理像素换算统一走 `dpi::logical_to_physical` / `dpi::physical_to_logical`，工作区钳制使用 `PhysicalRect::clamp_origin`（`i64` 防溢出，兼容负坐标副屏与超宽/超高窗口）。按显示器持久化几何键统一走 `MonitorSnapshot::monitor_key()`（优先 `szDevice`，缺失回退 `"{left},{top}"`）。
+- **跨 DPI 两步 `SetWindowPos`**：跨不同 DPI 显示器定位窗口必须走 `apply_window_geometry_for_dpi`——① 当前窗口 DPI ≠ `target_dpi` 时，先以当前尺寸钳制进目标工作区执行 `SWP_NOSIZE` 移入目标屏，提前触发 `WM_DPICHANGED`；② 再按目标屏物理原点与物理尺寸提交最终边界；③ 若跨 DPI 过程中因延迟 `WM_DPICHANGED` 发生偏移，再对齐一次。禁止单次全量 `SetWindowPos(x, y, w, h)` 或盲目重复两次全量置位。
+
+> 0.30.6 抽离落地与验收边界见 [0.30 phase](../phases/0.30-quick-panel.md)。
