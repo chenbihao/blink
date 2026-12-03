@@ -1,6 +1,19 @@
 import * as view from "./view.js";
-import {CELL, dockCards, dockPlace, gridPlace, previewCard, validGroup} from "./layout.js";
+import {
+    CELL, areaPlace, dockCards, dockPlace, folderPlace, folderSlot, gridPlace, groupOf, isFolder, members, overlaps,
+    previewCard, stackCandidate, validGroup,
+} from "./layout.js";
+import {closePopover} from "./popover.js";
 import {tr} from "./strings.js";
+
+// Stacking is the slower of two gestures between loose cards: a release
+// anywhere on another card of the same size swaps them, while resting on its
+// middle for a moment makes a folder. The middle is what keeps a quick swap
+// from becoming one.
+const DWELL = 300;
+const ZONE = 0.5;
+
+const samePlace = (a, b) => ["kind", "group", "x", "y", "index"].every(key => a[key] === b[key]);
 
 function gridAt(x, y) {
     const area = view.workspace.getBoundingClientRect();
@@ -9,7 +22,15 @@ function gridAt(x, y) {
     return {col: Math.floor((x - grid.left) / CELL), row: Math.floor((y - grid.top) / CELL)};
 }
 
-export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}) {
+/** A folder's tile under a point, on the grid or in its flyout. */
+const tileUnder = (x, y) => document.elementFromPoint(x, y)
+    ?.closest('.qp-folder [data-object], #popover[data-kind="folder"] [data-object]') ?? null;
+
+/**
+ * Where a release at a point lands. Over a folder it is the place the tile
+ * under the point holds in the folder's list, or the end of that list.
+ */
+export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}, card = null) {
     const rect = view.dock.parentElement.getBoundingClientRect();
     const over = document.elementFromPoint(x, y);
     const overflowSlot = over?.closest("#overflow .qp-dock-slot");
@@ -32,9 +53,13 @@ export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}) {
     if (!cell) return null;
     const {col, row} = cell;
     const group = layout.groups.find(({rect}) => col >= rect.x && col < rect.x + rect.w
-        && row >= rect.y + 1 && row < rect.y + rect.h);
-    return gridPlace(group?.id ?? null, col - (group?.rect.x ?? 0) - offset.x,
-        row - (group ? group.rect.y + 1 : 0) - offset.y);
+        && row >= rect.y && row < rect.y + rect.h);
+    if (group && isFolder(group)) {
+        const tile = Number(over?.closest(`.qp-folder [data-object]`)?.dataset.object);
+        const index = members(layout, group).findIndex(member => member.id === tile);
+        return index < 0 ? folderPlace(layout, group, card) : gridPlace(group.id, index, 0);
+    }
+    return areaPlace(group, col, row, y - view.grid.getBoundingClientRect().top, offset);
 }
 
 export function attachDrag({state, commit, busy, feedback}) {
@@ -48,55 +73,133 @@ export function attachDrag({state, commit, busy, feedback}) {
     function start(event) {
         if (event.button !== 0) return;
         suppressClick = false;
-        const {layout, epoch, recovery} = state();
+        const {layout, epoch, recovery, usage} = state();
         if (!layout || layout.locked || recovery || busy()) return;
         const grip = event.target.closest("[data-resize-group]");
         const object = event.target.closest("[data-object]");
-        const id = Number(grip?.dataset.resizeGroup ?? object?.dataset.object);
+        // A folder's empty cells and its "more" cell drag the folder, as its name does.
+        const id = Number(grip?.dataset.resizeGroup ?? object?.dataset.object
+            ?? event.target.closest("[data-folder]")?.dataset.folder);
         const group = layout.groups.find(item => item.id === id);
         const card = layout.cards.find(item => item.id === id);
         if (!group && !card) return;
-        const node = grip ?? object;
-        const area = node.closest(".qp-position")?.getBoundingClientRect();
+        const area = event.target.closest(".qp-position")?.getBoundingClientRect();
         const offset = area ? {
             x: Math.floor((event.clientX - area.left) / CELL),
             y: Math.floor((event.clientY - area.top) / CELL),
         } : {x: 0, y: 0};
-        drag = {epoch, layout, group, card, resize: !!grip, pointer: event.pointerId,
-            startX: event.clientX, startY: event.clientY, offset, active: false};
+        drag = {epoch, layout, usage, group, card, resize: !!grip, pointer: event.pointerId,
+            startX: event.clientX, startY: event.clientY, offset, active: false,
+            // A tile picked up in the flyout starts there. The flyout steps
+            // aside once the pointer carries the tile out of it.
+            home: card && event.target.closest('#popover[data-kind="folder"]')
+                ? view.popover.getBoundingClientRect() : null};
     }
 
     function destination(x, y) {
-        if (drag.card) {
-            const place = dropPlaceAt(drag.layout, x, y, drag.offset);
-            return place ? {place} : null;
+        const {layout, card, offset} = drag;
+        if (!card) {
+            const cell = gridAt(x, y);
+            if (!cell) return null;
+            const {col, row} = cell;
+            const original = drag.group.rect;
+            // The grab point keeps its place in the group, be it the heading or a lower cell.
+            const target = drag.resize ? {...original, w: col - original.x + 1, h: row - original.y + 1}
+                : {...original, x: col - drag.offset.x, y: row - drag.offset.y};
+            return {rect: target};
         }
+        // Dropped on a tile of the folder it is in, a card takes that tile's
+        // place in the list. Sorted by use, the list is not the user's to arrange.
+        const owner = card.place.kind === "grid" ? groupOf(layout, card.place.group) : null;
+        const tile = isFolder(owner) ? tileUnder(x, y) : null;
+        if (tile && (drag.home || Number(tile.closest("[data-folder]")?.dataset.folder) === owner.id)) {
+            return {place: folderSlot(layout, owner, card, tile.dataset, drag.usage), tile};
+        }
+        // The rest of the flyout offers nothing.
+        if (drag.home) return null;
+        const place = dropPlaceAt(layout, x, y, offset, card);
+        return place ? {place} : null;
+    }
+
+    /** The loose card under a point, other than the one being dragged. */
+    function cardUnder(x, y) {
         const cell = gridAt(x, y);
         if (!cell) return null;
-        const {col, row} = cell;
-        const original = drag.group.rect;
-        const target = drag.resize ? {...original, w: col - original.x + 1, h: row - original.y + 1}
-            : {...original, x: col - drag.offset.x, y: row};
-        return {rect: target};
+        const point = {x: cell.col, y: cell.row, w: 1, h: 1};
+        return drag.layout.cards.find(item => item.id !== drag.card.id && item.place.kind === "grid"
+            && item.place.group == null && overlaps(point, {...item.place, ...item.span})) ?? null;
+    }
+
+    /** Start the count that turns a swap into a folder, for as long as the pointer rests on the middle. */
+    function armDwell(target) {
+        const candidate = stackCandidate(drag.layout, drag.card, target);
+        if (!candidate) { clearDwell(); return; }
+        if (drag.dwell?.target !== target.id) {
+            // Another card: whatever resting on the previous one promised is off.
+            clearTimeout(drag.dwell?.timer);
+            drag.dwell = {target: target.id, candidate, timer: 0};
+            drag.stack = null;
+        }
+        const rect = view.cellRect(drag.layout, {...target.place, ...target.span});
+        const margin = (1 - ZONE) / 2;
+        const inside = drag.x > rect.left + rect.width * margin && drag.x < rect.left + rect.width * (1 - margin)
+            && drag.y > rect.top + rect.height * margin && drag.y < rect.top + rect.height * (1 - margin);
+        const dwell = drag.dwell;
+        if (!inside) { clearTimeout(dwell.timer); dwell.timer = 0; return; }
+        dwell.timer ||= setTimeout(() => {
+            if (drag?.dwell === dwell) { drag.stack = dwell.candidate; preview(); }
+        }, DWELL);
+    }
+
+    function clearDwell() {
+        clearTimeout(drag?.dwell?.timer);
+        if (drag) drag.dwell = drag.stack = null;
     }
 
     function preview() {
         if (!drag?.active) return;
         drag.edit = null;
+        drag.still = false;
         const target = destination(drag.x, drag.y);
-        if (!target) { view.clearPreview(); return; }
+        if (!target) {
+            clearDwell();
+            view.clearPreview();
+            // Released where it was picked up, in the flyout: nothing to do and nothing to say.
+            drag.still = !!drag.home;
+            return;
+        }
         const {layout, group, card} = drag;
         if (target.rect) {
-            const valid = validGroup(layout, target.rect, group.id);
-            const drawable = {...target.rect, w: Math.max(1, target.rect.w), h: Math.max(1, target.rect.h)};
+            const valid = validGroup(layout, target.rect, group.id, group.display_mode);
+            // An area's frame is shorter than its rect; a folder's is the rect.
+            const shown = group.display_mode === "expanded" ? view.groupFrame(target.rect) : target.rect;
+            const drawable = {...shown, w: Math.max(1, shown.w), h: Math.max(1, shown.h)};
             view.showRects([drawable], valid);
             if (valid) drag.edit = {kind: "set_group_rect", id: group.id, rect: target.rect};
             return;
         }
+        if (target.tile) {
+            view.clearPreview();
+            target.tile.classList.add("qp-target");
+            drag.still = samePlace(card.place, target.place);
+            if (!drag.still) drag.edit = {kind: "move", id: card.id, place: target.place};
+            return;
+        }
         const {place} = target;
         const result = place.kind === "dock" ? {valid: true} : previewCard(layout, place, card.span, card, true);
+        // Resting on another loose card makes a folder of the two, whatever their sizes.
+        const under = place.kind === "grid" && card.place.group == null ? cardUnder(drag.x, drag.y) : null;
+        if (under) armDwell(under); else clearDwell();
+        if (drag.stack) {
+            view.showRects([drag.stack.rect], true, "qp-folder-preview");
+            drag.edit = {kind: "create_folder", title: tr("newFolder"), mode: drag.stack.mode,
+                rect: drag.stack.rect, members: drag.stack.members};
+            return;
+        }
         view.showPlace(layout, place, card.span, result, card.place);
-        if (result.valid) drag.edit = {kind: "move", id: card.id, place};
+        // Back on its own place, a release changes nothing and says nothing.
+        drag.still = samePlace(card.place, place);
+        if (result.valid && !drag.still) drag.edit = {kind: "move", id: card.id, place};
     }
 
     function edgeScroll() {
@@ -123,6 +226,11 @@ export function attachDrag({state, commit, busy, feedback}) {
         }
         drag.x = event.clientX;
         drag.y = event.clientY;
+        const home = drag.home;
+        if (home && (drag.x < home.left || drag.x > home.right || drag.y < home.top || drag.y > home.bottom)) {
+            drag.home = null;
+            closePopover();
+        }
         preview();
         event.preventDefault();
     }
@@ -132,6 +240,7 @@ export function attachDrag({state, commit, busy, feedback}) {
         drag = null;
         cancelAnimationFrame(frame);
         if (!item?.active) return false;
+        clearTimeout(item.dwell?.timer);
         if (capture.hasPointerCapture(item.pointer)) capture.releasePointerCapture(item.pointer);
         view.setDragging(false);
         view.clearPreview();
@@ -149,7 +258,7 @@ export function attachDrag({state, commit, busy, feedback}) {
         const {layout, epoch} = state();
         if (item.epoch !== epoch || item.layout.revision !== layout?.revision) return;
         if (item.edit) void commit(item.edit);
-        else feedback(tr("noSpace"), [], true);
+        else if (!item.still) feedback(tr("noSpace"), [], true);
     }
 
     document.addEventListener("pointerdown", start);

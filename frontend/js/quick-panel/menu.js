@@ -21,20 +21,23 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         // Wait for that commit so the items come from the resulting layout.
         await idle?.();
         if (!allowed()) return;
-        const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item]");
-        const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup) || null;
+        // A folder's more tile and its empty cells open the folder's own menu.
+        const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item],[data-folder]");
+        const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup ?? object?.dataset.folder) || null;
         const shelf = object?.dataset.sidebarItem;
+        // A card can be on show twice, in a folder and in its flyout: act on the one asked.
+        const scope = object?.closest("#popover") ?? document;
         const current = state();
         const items = itemsFor(id, event);
         if (!items.length) return;
         event.preventDefault();
         close();
-        if (id && !keyboard) view.focusObject(id);
+        if (id && !keyboard) view.focusObject(id, scope);
         if (shelf && !keyboard) object.focus({preventScroll: true});
         const token = {
             id: `quick-panel:${current.epoch}:${++serial}`,
             epoch: current.epoch, revision: current.layout?.revision,
-            generation: serial, object: id, shelf, shelfRevision: object?.dataset.sidebarRevision, items,
+            generation: serial, object: id, scope, shelf, shelfRevision: object?.dataset.sidebarRevision, items,
         };
         menu = token;
         const anchor = keyboard && object ? object.getBoundingClientRect() : null;
@@ -63,7 +66,7 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
             } else if (token.revision !== state().layout?.revision) return;
             const item = token.items[payload.actionId];
             if (!item) return;
-            if (token.object) view.focusObject(token.object);
+            if (token.object) view.focusObject(token.object, token.scope);
             void item.run();
         }, target),
         listen(EVENTS.CONTEXT_MENU_CLOSED, ({payload}) => {

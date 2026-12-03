@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {CELL, gridPlace, groupHead} from "./layout.js";
+import {installPanel} from "./panel-test-support.mjs";
+
+// The drag reads the real view, so it needs the DOM the view loads with.
+const panel = installPanel();
+const view = await import("./view.js");
+const {attachDrag, dropPlaceAt} = await import("./drag.js");
+const {tr} = await import("./strings.js");
+
+// Each attachDrag adds its own document listeners, so the file shares one.
+const shown = {layout: null, usage: null};
+const edits = [];
+const cancelDrag = attachDrag({
+    state: () => ({layout: shown.layout, epoch: 1, recovery: null, usage: shown.usage}),
+    commit: edit => edits.push(edit),
+    busy: () => false,
+    feedback: () => {},
+});
+const {grid, workspace} = panel;
+
+const middle = cell => cell * CELL + CELL / 2;
+const tileOf = id => {
+    const tile = document.createElement("button");
+    tile.dataset.object = String(id);
+    grid.append(tile);
+    return tile;
+};
+const pointer = (type, target, x, y) =>
+    document.fire(type, {button: 0, target, pointerId: 1, clientX: x, clientY: y});
+/** The rect drawn where a folder would be made. */
+const promised = () => view.previewNodes().find(node => node.classList.contains("qp-folder-preview"));
+
+function show(layout) {
+    cancelDrag();
+    grid.replaceChildren();
+    document.under = null;
+    edits.length = 0;
+    shown.layout = layout;
+}
+
+test("a drop into an area lands on the row of cells under the pointer, wherever the area stands", () => {
+    const origin = {left: 100, top: 200};
+    grid.box = {...origin, right: origin.left + 30 * CELL, bottom: origin.top + 20 * CELL};
+    try {
+        for (const top of [0, 1, 3]) {
+            const area = {id: 7, title: "Work", display_mode: "expanded", rect: {x: 2, y: top, w: 4, h: 3}};
+            const layout = {columns: 30, rows: 20, groups: [area], cards: []};
+            const into = down => dropPlaceAt(layout, origin.left + 2 * CELL + 10, origin.top + top * CELL + down);
+            // On the heading strip: the first row of cells.
+            assert.deepEqual(into(5), gridPlace(7, 0, 0));
+            assert.deepEqual(into(groupHead + 10), gridPlace(7, 0, 0));
+            assert.deepEqual(into(groupHead + CELL + 10), gridPlace(7, 0, 1));
+            // A loose cell beside it counts its rows from the top of the canvas.
+            assert.deepEqual(dropPlaceAt(layout, origin.left + 7 * CELL + 10, origin.top + (top + 2) * CELL + 10),
+                gridPlace(null, 7, top + 2));
+        }
+    } finally {
+        grid.box = workspace.box;
+    }
+});
+
+test("resting on a card promises a folder with that card only while the pointer is on it", t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const single = (id, x) => ({id, title: `Card ${id}`, span: {w: 1, h: 1}, place: gridPlace(null, x, 0)});
+    show({columns: 12, rows: 6, groups: [], bindings: {}, sync: {}, cards: [single(1, 0), single(2, 1), single(3, 2)]});
+    const dragged = tileOf(3);
+    // Carry the third card from its own cell...
+    const pickUp = () => {
+        pointer("pointerdown", dragged, middle(2), middle(0));
+        pointer("pointermove", dragged, middle(2) + 8, middle(0));
+    };
+    // ...and hold it over a cell for `wait` milliseconds.
+    const hold = (cell, wait) => {
+        pointer("pointermove", dragged, middle(cell), middle(0));
+        t.mock.timers.tick(wait);
+    };
+
+    pickUp();
+    // On the first card: a small folder, since the second card is in the way of a large one.
+    hold(0, 300);
+    assert.deepEqual([promised()?.style["--x"], promised()?.style["--w"]], [0, 1]);
+    // On to the second card: that promise is off, and a release at once swaps the two.
+    hold(1, 0);
+    assert.equal(promised(), undefined);
+    pointer("pointerup", dragged, middle(1), middle(0));
+    assert.deepEqual(edits, [{kind: "move", id: 3, place: gridPlace(null, 1, 0)}]);
+
+    // Resting on the second card as long promises a folder with it instead.
+    edits.length = 0;
+    pickUp();
+    hold(0, 300);
+    hold(1, 300);
+    assert.deepEqual([promised()?.style["--x"], promised()?.style["--w"]], [1, 2]);
+    pointer("pointerup", dragged, middle(1), middle(0));
+    assert.deepEqual(edits, [{kind: "create_folder", title: tr("newFolder"), mode: "large",
+        rect: {x: 1, y: 0, w: 2, h: 2}, members: [2, 3]}]);
+    cancelDrag();
+});
+
+test("a member dragged out of the flyout and dropped back on its folder goes to the end of its list", () => {
+    const folder = {id: 7, title: "Tools", display_mode: "compact", rect: {x: 0, y: 0, w: 1, h: 1}};
+    const member = id => ({id, title: `Card ${id}`, span: {w: 1, h: 1}, place: gridPlace(7, id - 1, 0)});
+    show({columns: 12, rows: 6, groups: [folder], bindings: {}, sync: {}, cards: [1, 2, 3].map(member)});
+    // The folder's own tile on the grid, and a tile of its flyout.
+    const frame = document.createElement("section");
+    frame.className = "qp-folder";
+    frame.dataset.folder = "7";
+    frame.append(tileOf(7));
+    grid.append(frame);
+    const flyTile = document.createElement("button");
+    flyTile.dataset.object = "2";
+    document.getElementById("popover-body").append(flyTile);
+    panel.popover.setAttribute("data-kind", "folder");
+    panel.popover.box = {left: 100, top: 100, right: 400, bottom: 400, width: 300, height: 300};
+
+    pointer("pointerdown", flyTile, 150, 150);
+    pointer("pointermove", flyTile, 160, 150);
+    // Carried out of the flyout, and released on the folder's own tile.
+    document.under = frame.firstElementChild;
+    pointer("pointermove", flyTile, middle(0), middle(0));
+    pointer("pointerup", flyTile, middle(0), middle(0));
+    assert.deepEqual(edits, [{kind: "move", id: 2, place: gridPlace(7, 2, 0)}]);
+    cancelDrag();
+});

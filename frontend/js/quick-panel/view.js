@@ -1,6 +1,8 @@
 import {getCurrentWindow} from "../shared/tauri.js";
 import {renderIcon} from "../shared/icon.js";
-import {canvasSize, CELL, dockCards, positionRect} from "./layout.js";
+import {
+    canvasSize, CELL, dockCards, groupHead, inFolder, isFolder, positionRect, setGroupHead, shownMembers,
+} from "./layout.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
 
@@ -12,12 +14,14 @@ export const overflow = byId("overflow");
 export const more = byId("more");
 export const options = byId("options");
 export const optionsButton = byId("options-button");
+export const popover = byId("popover");
 const add = byId("add");
 const toolbarGroup = byId("group");
 const lock = byId("lock");
 const row = dock.parentElement;
 let renderedLayout;
 let expansion = {};
+let openFolder = null;
 
 export function button(label, icon, withText = true, element = document.createElement("button")) {
     element.type = "button";
@@ -94,10 +98,21 @@ let gridFocus = null;
 let dockFocus = null;
 const visibleObjects = () => [...document.querySelectorAll("[data-object]")];
 
-export function render(layout, locked, failed, opening) {
+// An area's heading may be sized by a calc(); only a laid-out box resolves it.
+function headingHeight() {
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;height:var(--qp-group-head)";
+    grid.append(probe);
+    const pixels = probe.getBoundingClientRect().height;
+    probe.remove();
+    return pixels;
+}
+
+export function render(layout, locked, failed, opening, usage) {
     renderedLayout = layout;
-    const restore = visibleObjects().includes(document.activeElement)
-        ? Number(document.activeElement.dataset.object) : null;
+    const active = document.activeElement;
+    const home = active?.closest("#popover") ?? document;
+    const restore = visibleObjects().includes(active) ? Number(active.dataset.object) : null;
     byId("title-text").textContent = tr("title");
     byId("title").title = tr("title");
     button(tr("add"), "plus", true, add).classList.add("qp-primary");
@@ -117,9 +132,15 @@ export function render(layout, locked, failed, opening) {
     grid.replaceChildren();
     updateCanvas();
     if (layout) {
-        const groups = new Map();
+        // An area's cells begin under its heading. The token follows the density.
+        setGroupHead(headingHeight());
+        const bodies = new Map();
         for (const group of layout.groups) {
             const frame = position(document.createElement("section"), group.rect);
+            if (isFolder(group)) {
+                grid.append(folder(frame, group, layout, failed, opening, usage));
+                continue;
+            }
             frame.classList.add("qp-group");
             const header = button(group.title, null);
             header.dataset.object = group.id;
@@ -135,24 +156,49 @@ export function render(layout, locked, failed, opening) {
                 grip.title = tr("resize");
                 frame.append(grip);
             }
-            groups.set(group.id, body);
+            bodies.set(group.id, body);
             grid.append(frame);
         }
         for (const card of layout.cards) {
-            if (card.place.kind !== "grid") continue;
+            // A folder draws its own members.
+            if (card.place.kind !== "grid" || isFolder(layout.groups.find(group => group.id === card.place.group))) continue;
             const slot = position(document.createElement("div"), {...card.place, ...card.span});
             slot.append(cardButton(card, layout, failed, opening));
-            (groups.get(card.place.group) ?? grid).append(slot);
+            (bodies.get(card.place.group) ?? grid).append(slot);
         }
     }
     capacity = -1;
     renderDock(layout, failed, opening);
     setRoving();
     updateOverflow();
-    if (restore) focusObject(restore);
+    if (restore) focusObject(restore, home);
 }
 
-function cardButton(card, layout, failed, opening) {
+/** A target's icon: its image once it loads, over a stand-in for its kind. */
+function artwork(card, layout, className = "qp-card-art") {
+    const target = layout.bindings[card.id];
+    const kind = target?.kind ?? layout.sync?.targets?.[card.id]?.shared.kind;
+    const art = document.createElement("span");
+    art.className = className;
+    if (kind) art.dataset.kind = kind;
+    const fallback = renderIcon({application: "app-window", shell_application: "app-window",
+        directory: "folder", file: "file-text", web: "globe"}[kind] ?? "file-text");
+    fallback.classList.add("qp-card-icon");
+    const img = new Image();
+    img.alt = "";
+    img.loading = "lazy";
+    img.draggable = false;
+    img.onload = () => { art.dataset.loaded = ""; };
+    img.onerror = () => img.remove();
+    art.append(fallback);
+    if (target && target.kind !== "web") {
+        img.src = iconUrl(targetLocation(target)) + "?size=64";
+        art.append(img);
+    }
+    return art;
+}
+
+export function cardButton(card, layout, failed, opening) {
     const target = layout.bindings[card.id];
     const shared = layout.sync?.targets?.[card.id];
     const statusText = shared?.pending ? tr("sharedPending")
@@ -163,28 +209,10 @@ function cardButton(card, layout, failed, opening) {
     control.draggable = false;
     control.title = statusText ? card.title + " · " + statusText : card.title;
     if (opening.has(card.id)) control.setAttribute("aria-busy", "true");
-    const kind = target?.kind ?? shared?.shared.kind;
-    const fallback = renderIcon({application: "app-window", shell_application: "app-window",
-        directory: "folder", file: "file-text", web: "globe"}[kind] ?? "file-text");
-    fallback.classList.add("qp-card-icon");
-    const img = new Image();
-    img.alt = "";
-    img.loading = "lazy";
-    img.draggable = false;
-    const artwork = document.createElement("span");
-    artwork.className = "qp-card-art";
-    if (kind) artwork.dataset.kind = kind;
-    img.onload = () => { artwork.dataset.loaded = ""; };
-    img.onerror = () => img.remove();
-    artwork.append(fallback);
-    if (target && target.kind !== "web") {
-        img.src = iconUrl(targetLocation(target)) + "?size=64";
-        artwork.append(img);
-    }
     const name = document.createElement("span");
     name.className = "qp-card-name";
     name.textContent = card.title;
-    control.append(artwork, name);
+    control.append(artwork(card, layout), name);
     if (statusText) {
         control.dataset.missing = "";
         control.setAttribute("aria-label", control.title);
@@ -195,6 +223,83 @@ function cardButton(card, layout, failed, opening) {
     }
     return control;
 }
+
+/**
+ * A folder: a small one is a single tile with a preview of what is inside, a
+ * large one a box of tiles over its name. Three members open in place, and a
+ * fourth does too for as long as the folder holds no more than four.
+ */
+function folder(frame, group, layout, failed, opening, usage) {
+    const list = shownMembers(layout, group, usage);
+    frame.classList.add("qp-folder");
+    frame.dataset.mode = group.display_mode;
+    frame.dataset.folder = group.id;
+    frame.toggleAttribute("data-open", group.id === openFolder);
+    const micro = cards => {
+        const preview = document.createElement("span");
+        preview.className = "qp-micro";
+        for (const card of cards.slice(0, 4)) preview.append(artwork(card, layout, "qp-micro-cell"));
+        return preview;
+    };
+    const label = tr("folderOpen", {title: group.title, count: list.length});
+    if (group.display_mode === "compact") {
+        const tile = button(group.title, null, false);
+        tile.className = "qp-card qp-folder-tile";
+        tile.dataset.object = group.id;
+        tile.dataset.group = group.id;
+        tile.dataset.folderOpen = group.id;
+        tile.title = label;
+        const name = document.createElement("span");
+        name.className = "qp-card-name";
+        name.textContent = group.title;
+        tile.append(micro(list), name);
+        frame.append(tile);
+        return frame;
+    }
+    const box = document.createElement("div");
+    box.className = "qp-folder-box";
+    const direct = list.length > 4 ? 3 : 4;
+    for (let index = 0; index < 4; index++) {
+        const cell = document.createElement("div");
+        cell.className = "qp-folder-cell";
+        const card = list[index];
+        if (index < direct && card) {
+            const tile = cardButton(card, layout, failed, opening);
+            tile.classList.add("qp-tile");
+            cell.append(tile);
+        } else if (index === direct && list.length > direct) {
+            const rest = button(label, null, false);
+            rest.className = "qp-folder-more";
+            rest.dataset.folderOpen = group.id;
+            // The name under the box is where the keyboard gets in.
+            rest.tabIndex = -1;
+            const count = document.createElement("span");
+            count.className = "qp-folder-count";
+            count.textContent = tr("folderMore", {count: list.length - direct});
+            rest.append(micro(list.slice(direct)), count);
+            cell.append(rest);
+        }
+        box.append(cell);
+    }
+    const name = button(group.title, null);
+    name.className = "qp-group-heading qp-folder-name";
+    name.dataset.object = group.id;
+    name.dataset.group = group.id;
+    name.dataset.folderOpen = group.id;
+    name.title = label;
+    frame.append(box, name);
+    return frame;
+}
+
+/** Mark the folder whose flyout is open, so it reads as the flyout's origin. */
+export function setFolderOpen(group) {
+    openFolder = group;
+    for (const node of grid.querySelectorAll("[data-folder]")) {
+        node.toggleAttribute("data-open", Number(node.dataset.folder) === group);
+    }
+}
+
+export const groupNode = id => grid.querySelector(`[data-object="${id}"]`);
 
 export function renderDock(layout, failed, opening) {
     const cards = layout ? dockCards(layout) : [];
@@ -246,8 +351,8 @@ document.addEventListener("focusin", event => {
     setRoving();
 });
 
-export function focusObject(id = lastFocus) {
-    const node = id && document.querySelector(`[data-object="${id}"]`);
+export function focusObject(id = lastFocus, root = document) {
+    const node = id && root.querySelector(`[data-object="${id}"]`);
     if (node) {
         if (overflow.contains(node) && !overflow.matches(":popover-open")) overflow.showPopover();
         node.focus({preventScroll: true});
@@ -261,13 +366,15 @@ export function currentObject() {
     return Number(document.activeElement?.dataset?.object) || null;
 }
 
-export function navigate(event) {
+/** Arrow keys move between objects of a zone, the nearest one in that direction. */
+export function navigate(event, scope = document) {
     const direction = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
-    const from = event.target.closest("[data-object]");
-    if (!from || !direction) return;
+    const from = event.target.closest?.("[data-object]");
+    if (!from || !direction) return false;
+    const zone = from.closest("#grid,#dock,#overflow") ?? (scope.contains(from) ? scope : null);
+    if (!zone) return false;
     const origin = from.getBoundingClientRect();
     const [dx, dy] = direction;
-    const zone = from.closest("#grid,#dock,#overflow");
     const score = node => {
         if (node === from) return Infinity;
         const rect = node.getBoundingClientRect();
@@ -277,12 +384,14 @@ export function navigate(event) {
         return forward > 1 ? forward + 3 * Math.abs(x * dy - y * dx) : Infinity;
     };
     const adjacent = [...zone.querySelectorAll("[data-object]")].sort((a, b) => score(a) - score(b))[0];
-    if (adjacent && score(adjacent) < Infinity) focusObject(Number(adjacent.dataset.object));
+    // A card can be on show twice, in a folder and in its flyout: stay in the zone.
+    if (adjacent && score(adjacent) < Infinity) focusObject(Number(adjacent.dataset.object), zone);
     else if (zone === dock && dx > 0 && !more.hidden) more.focus();
     event.preventDefault();
+    return true;
 }
 
-const PREVIEWING = ".qp-preview,.qp-insert,.qp-insert-after,.qp-insert-empty";
+const PREVIEWING = ".qp-preview,.qp-insert,.qp-insert-after,.qp-insert-empty,.qp-target";
 /** Nodes currently marking a placement, for a popover to stay clear of. */
 export const previewNodes = () => [...document.querySelectorAll(PREVIEWING)];
 
@@ -291,6 +400,7 @@ export function clearPreview() {
     document.querySelectorAll(".qp-insert,.qp-insert-after,.qp-insert-empty").forEach(node => {
         node.classList.remove("qp-insert", "qp-insert-after", "qp-insert-empty");
     });
+    document.querySelectorAll(".qp-target").forEach(node => node.classList.remove("qp-target"));
 }
 
 /** Flash freshly landed cards and scroll them into view. */
@@ -303,19 +413,47 @@ export function highlight(ids) {
     }
 }
 
-export function showRects(rects, valid) {
-    clearPreview();
+function mark(rects, valid, className = "") {
     for (const rect of rects) {
         const marker = position(document.createElement("span"), rect);
         marker.classList.add("qp-preview");
+        if (className) marker.classList.add(className);
         marker.classList.toggle("qp-invalid", !valid);
         grid.append(marker);
     }
 }
 
-export function showPlace(layout, place, span, result, previous) {
+/** An area's rect as its frame is drawn: the heading strip and its rows of cells, without the strip left below. */
+export const groupFrame = rect => ({...rect, h: rect.h - 1 + groupHead / CELL});
+
+export function showRects(rects, valid, className = "") {
+    clearPreview();
+    mark(rects, valid, className);
+}
+
+// A folder offers its list, which has no cell to outline: the folder itself is marked instead.
+const folderTarget = group => grid.querySelector(`[data-folder="${group}"]`)?.classList.add("qp-target");
+
+/** Mark every place a group of cards would land at, as a drop that needs a choice lists them. */
+export function showPlaces(layout, places, span) {
+    clearPreview();
+    const rects = [];
+    for (const place of places) {
+        if (place.kind === "dock") continue;
+        if (inFolder(layout, place)) folderTarget(place.group);
+        else rects.push(positionRect(layout, place, span));
+    }
+    mark(rects, true);
+}
+
+export function showPlace(layout, place, span, result, previous, tile = null) {
+    clearPreview();
+    if (tile) {
+        // A reorder inside a folder points at the tile the card moves to.
+        tile.classList.add("qp-target");
+        return;
+    }
     if (place.kind === "dock") {
-        clearPreview();
         const slots = [...document.querySelectorAll(".qp-dock-slot")].filter(slot => slot.offsetWidth > 0);
         const at = slots.find(slot => Number(slot.dataset.index) === place.index);
         if (at) at.classList.add("qp-insert");
@@ -323,15 +461,24 @@ export function showPlace(layout, place, span, result, previous) {
         else dock.classList.add("qp-insert-empty");
         return;
     }
+    if (inFolder(layout, place)) { folderTarget(place.group); return; }
     const rects = [positionRect(layout, result.swap?.place ?? place, span)];
-    if (result.swap) rects.push(positionRect(layout, previous, span));
-    showRects(rects, result.valid);
+    // The card swapped out takes the place the dragged one left.
+    if (result.swap && !inFolder(layout, previous)) rects.push(positionRect(layout, previous, span));
+    mark(rects, result.valid);
+    if (result.swap && inFolder(layout, previous)) folderTarget(previous.group);
 }
 
 export function setDragging(dragging) {
     row.classList.toggle("qp-dragging", dragging);
 }
 
+/** A canvas rect in page pixels, to aim a drag against. */
+export function cellRect(layout, rect) {
+    const origin = grid.getBoundingClientRect();
+    return {left: origin.left + rect.x * CELL, top: origin.top + rect.y * CELL,
+        width: rect.w * CELL, height: rect.h * CELL};
+}
 
 export function revealRect({x, y, w, h}) {
     const left = x * CELL, right = (x + w) * CELL;

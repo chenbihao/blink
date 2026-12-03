@@ -9,10 +9,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Card, Group, Layout, LayoutError, Place, Rect, Span, Target, target};
+use super::{Card, DisplayMode, Group, Layout, LayoutError, Place, Rect, Span, Target, target};
 
-pub const FORMAT_VERSION: u32 = 1;
+/// Version 2 added a group's display mode. Devices still share it with the
+/// builds that add workspaces, so it must stay readable across them.
+pub const FORMAT_VERSION: u32 = 2;
+/// Snapshots written before folders existed. They upgrade in memory and are
+/// rewritten in the current format at the next upload.
+pub const FIRST_FORMAT_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+/// `true` for a format this build can read. Anything newer must stop a write.
+pub fn readable_version(version: u32) -> bool {
+    (FIRST_FORMAT_VERSION..=FORMAT_VERSION).contains(&version)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -325,6 +335,24 @@ pub struct SharedCard {
 pub struct SharedGroup {
     pub title: String,
     pub rect: Rect,
+    #[serde(default)]
+    pub display_mode: DisplayMode,
+}
+
+impl SharedGroup {
+    /// A folder is exactly as large as its mode, so the two merge as one value.
+    pub fn shape(&self) -> GroupShape {
+        GroupShape {
+            display_mode: self.display_mode,
+            rect: self.rect,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupShape {
+    pub display_mode: DisplayMode,
+    pub rect: Rect,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +361,13 @@ pub struct PortableLayout {
     pub groups: BTreeMap<String, SharedGroup>,
     pub cards: BTreeMap<String, SharedCard>,
     pub dock: Vec<String>,
+    /// Named workspaces, reserved for a later build. This build neither reads
+    /// nor changes them: a merge passes them through, so a device running it
+    /// cannot drop what a newer device stored. A build that writes them should
+    /// always write the section, even when it holds no workspace, because an
+    /// absent section is read as "written before workspaces existed".
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub workspaces: serde_json::Map<String, serde_json::Value>,
 }
 
 impl PortableLayout {
@@ -348,6 +383,7 @@ impl PortableLayout {
                     SharedGroup {
                         title: portable_title(&group.title),
                         rect: group.rect,
+                        display_mode: group.display_mode,
                     },
                 )
                 .is_some()
@@ -490,6 +526,7 @@ impl PortableLayout {
                         current_groups.get(&id).map(|g| g.title.as_str()),
                     ),
                     rect: group.rect,
+                    display_mode: group.display_mode,
                 }
             })
             .collect();

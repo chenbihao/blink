@@ -326,6 +326,7 @@ fn geometry_relocates_a_displaced_addition_and_an_orphaned_card() {
                 w: 1,
                 h: 2,
             },
+            display_mode: DisplayMode::Expanded,
         },
     );
     let mut remote = base.clone();
@@ -357,6 +358,7 @@ fn impossible_geometry_keeps_the_plan_uncommittable() {
             w: super::super::MAX_COLUMNS,
             h: super::super::MAX_ROWS,
         },
+        display_mode: DisplayMode::Expanded,
     };
     let mut local = PortableLayout::default();
     let mut remote = PortableLayout::default();
@@ -415,4 +417,275 @@ fn same_device_counters_do_not_collide_and_dock_order_changes_conflict() {
             ..
         }]
     ));
+}
+
+fn cell(x: u32, y: u32) -> Place {
+    Place::Grid {
+        group: None,
+        x,
+        y,
+    }
+}
+
+fn inside(group: u32, x: u32, y: u32) -> Place {
+    Place::Grid {
+        group: Some(group),
+        x,
+        y,
+    }
+}
+
+fn shared(place: &Place) -> SharedPlace {
+    match place {
+        Place::Dock { .. } => SharedPlace::Dock,
+        Place::Grid { group, x, y } => SharedPlace::Grid {
+            group: group.map(|id| format!("{A}-{id}")),
+            x: *x,
+            y: *y,
+        },
+    }
+}
+
+fn area(title: &str, rect: Rect) -> Layout {
+    Layout::default()
+        .edit(
+            0,
+            Edit::CreateGroup {
+                title: title.into(),
+                rect,
+            },
+            None,
+        )
+        .unwrap()
+        .0
+}
+
+fn folder(title: &str, members: &[u32]) -> Layout {
+    let layout = members.iter().fold(Layout::default(), |layout, id| {
+        add(&layout, file(&format!("{id}.txt")), "Member", cell(*id, 0))
+    });
+    layout
+        .edit(
+            layout.revision,
+            Edit::CreateFolder {
+                title: title.into(),
+                mode: DisplayMode::Large,
+                rect: Rect {
+                    x: 0,
+                    y: 2,
+                    w: 2,
+                    h: 2,
+                },
+                members: members.to_vec(),
+            },
+            None,
+        )
+        .unwrap()
+        .0
+}
+
+fn project(layout: &Layout, device: &str) -> PortableLayout {
+    PortableLayout::project(layout, device).unwrap()
+}
+
+#[test]
+fn a_groups_mode_travels_and_snapshots_saved_without_one_are_areas() {
+    let local = area("Tools", Rect { x: 0, y: 0, w: 3, h: 3 });
+    let local = add(&local, file("a.txt"), "A", inside(1, 0, 0));
+    let local = add(&local, file("b.txt"), "B", inside(1, 1, 0));
+    let id = format!("{A}-1");
+    // What a device running before folders wrote.
+    let mut saved = serde_json::to_value(project(&local, A)).unwrap();
+    for group in saved["groups"].as_object_mut().unwrap().values_mut() {
+        group.as_object_mut().unwrap().remove("display_mode");
+    }
+    let saved: PortableLayout = serde_json::from_value(saved).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.groups[&id].display_mode, DisplayMode::Expanded);
+    let remote = saved.into_local(&Layout::default(), B, None).unwrap();
+    assert_eq!(remote.groups[0].display_mode, DisplayMode::Expanded);
+
+    let folded = edit(
+        &local,
+        Edit::SetGroupMode {
+            id: 1,
+            mode: DisplayMode::Large,
+            rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+        },
+        None,
+    );
+    let wire = project(&folded, A);
+    wire.validate().unwrap();
+    assert_eq!(wire.groups[&id].display_mode, DisplayMode::Large);
+    assert_eq!(wire.cards[&format!("{A}-2")].place, shared(&inside(1, 0, 0)));
+    assert!(serde_json::to_string(&wire).unwrap().contains(r#""display_mode":"large""#));
+    let remote = edit(
+        &remote,
+        Edit::Rebind {
+            id: 2,
+            selection: 0,
+        },
+        Some(file("a.txt")),
+    );
+    let remote = wire.into_local(&remote, B, None).unwrap();
+    assert_eq!(remote.groups[0].display_mode, DisplayMode::Large);
+    assert_eq!(remote.launch_target(2), Ok(&file("a.txt")));
+    assert_eq!(remote.launch_target(3), Err(LayoutError::InvalidTarget));
+}
+
+#[test]
+fn folding_on_one_device_keeps_what_another_added_to_the_same_area() {
+    let base_local = area("Tools", Rect { x: 0, y: 0, w: 3, h: 3 });
+    let base_local = add(&add(&base_local, file("a.txt"), "A", inside(1, 0, 0)),
+        file("b.txt"), "B", inside(1, 1, 0));
+    let base = project(&base_local, A);
+    let local = project(
+        &edit(&base_local, Edit::SetGroupMode {
+            id: 1, mode: DisplayMode::Compact, rect: Rect { x: 0, y: 0, w: 1, h: 1 },
+        }, None),
+        A,
+    );
+    // The other device still sees an area and puts its shortcut on a second row.
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    let remote = add(&remote, file("c.txt"), "C", inside(1, 0, 1));
+    let remote = project(&remote, B);
+
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(plan.conflicts.is_empty());
+    let merged = plan.layout.unwrap();
+    let group = format!("{A}-1");
+    assert_eq!(merged.groups[&group].display_mode, DisplayMode::Compact);
+    assert_eq!(merged.cards[&format!("{B}-4")].place, shared(&inside(1, 2, 0)));
+    merged.validate().unwrap();
+}
+
+#[test]
+fn members_added_to_a_folder_on_two_devices_both_stay() {
+    let base_local = folder("Tools", &[1, 2]);
+    let base = project(&base_local, A);
+    let local = project(&add(&base_local, file("c.txt"), "C", inside(3, 2, 0)), A);
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    let group = remote.groups[0].id;
+    let remote = project(&add(&remote, file("d.txt"), "D", inside(group, 2, 0)), B);
+
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    let merged = plan.layout.unwrap();
+    assert_eq!(merged.groups[&format!("{A}-3")].display_mode, DisplayMode::Large);
+    assert_eq!(merged.cards[&format!("{A}-4")].place, shared(&inside(3, 2, 0)));
+    assert_eq!(merged.cards[&format!("{B}-4")].place, shared(&inside(3, 3, 0)));
+    merged.validate().unwrap();
+}
+
+#[test]
+fn expanding_on_one_device_lays_out_what_another_appended() {
+    let base_local = folder("Tools", &[1]);
+    let base = project(&base_local, A);
+    let local = project(&edit(&base_local, Edit::SetGroupMode {
+        id: 2, mode: DisplayMode::Expanded, rect: Rect { x: 0, y: 0, w: 2, h: 3 },
+    }, None), A);
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    let group = remote.groups[0].id;
+    let remote = add(&remote, file("c.txt"), "C", inside(group, 1, 0));
+    let remote = project(&add(&remote, file("d.txt"), "D", inside(group, 2, 0)), B);
+
+    // A row of three does not fit two columns: the group is laid out again, and
+    // nobody is moved out of it.
+    let merged = merge(&base, &local, &remote, &BTreeMap::new()).layout.unwrap();
+    assert_eq!(merged.groups[&format!("{A}-2")].rect, Rect { x: 0, y: 0, w: 2, h: 3 });
+    assert_eq!(merged.cards[&format!("{A}-1")].place, shared(&inside(2, 0, 0)));
+    assert_eq!(merged.cards[&format!("{B}-3")].place, shared(&inside(2, 1, 0)));
+    assert_eq!(merged.cards[&format!("{B}-4")].place, shared(&inside(2, 0, 1)));
+    merged.validate().unwrap();
+
+    // With a single cell there is no way to keep them inside. That is a
+    // placement to decide on, and either side can give way.
+    let local = project(&edit(&base_local, Edit::SetGroupMode {
+        id: 2, mode: DisplayMode::Expanded, rect: Rect { x: 0, y: 0, w: 1, h: 2 },
+    }, None), A);
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(matches!(plan.conflicts.as_slice(),
+        [Conflict { field: Field::Geometry, local: serde_json::Value::Bool(true), remote: serde_json::Value::Bool(true), .. }]));
+    let choices = BTreeMap::from([("geometry:layout".to_owned(), Choice::Local)]);
+    let merged = merge(&base, &local, &remote, &choices).layout.unwrap();
+    assert_eq!(merged.cards[&format!("{A}-1")].place, shared(&inside(2, 0, 0)));
+    assert_eq!(merged.cards[&format!("{B}-3")].place, shared(&cell(1, 0)));
+    assert_eq!(merged.cards[&format!("{B}-4")].place, shared(&cell(2, 0)));
+    merged.validate().unwrap();
+}
+
+#[test]
+fn a_folder_left_empty_by_a_merge_is_removed() {
+    let base_local = folder("Tools", &[1]);
+    let base = project(&base_local, A);
+    let local = project(&edit(&base_local, Edit::Remove { id: 1 }, None), A);
+    assert!(local.groups.is_empty());
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    let remote = project(&edit(&remote, Edit::Rename { id: 1, title: "Renamed".into() }, None), B);
+
+    // Removing the folder and renaming it are both edits to it.
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(matches!(plan.conflicts.as_slice(), [Conflict { field: Field::Group, .. }]));
+    let choices = BTreeMap::from([(plan.conflicts[0].key.clone(), Choice::Remote)]);
+    let merged = merge(&base, &local, &remote, &choices).layout.unwrap();
+    // Its only member was removed, so the folder goes with it.
+    assert!(merged.groups.is_empty());
+    assert!(merged.cards.is_empty());
+}
+
+#[test]
+fn folding_and_moving_the_same_group_ask_about_its_whole_shape() {
+    let base_local = area("Tools", Rect { x: 0, y: 0, w: 3, h: 3 });
+    let base_local = add(&base_local, file("a.txt"), "A", inside(1, 0, 0));
+    let base = project(&base_local, A);
+    let compact = Rect { x: 0, y: 0, w: 1, h: 1 };
+    let moved = Rect { x: 4, y: 0, w: 3, h: 3 };
+    let local = project(&edit(&base_local, Edit::SetGroupMode { id: 1, mode: DisplayMode::Compact, rect: compact }, None), A);
+    let remote = project(&edit(&base_local, Edit::SetGroupRect { id: 1, rect: moved }, None), A);
+
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(matches!(plan.conflicts.as_slice(), [Conflict { field: Field::GroupRect, .. }]));
+    let shape = |mode: &str, rect: &Rect| serde_json::json!({
+        "display_mode": mode,
+        "rect": { "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h },
+    });
+    assert_eq!(plan.conflicts[0].local, shape("compact", &compact));
+    assert_eq!(plan.conflicts[0].remote, shape("expanded", &moved));
+    let choices = BTreeMap::from([(plan.conflicts[0].key.clone(), Choice::Local)]);
+    let merged = merge(&base, &local, &remote, &choices).layout.unwrap();
+    assert_eq!(merged, local);
+}
+
+#[test]
+fn workspaces_pass_through_a_merge_untouched() {
+    let local = add(&Layout::default(), file("a.txt"), "A", grid(0));
+    let base = project(&local, A);
+    // Whatever a later build stores there is not this build's to read.
+    let stored: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+        "order": ["w9"],
+        "items": {"w9": {"title": "Later"}}
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let mut remote = base.clone();
+    remote.workspaces = stored.clone();
+    let merged = merge(&base, &base, &remote, &BTreeMap::new()).layout.unwrap();
+    assert_eq!(merged.workspaces, stored);
+
+    // A remote that never knew about them leaves the shared ones in place.
+    let merged = merge(&remote, &base, &base, &BTreeMap::new()).layout.unwrap();
+    assert_eq!(merged.workspaces, stored);
+
+    // This build writes none and omits the section while it holds none.
+    assert!(base.workspaces.is_empty());
+    assert!(!serde_json::to_string(&base).unwrap().contains("workspaces"));
+    let back: PortableLayout = serde_json::from_value(serde_json::to_value(&remote).unwrap()).unwrap();
+    assert_eq!(back, remote);
+    back.validate().unwrap();
+
+    // Only the reserved section is read; other unknown fields still stop a snapshot.
+    let mut extra = serde_json::to_value(&base).unwrap();
+    extra["workspace_order"] = serde_json::json!(["w9"]);
+    assert!(serde_json::from_value::<PortableLayout>(extra).is_err());
 }

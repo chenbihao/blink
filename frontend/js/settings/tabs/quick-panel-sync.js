@@ -108,7 +108,7 @@ function layoutDetails(key, layout, revision, open = false) {
     const count = label("counts", {groups: groupValues.length, cards: cardValues.length, dock: dock.length});
     const head = revision === undefined ? label(key) : label(key, {revision});
     const grid = cardValues.filter(card => card.place.kind === "grid");
-    const rows = [...groupValues.map(group => [group.title, rectText(group.rect)]),
+    const rows = [...groupValues.map(group => [group.title, shapeText(group)]),
         ...grid.map(card => [card.title, cardText(card, layout)]),
         ...dock.map((id, index) => [cards[id].title, `Dock #${index + 1} · ${targetText(cards[id].target)}`])];
     return `
@@ -133,10 +133,23 @@ function targetText(target) {
     return [label(target.kind), identity].filter(Boolean).join(" · ");
 }
 
+// A group's shape is its rect and, since format 2, whether it is a folder.
+// Snapshots saved before that still come through as a bare rect.
+function shapeText(shape) {
+    const rect = shape.rect ?? shape;
+    const mode = shape.display_mode;
+    return [rectText(rect), mode && mode !== "expanded" ? label(`mode_${mode}`) : ""].filter(Boolean).join(" · ");
+}
+
 function placeText(place, layout) {
     if (place.kind === "dock") return "Dock";
-    const group = layout?.groups[place.group]?.title;
-    return [group, label("position", {x: place.x + 1, y: place.y + 1})].filter(Boolean).join(" · ");
+    const group = layout?.groups[place.group];
+    const title = group?.title;
+    // A folder holds a list: a member has a position in it, not a cell.
+    if (group?.display_mode && group.display_mode !== "expanded") {
+        return [title, label("folder_position", {index: place.x + 1})].filter(Boolean).join(" · ");
+    }
+    return [title, label("position", {x: place.x + 1, y: place.y + 1})].filter(Boolean).join(" · ");
 }
 
 function rectText(rect) {
@@ -167,9 +180,9 @@ function conflictText(field, value, layout) {
     if (field === "geometry") return label(value ? "geometry_side" : "geometry_unavailable");
     if (value === null) return label("deleted");
     switch (field) {
-        case "group": return `${value.title} · ${rectText(value.rect)}`;
+        case "group": return `${value.title} · ${shapeText(value)}`;
         case "card": return `${value.title} · ${cardText(value, layout)}`;
-        case "group_rect": return rectText(value);
+        case "group_rect": return shapeText(value);
         case "place": return placeText(value, layout);
         case "span": return `${value.w}×${value.h}`;
         case "target": return targetText(value);

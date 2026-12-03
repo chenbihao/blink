@@ -2,6 +2,18 @@ export const CELL = 64;
 export const SINGLE = {w: 1, h: 1};
 export const MAX_COLUMNS = 128;
 export const MAX_ROWS = 512;
+/** The size each folder mode takes up, as `[columns, rows]`. */
+export const FOLDER_SIZES = {large: [2, 2], compact: [1, 1]};
+
+/** Whether a group is a folder, whose members form a list rather than cells. */
+export const isFolder = group => !!group?.display_mode && group.display_mode !== "expanded";
+export const groupOf = (layout, id) => layout.groups.find(group => group.id === id) ?? null;
+export const inFolder = (layout, place) => place.kind === "grid" && isFolder(groupOf(layout, place.group));
+
+// Where an area's cells begin below its heading, in pixels. The view keeps it
+// in step with the `--qp-group-head` token.
+export let groupHead = 28;
+export const setGroupHead = pixels => { if (pixels > 0) groupHead = pixels; };
 
 export function canvasSize(layout, viewport, expansion) {
     let columns = Math.max(viewport.w, expansion.columns ?? 0);
@@ -33,12 +45,77 @@ export function bounds(layout, group) {
     return rect ? {w: rect.w, h: rect.h - 1} : {w: 0, h: 0};
 }
 
+/** A member cell's position on the canvas, in whole cells. */
+export function canvasPlace(layout, place) {
+    const group = groupOf(layout, place.group);
+    return gridPlace(null, place.x + (group?.rect.x ?? 0), place.y + (group ? group.rect.y + 1 : 0));
+}
+
+/** A cell's position on the canvas for drawing, with the heading an area has above its cells. */
 export function positionRect(layout, place, span) {
-    const group = layout.groups.find(item => item.id === place.group);
-    return {x: place.x + (group?.rect.x ?? 0), y: place.y + (group ? group.rect.y + 1 : 0), ...span};
+    const {x, y} = canvasPlace(layout, place);
+    return {x, y: place.group == null ? y : y - 1 + groupHead / CELL, ...span};
+}
+
+/** A group's members in the order it shows them: a folder by position, an area row by row. */
+export function members(layout, group) {
+    const folder = isFolder(group);
+    return layout.cards.filter(card => card.place.kind === "grid" && card.place.group === group.id)
+        .sort((a, b) => folder ? a.place.x - b.place.x : a.place.y - b.place.y || a.place.x - b.place.x);
+}
+
+/**
+ * What a folder shows. Sorting by use only changes the presentation: the
+ * stored order stays as it was laid out by hand.
+ */
+export function shownMembers(layout, group, usage) {
+    const list = members(layout, group);
+    if (usage?.folders?.[group.id] !== "frequent") return list;
+    const hits = id => usage.cards?.[id]?.hit_count ?? 0;
+    // The sort is stable, so equal counts keep the manual order.
+    return list.sort((a, b) => hits(b.id) - hits(a.id));
+}
+
+/**
+ * Where a card joins a folder: the end of its list. A member dropped back on
+ * its own folder moves to the end. The position is the one the card ends at.
+ */
+export function folderPlace(layout, group, card = null) {
+    const list = members(layout, group);
+    const again = card && list.some(item => item.id === card.id);
+    return gridPlace(group.id, list.length - Number(again), 0);
+}
+
+/**
+ * Where a member of a folder lands when released on a tile under the pointer:
+ * a member's tile takes that member's position in the list, the folder itself
+ * the end of it. Sorted by use, the list is not the user's to arrange and the
+ * member stays where it is.
+ */
+export function folderSlot(layout, folder, card, {index, object} = {}, usage = null) {
+    if (usage?.folders?.[folder.id] === "frequent") return gridPlace(folder.id, card.place.x, 0);
+    const at = index != null ? Number(index)
+        : members(layout, folder).findIndex(member => member.id === Number(object));
+    return at < 0 ? folderPlace(layout, folder, card) : gridPlace(folder.id, at, 0);
+}
+
+/**
+ * Where a point over an area, or over loose cells, lands. `y` is its distance
+ * from the top of the grid in pixels. An area's heading is a strip off the top
+ * of its rect, so a point on it lands on the first row of cells.
+ */
+export function areaPlace(group, col, row, y, offset = {x: 0, y: 0}) {
+    const inner = group ? Math.max(0, Math.floor((y - group.rect.y * CELL - groupHead) / CELL)) : row;
+    return gridPlace(group?.id ?? null, col - (group?.rect.x ?? 0) - offset.x, inner - offset.y);
 }
 
 export function previewCard(layout, place, span, card = null, swap = false) {
+    if (place.kind === "grid" && isFolder(groupOf(layout, place.group))) {
+        // A folder takes a card into its list, at `x` or at the end.
+        const list = members(layout, groupOf(layout, place.group));
+        const own = list.some(item => item.id === card?.id) ? 1 : 0;
+        return {valid: place.y === 0 && place.x >= 0 && place.x <= list.length - own};
+    }
     const rect = {...place, ...span};
     const limit = bounds(layout, place.group);
     if (!fits(rect, limit.w, limit.h)) return {valid: false};
@@ -57,15 +134,127 @@ export function previewCard(layout, place, span, card = null, swap = false) {
     return {valid: false};
 }
 
-export function validGroup(layout, rect, id = null) {
-    return rect.h >= 2 && fits(rect, layout.columns, layout.rows)
-        && !layout.groups.some(group => group.id !== id && overlaps(rect, group.rect))
-        && layout.cards.every(card => {
-            if (card.place.kind !== "grid") return true;
-            const cardRect = {...card.place, ...card.span};
-            if (card.place.group == null) return !overlaps(rect, cardRect);
-            return card.place.group !== id || fits(cardRect, rect.w, rect.h - 1);
+/**
+ * Whether a group can have a rect. In `mode` a folder is exactly as large as
+ * its mode and an area needs a heading row and a body row. Members of a group
+ * that changes mode move with it, so they do not have to fit the new rect;
+ * a folder's members are a list and never do.
+ */
+export function validGroup(layout, rect, id = null, mode = "expanded") {
+    const size = FOLDER_SIZES[mode];
+    const shaped = size ? rect.w === size[0] && rect.h === size[1] : rect.h >= 2;
+    if (!shaped || !fits(rect, layout.columns, layout.rows)
+        || layout.groups.some(group => group.id !== id && overlaps(rect, group.rect))) return false;
+    const reshaping = layout.groups.find(group => group.id === id)?.display_mode !== mode;
+    return layout.cards.every(card => {
+        if (card.place.kind !== "grid") return true;
+        const cardRect = {...card.place, ...card.span};
+        if (card.place.group == null) return !overlaps(rect, cardRect);
+        if (card.place.group === id) return !!size || reshaping || fits(cardRect, rect.w, rect.h - 1);
+        return true;
+    });
+}
+
+/**
+ * Row-major first-fit placement, the order an area lays members out in. With
+ * no height limit every size finds a place, or `null` when it is wider than
+ * the area.
+ */
+export function stream(spans, width, height = MAX_ROWS) {
+    const taken = new Set();
+    return spans.map(span => {
+        if (span.w > width || span.h > height) return null;
+        for (let y = 0; y + span.h <= height; y++) {
+            for (let x = 0; x + span.w <= width; x++) {
+                let free = true;
+                for (let dy = 0; free && dy < span.h; dy++) {
+                    for (let dx = 0; dx < span.w; dx++) if (taken.has(`${x + dx},${y + dy}`)) { free = false; break; }
+                }
+                if (!free) continue;
+                for (let dy = 0; dy < span.h; dy++) for (let dx = 0; dx < span.w; dx++) taken.add(`${x + dx},${y + dy}`);
+                return {x, y};
+            }
+        }
+        return null;
+    });
+}
+
+/** Whether a group's members fit an area's cells, and where each goes. */
+export function expandPlan(layout, group, rect) {
+    const list = members(layout, group);
+    const places = rect.h >= 2 ? stream(list.map(card => card.span), rect.w, rect.h - 1) : [];
+    const placements = Object.fromEntries(list.map((card, index) => [card.id, places[index]]));
+    return {valid: places.every(Boolean), placements};
+}
+
+/**
+ * The first free cell for a size, reading outward from `from`: the columns
+ * from the origin's to the right edge, in its row and the rows below; then
+ * the columns to the left of it; then the rows above.
+ */
+export function freeFrom(layout, span, from) {
+    const free = (x, y) => previewCard(layout, gridPlace(null, x, y), span).valid;
+    const start = Math.max(0, from.x);
+    const last = layout.rows - span.h; // the lowest row the size still fits in
+    const top = Math.min(Math.max(0, from.y), last + 1);
+    const scan = (rows, fromX, toX) => {
+        for (const y of rows) {
+            for (let x = fromX; x + span.w <= toX; x++) if (free(x, y)) return gridPlace(null, x, y);
+        }
+        return null;
+    };
+    const below = Array.from({length: Math.max(0, last + 1 - top)}, (_, index) => top + index);
+    const above = Array.from({length: top}, (_, index) => top - 1 - index);
+    return scan(below, start, layout.columns) ?? scan(below, 0, start)
+        ?? scan(above, start, layout.columns) ?? scan(above, 0, start);
+}
+
+/**
+ * The folder stacking a dragged card onto `target` makes. The target keeps its
+ * cell where it can: a 2×2 folder is tried in the four positions that keep
+ * the target inside, then a 1×1 one on the target's own cell.
+ */
+export function stackCandidate(layout, dragged, target) {
+    if (!target || target.id === dragged.id) return null;
+    const {x, y} = target.place;
+    const rest = {...layout, cards: layout.cards.filter(card => card.id !== dragged.id && card.id !== target.id)};
+    // `[dx, dy]` puts the target in tile `index` of the folder.
+    for (const [dx, dy] of [[0, 0], [-1, 0], [0, -1], [-1, -1]]) {
+        const rect = {x: x + dx, y: y + dy, w: 2, h: 2};
+        if (validGroup(rest, rect, null, "large")) {
+            // The target leads unless it would have to move out of the first tile.
+            return {mode: "large", rect, members: dx || dy ? [dragged.id, target.id] : [target.id, dragged.id]};
+        }
+    }
+    const rect = {x, y, w: 1, h: 1};
+    return validGroup(rest, rect, null, "compact") ? {mode: "compact", rect, members: [target.id, dragged.id]} : null;
+}
+
+/**
+ * A rect for switching a group to `mode`: at its present position where that
+ * works, else the first place in the viewport, else anywhere on the canvas.
+ * `null` when nothing fits and the user has to choose.
+ */
+export function modeCandidate(layout, group, mode, viewport) {
+    const sizes = FOLDER_SIZES[mode];
+    const spans = members(layout, group).map(card => card.span);
+    const rects = (x, y) => {
+        if (sizes) return [{x, y, w: sizes[0], h: sizes[1]}];
+        // An area tries a near-square shape first, then its present width, then narrower ones.
+        const count = Math.max(1, spans.length);
+        const widths = [...new Set([Math.min(6, Math.ceil(Math.sqrt(count))), group.rect.w, 1, 2, 3, 4, 6, 8])];
+        return widths.map(w => {
+            const places = stream(spans, w);
+            const rows = Math.max(1, ...places.map((place, index) => place ? place.y + spans[index].h : 0));
+            return {x, y, w, h: rows + 1};
         });
+    };
+    const ok = rect => validGroup(layout, rect, group.id, mode) && (sizes || expandPlan(layout, group, rect).valid);
+    const {x, y} = group.rect;
+    const here = rects(x, y).find(ok);
+    if (here) return here;
+    return scanGrid({w: layout.columns, h: layout.rows}, viewport, (cx, cy) => rects(cx, cy).find(ok) ?? null)
+        ?? scanGrid({w: layout.columns, h: layout.rows}, null, (cx, cy) => rects(cx, cy).find(ok) ?? null);
 }
 
 export function scanGrid(limit, viewport, visit) {
@@ -82,6 +271,7 @@ export function scanGrid(limit, viewport, visit) {
     return null;
 }
 
+/** A cell's place in the viewport, or anywhere once `anywhere` allows it. */
 export function firstFree(layout, group, span, viewport, card, anywhere = false) {
     const limit = bounds(layout, group);
     const search = (x, y) => {
@@ -105,23 +295,29 @@ export function groupCandidate(layout, viewport) {
     return {x: viewport.x, y: viewport.y, w: 3, h: 3};
 }
 
+/**
+ * Where each member goes when a group is dissolved. An area's members keep
+ * the cells they had. A folder's stream out from where it stood, each at its
+ * own size.
+ */
 export function dissolvePlan(layout, group) {
-    const members = layout.cards.filter(card => card.place.group === group.id)
-        .sort((a, b) => b.span.w * b.span.h - a.span.w * a.span.h);
+    const list = members(layout, group);
     const outside = layout.cards.filter(card => card.place.group !== group.id);
     const rest = {...layout, groups: layout.groups.filter(item => item.id !== group.id), cards: [...outside]};
+    const folder = isFolder(group);
+    // The largest go first, so the rest can fill what is left around them.
+    const ordered = folder ? list : [...list].sort((a, b) => b.span.w * b.span.h - a.span.w * a.span.h);
     const placements = {};
     let valid = true;
-    for (const card of members) {
-        const original = positionRect(layout, card.place, {});
+    for (const card of ordered) {
+        const original = folder ? group.rect : canvasPlace(layout, card.place);
         const place = gridPlace(null, original.x, original.y);
-        const candidate = previewCard(rest, place, card.span).valid
-            ? place : firstFree(rest, null, card.span);
+        const candidate = previewCard(rest, place, card.span).valid ? place : freeFrom(rest, card.span, original);
         valid = valid && !!candidate;
         placements[card.id] = candidate ?? place;
         if (candidate) rest.cards.push({...card, place: candidate});
     }
-    return {rest, outside, members, placements, valid};
+    return {rest, outside, members: ordered, placements, valid};
 }
 
 /**

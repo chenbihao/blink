@@ -379,3 +379,197 @@ fn layout_lock_leaves_rebinding_available() {
             .is_ok()
     );
 }
+
+const LARGE: Rect = Rect {
+    x: 0,
+    y: 2,
+    w: 2,
+    h: 2,
+};
+const COMPACT: Rect = Rect {
+    x: LARGE.x,
+    y: LARGE.y,
+    w: 1,
+    h: 1,
+};
+
+fn folder(layout: &Layout, title: &str, mode: DisplayMode, members: &[u32]) -> Layout {
+    layout
+        .edit(
+            layout.revision,
+            Edit::CreateFolder {
+                title: title.into(),
+                mode,
+                rect: match mode {
+                    DisplayMode::Compact => COMPACT,
+                    _ => LARGE,
+                },
+                members: members.to_vec(),
+            },
+            None,
+        )
+        .unwrap()
+        .0
+}
+
+fn inside(layout: &Layout, group: u32) -> Vec<(u32, u32)> {
+    layout
+        .members(group)
+        .iter()
+        .map(|card| {
+            let Place::Grid { x, .. } = card.place else {
+                panic!("a folder member has a list position");
+            };
+            (card.id, x)
+        })
+        .collect()
+}
+
+fn entry(group: u32, x: u32) -> Place {
+    Place::Grid { group: Some(group), x, y: 0 }
+}
+
+#[test]
+fn a_folder_lists_its_members_and_closes_the_gap_when_one_leaves() {
+    let layout = add(&add(&add(&add(&Layout::default(), grid(0, 0, None)), grid(1, 0, None)),
+        grid(2, 0, None)), grid(3, 0, None));
+    let layout = folder(&layout, "Tools", DisplayMode::Large, &[1, 2]);
+    layout.validate().unwrap();
+    assert_eq!(layout.groups[0].display_mode, DisplayMode::Large);
+    assert_eq!(inside(&layout, 5), [(1, 0), (2, 1)]);
+
+    // A position is an insertion point: the members after it move down.
+    let layout = layout.edit(layout.revision, Edit::Move { id: 3, place: entry(5, 1) }, None).unwrap().0;
+    let layout = add(&layout, entry(5, 0));
+    assert_eq!(inside(&layout, 5), [(6, 0), (1, 1), (3, 2), (2, 3)]);
+    assert_eq!(
+        layout.edit(layout.revision, Edit::Add {
+            selection: 1, title: "x".into(), place: entry(5, 9), duplicate: true,
+        }, Some(target())).unwrap_err(),
+        LayoutError::NoSpace
+    );
+    assert_eq!(
+        layout.edit(layout.revision, Edit::Add {
+            selection: 1, title: "x".into(), place: grid(0, 1, Some(5)), duplicate: true,
+        }, Some(target())).unwrap_err(),
+        LayoutError::NoSpace
+    );
+
+    let layout = layout.edit(layout.revision, Edit::Move { id: 3, place: grid(5, 0, None) }, None).unwrap().0;
+    assert_eq!(inside(&layout, 5), [(6, 0), (1, 1), (2, 2)]);
+    let layout = layout.edit(layout.revision, Edit::Remove { id: 1 }, None).unwrap().0;
+    assert_eq!(inside(&layout, 5), [(6, 0), (2, 1)]);
+
+    // The folder stays until its last member leaves, then it goes with it.
+    let layout = layout.edit(layout.revision, Edit::Move { id: 6, place: grid(6, 0, None) }, None).unwrap().0;
+    assert_eq!(inside(&layout, 5), [(2, 0)]);
+    let emptied = layout.edit(layout.revision, Edit::Move { id: 2, place: Place::Dock { index: 0 } }, None).unwrap().0;
+    assert!(emptied.groups.is_empty());
+    assert_eq!(emptied.cards.iter().find(|card| card.id == 2).unwrap().place, Place::Dock { index: 0 });
+    let (restored, focus) = emptied.restored(&layout).unwrap();
+    assert_eq!((focus, restored.groups.len()), (Some(2), 1));
+    assert_eq!(inside(&restored, 5), [(2, 0)]);
+    restored.validate().unwrap();
+}
+
+#[test]
+fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
+    let area = Rect { x: 0, y: 0, w: 3, h: 4 };
+    let mut layout = Layout::default().edit(0, Edit::CreateGroup { title: "Work".into(), rect: area }, None).unwrap().0;
+    for (x, y) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
+        layout = add(&layout, grid(x, y, Some(1)));
+    }
+    let compact = Rect { x: 0, y: 0, w: 1, h: 1 };
+    let folded = layout.edit(layout.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Compact, rect: compact }, None).unwrap().0;
+    assert_eq!(folded.groups[0], Group { id: 1, title: "Work".into(), rect: compact, display_mode: DisplayMode::Compact });
+    assert_eq!(inside(&folded, 1), [(2, 0), (3, 1), (4, 2), (5, 3), (6, 4)]);
+    // Switching between folder sizes only moves and resizes the folder.
+    let large = folded.edit(folded.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Large, rect: LARGE }, None).unwrap().0;
+    assert_eq!((inside(&large, 1), large.groups[0].rect), (inside(&folded, 1), LARGE));
+
+    let tall = Rect { x: 0, y: 0, w: 2, h: 4 };
+    let expanded = large.edit(large.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Expanded, rect: tall }, None).unwrap().0;
+    let cells = [(2, 0, 0), (3, 1, 0), (4, 0, 1), (5, 1, 1), (6, 0, 2)];
+    for (id, x, y) in cells {
+        assert_eq!(expanded.cards[id as usize - 2].place, grid(x, y, Some(1)));
+    }
+    // Too little room leaves the folder as it was.
+    assert_eq!(
+        large.edit(large.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Expanded, rect: LARGE }, None).unwrap_err(),
+        LayoutError::NoSpace
+    );
+    // A wide member keeps its size and takes the first gap that fits it.
+    let wide = Rect { x: 5, y: 0, w: 4, h: 3 };
+    let mut layout = expanded.edit(expanded.revision, Edit::CreateGroup { title: "Wide".into(), rect: wide }, None).unwrap().0;
+    for (x, y, span) in [(0, 0, Span::SINGLE), (1, 0, Span { w: 2, h: 2 }), (3, 0, Span::SINGLE), (0, 1, Span::SINGLE)] {
+        let next = add(&layout, grid(x, y, Some(7)));
+        let id = next.next_id - 1;
+        layout = next.edit(next.revision, Edit::Resize { id, span }, None).unwrap().0;
+    }
+    let list = layout.edit(layout.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Compact, rect: Rect { x: 5, y: 0, w: 1, h: 1 } }, None).unwrap().0;
+    assert_eq!(inside(&list, 7), [(8, 0), (9, 1), (10, 2), (11, 3)]);
+    let narrow = Rect { x: 5, y: 0, w: 2, h: 4 };
+    assert_eq!(
+        list.edit(list.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Expanded, rect: narrow }, None).unwrap_err(),
+        LayoutError::NoSpace
+    );
+    let back = list.edit(list.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Expanded, rect: wide }, None).unwrap().0;
+    assert_eq!(back.cards[5..9], layout.cards[5..9]);
+    // Nothing in it, nothing to fold.
+    let empty = Layout::default().edit(0, Edit::CreateGroup { title: "Empty".into(), rect: area }, None).unwrap().0;
+    assert_eq!(
+        empty.edit(1, Edit::SetGroupMode { id: 1, mode: DisplayMode::Large, rect: LARGE }, None).unwrap_err(),
+        LayoutError::Invalid
+    );
+}
+
+#[test]
+fn drops_join_a_folder_after_its_members_without_running_out_of_room() {
+    let layout = add(&add(&Layout::default(), grid(0, 0, None)), grid(1, 0, None));
+    let layout = folder(&layout, "Tools", DisplayMode::Large, &[1, 2]);
+    let viewport = Rect { x: 0, y: 0, w: 12, h: 6 };
+    let rows = layout.plan_drop(viewport, entry(3, 2), vec![web_drop("a"), web_drop("b"), web_drop("c"), web_drop("d")]).unwrap();
+    assert!(rows.iter().all(|row| row.status == DropStatus::Ready && row.place.is_some()));
+    assert_eq!(rows.iter().filter_map(|row| row.place).collect::<Vec<_>>(),
+        [entry(3, 2), entry(3, 3), entry(3, 4), entry(3, 5)]);
+    assert_eq!(layout.plan_drop(viewport, entry(3, 3), vec![web_drop("a")]).err(), Some(LayoutError::NoSpace));
+    let (next, _) = layout.commit_drop(layout.revision, rows.iter().filter_map(|row| row.placement.clone()).collect(), entry(3, 2), false).unwrap();
+    assert_eq!(inside(&next, 3), [(1, 0), (2, 1), (4, 2), (5, 3), (6, 4), (7, 5)]);
+    next.validate().unwrap();
+}
+
+#[test]
+fn a_folder_member_swaps_with_a_card_of_the_same_size_on_the_grid() {
+    let layout = add(&add(&add(&Layout::default(), grid(0, 0, None)), grid(1, 0, None)), grid(4, 0, None));
+    let layout = folder(&layout, "Tools", DisplayMode::Large, &[1, 2]);
+    // Card 3 takes the leaving member's position in the folder.
+    let swapped = layout.edit(layout.revision, Edit::Move { id: 1, place: grid(4, 0, None) }, None).unwrap().0;
+    assert_eq!(inside(&swapped, 4), [(3, 0), (2, 1)]);
+    assert_eq!(swapped.cards[0].place, grid(4, 0, None));
+    assert_eq!(swapped.groups[0], layout.groups[0]);
+    // A folder offers a list position, so nothing swaps into one.
+    let again = swapped.edit(swapped.revision, Edit::Move { id: 2, place: entry(4, 0) }, None).unwrap().0;
+    assert_eq!(inside(&again, 4), [(2, 0), (3, 1)]);
+    assert_eq!(layout.edit(layout.revision, Edit::Move { id: 1, place: entry(9, 0) }, None).unwrap_err(), LayoutError::NoSpace);
+}
+
+#[test]
+fn a_folder_must_have_the_shape_of_its_mode_and_a_dense_list_of_members() {
+    let layout = folder(&add(&Layout::default(), grid(0, 0, None)), "Tools", DisplayMode::Compact, &[1]);
+    layout.validate().unwrap();
+    let mut broken = layout.clone();
+    broken.groups[0].rect.w = 2;
+    assert_eq!(broken.validate().unwrap_err(), LayoutError::Invalid);
+    for place in [grid(0, 1, Some(2)), grid(1, 0, Some(2)), Place::Grid { group: Some(7), x: 0, y: 0 }, Place::Dock { index: 0 }] {
+        let mut broken = layout.clone();
+        broken.cards[0].place = place;
+        assert!(broken.validate().is_err(), "{place:?}");
+    }
+    // Layouts saved before folders existed are expanded areas.
+    let mut saved = serde_json::to_value(&layout).unwrap();
+    saved["groups"][0].as_object_mut().unwrap().remove("display_mode");
+    saved["groups"][0]["rect"] = serde_json::json!({ "x": 0, "y": 2, "w": 2, "h": 2 });
+    let upgraded: Layout = serde_json::from_value(saved).unwrap();
+    assert_eq!(upgraded.groups[0].display_mode, DisplayMode::Expanded);
+    upgraded.validate().unwrap();
+}

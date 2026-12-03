@@ -1,7 +1,10 @@
 import * as view from "./view.js";
 import {editInline} from "./inline-edit.js";
 import {action, control, number, text} from "./controls.js";
-import {dissolvePlan, dockPlace, dropOutcome, firstFree, gridPlace, positionRect, previewCard, SINGLE} from "./layout.js";
+import {
+    dissolvePlan, dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, modeCandidate,
+    previewCard, SINGLE,
+} from "./layout.js";
 import {placeLabel} from "./labels.js";
 import {groupForm, placeForm} from "./place-form.js";
 import {closePopover, keepClear, openPopover} from "./popover.js";
@@ -136,7 +139,9 @@ export function chooseSidebarNote(notes, run) {
 
 export function createDialogs({state, commit, pick, isCurrent, busy}) {
     const forms = {state, busy};
-    const nodeOf = id => document.querySelector(`[data-object="${id}"]`);
+    // A card can be on show twice, in a folder and in its flyout: the one asked is the one with focus.
+    const nodeOf = id => String(document.activeElement?.dataset?.object) === String(id)
+        ? document.activeElement : document.querySelector(`[data-object="${id}"]`);
 
     function offerSelection(selection, {group = null, preferred = null, duplicate = false, at} = {}) {
         close();
@@ -154,7 +159,10 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
         setup(tr(card ? "rebind" : "add"));
         if (card) paragraph(card.title);
         const start = state();
-        const position = preferred ?? firstFree(start.layout, group, SINGLE, group == null ? view.viewport() : null);
+        // A picker result lands in the first free cell; in a folder, at the end of its list.
+        const folder = groupOf(start.layout, group);
+        const position = preferred ?? (isFolder(folder) ? folderPlace(start.layout, folder)
+            : firstFree(start.layout, group, SINGLE, group == null ? view.viewport() : null));
         if (!card && position && previewCard(start.layout, position, SINGLE).valid) {
             paragraph(tr("searchPlacement", {place: placeLabel(start.layout, position)}));
             view.showPlace(start.layout, position, SINGLE, {valid: true});
@@ -293,7 +301,7 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
                         for (const [index, location] of locations) {
                             location.textContent = checks.get(index).checked ? placeLabel(layout, plan.rows[index].place) : tr("dropSkipped");
                         }
-                        view.showRects(selected.map(index => positionRect(layout, plan.rows[index].place, SINGLE)), true);
+                        view.showPlaces(layout, selected.map(index => plan.rows[index].place), SINGLE);
                     }
                     keepClear(view.previewNodes());
                 }
@@ -354,6 +362,27 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
         });
     }
 
+    /** An area becomes a folder: a large one where it has room, else a small one, else wherever the user says. */
+    function fold(group, at) {
+        const {layout} = state();
+        const fit = ["large", "compact"]
+            .map(mode => [mode, modeCandidate(layout, group, mode, view.viewport())]).find(([, rect]) => rect);
+        return fit ? changeMode(group, fit[0], at, fit[1]) : changeMode(group, "large", at);
+    }
+
+    /** Give a group another shape where it stands, or where it fits, or ask where that should be. */
+    function changeMode(group, mode, at, rect = null) {
+        const {layout} = state();
+        const target = rect ?? modeCandidate(layout, group, mode, view.viewport());
+        if (target) return commit({kind: "set_group_mode", id: group.id, mode, rect: target});
+        groupForm(forms, {
+            group, mode: "mode", display: mode, at,
+            title: tr(mode === "expanded" ? "expandFolder" : mode === "large" ? "makeLarge" : "makeCompact"),
+            apply: place => commit({kind: "set_group_mode", id: group.id, mode, rect: place}),
+        });
+        return Promise.resolve(false);
+    }
+
     /** Every member keeps or finds a cell, so the group dissolves without asking. */
     function dissolve(group, at) {
         const {rest, outside, members, placements, valid} = dissolvePlan(state().layout, group);
@@ -406,5 +435,6 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
         actions.firstElementChild.focus();
     }
 
-    return {pickTarget, offerSelection, settleDrop, choosePlace, rename, resizeCard, groupRect, dissolve, showSource};
+    return {pickTarget, offerSelection, settleDrop, choosePlace, rename, resizeCard, groupRect, fold, changeMode,
+        dissolve, showSource};
 }

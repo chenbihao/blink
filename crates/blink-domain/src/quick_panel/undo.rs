@@ -23,6 +23,8 @@ pub enum UndoKind {
     Resize,
     Rename,
     Group,
+    Folder,
+    Mode,
 }
 
 impl UndoKind {
@@ -36,6 +38,8 @@ impl UndoKind {
             Edit::Resize { .. } => Some(Self::Resize),
             Edit::Rename { .. } => Some(Self::Rename),
             Edit::CreateGroup { .. } | Edit::SetGroupRect { .. } => Some(Self::Group),
+            Edit::CreateFolder { .. } => Some(Self::Folder),
+            Edit::SetGroupMode { .. } => Some(Self::Mode),
             Edit::Dissolve { .. } => Some(Self::Dissolve),
             Edit::Lock { .. } | Edit::Rebind { .. } | Edit::ShareUrl { .. }
             | Edit::RestoreBinding { .. } => None,

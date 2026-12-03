@@ -121,12 +121,22 @@ impl Layout {
         limit: usize,
     ) -> Result<VecDeque<Place>, LayoutError> {
         let area = if let Some(group) = group {
-            let rect = self
+            let target = self
                 .groups
                 .iter()
                 .find(|g| g.id == group)
-                .ok_or(LayoutError::Invalid)?
-                .rect;
+                .ok_or(LayoutError::Invalid)?;
+            if target.display_mode.folded() {
+                // A folder holds a list, so every row simply takes the next position.
+                let taken = self.members(group).len();
+                if y != 0 || x > taken as u32 {
+                    return Err(LayoutError::NoSpace);
+                }
+                return Ok((x..x.saturating_add(limit as u32))
+                    .map(|x| Place::Grid { group: Some(group), x, y: 0 })
+                    .collect());
+            }
+            let rect = target.rect;
             Rect {
                 x: 0,
                 y: 0,

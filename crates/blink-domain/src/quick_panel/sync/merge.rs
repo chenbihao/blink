@@ -117,7 +117,17 @@ pub fn merge(
         choices,
         conflicts: Vec::new(),
     };
-    let mut layout = PortableLayout::default();
+    let mut layout = PortableLayout {
+        // Workspaces belong to a later build. This build has none of its own,
+        // so the remote ones are kept as they are; only a snapshot that never
+        // knew about them leaves the shared baseline in place.
+        workspaces: if remote.workspaces.is_empty() {
+            base.workspaces.clone()
+        } else {
+            remote.workspaces.clone()
+        },
+        ..PortableLayout::default()
+    };
     for id in keys(&base.groups, &local.groups, &remote.groups) {
         let (b, l, r) = (
             base.groups.get(id),
@@ -126,10 +136,14 @@ pub fn merge(
         );
         let title = l.or(r).map(|group| group.title.as_str());
         let group = match (b, l, r) {
-            (Some(b), Some(l), Some(r)) => Some(SharedGroup {
-                title: decisions.value(id, Field::Title, title, &b.title, &l.title, &r.title),
-                rect: decisions.value(id, Field::GroupRect, title, &b.rect, &l.rect, &r.rect),
-            }),
+            (Some(b), Some(l), Some(r)) => {
+                let shape = decisions.value(id, Field::GroupRect, title, &b.shape(), &l.shape(), &r.shape());
+                Some(SharedGroup {
+                    title: decisions.value(id, Field::Title, title, &b.title, &l.title, &r.title),
+                    rect: shape.rect,
+                    display_mode: shape.display_mode,
+                })
+            }
             _ => decisions
                 .value(id, Field::Group, title, &b, &l, &r)
                 .cloned(),
@@ -210,6 +224,9 @@ pub fn merge(
     let secondary = if std::ptr::eq(primary, &l) { &r } else { &l };
     layout.dock = combine_dock_orders(primary, secondary);
 
+    // A folder's list and the cells of an area follow from the merge itself.
+    // Only what still does not fit afterwards is a placement to decide on.
+    geometry::settle(&mut layout);
     if decisions.conflicts.is_empty() && layout.validate().is_err() {
         let local = geometry::resolve(&layout, local);
         let remote = geometry::resolve(&layout, remote);

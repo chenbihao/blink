@@ -7,6 +7,7 @@ pub(crate) mod sidebar;
 mod sidebar_store;
 mod store;
 pub(crate) mod sync;
+mod usage;
 
 use blink_domain::quick_panel::{Edit, Target, display_title, shell_app_path};
 use serde::Serialize;
@@ -830,7 +831,13 @@ pub async fn quick_panel_open(
             }
             _ => ("open_path", serde_json::json!({"path": target.path()})),
         };
-        tauri::async_runtime::block_on(invoke_local(&handle, capability, args)).map_err(|_| {
+        let opened = tauri::async_runtime::block_on(invoke_local(&handle, capability, args));
+        // Showing a file in Explorer is not using it. Only a launch counts,
+        // and it counts once the target has actually opened.
+        if opened.is_ok() && !reveal {
+            in_flight.store.record_launch(id);
+        }
+        opened.map_err(|_| {
             tracing::debug!(id, capability, "quick panel target open failed");
             "open_failed".to_owned()
         })
@@ -844,6 +851,30 @@ pub async fn quick_panel_open(
         session.opening.remove(&id);
     }
     result
+}
+
+/// Choose whether a folder orders its members by hand or by how often they open.
+#[tauri::command]
+pub async fn quick_panel_set_sort_mode(
+    window: WebviewWindow,
+    epoch: u64,
+    group: u32,
+    mode: usage::SortMode,
+) -> Result<usage::Usage, String> {
+    let state = require_panel(&window)?;
+    blocking(move || {
+        {
+            let session = state.session.lock().unwrap();
+            if session.epoch != epoch || session.stage != Stage::Shown {
+                return Err("old_session".into());
+            }
+        }
+        state
+            .store
+            .set_sort_mode(group, mode)
+            .map_err(layout_error)
+    })
+    .await
 }
 
 #[cfg(test)]

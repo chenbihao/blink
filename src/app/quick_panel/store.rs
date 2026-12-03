@@ -10,6 +10,8 @@ use std::{
 };
 use thiserror::Error;
 
+use super::usage::{SortMode, Usage, UsageStore};
+
 #[derive(Debug, Error)]
 pub(super) enum StoreError {
     #[error(transparent)]
@@ -38,6 +40,8 @@ pub(crate) struct Snapshot {
     recovery: Option<Recovery>,
     /// The edit `Ctrl+Z` reverses next.
     undo: Option<UndoInfo>,
+    /// Launch counts and sort orders, kept apart from the layout.
+    usage: Usage,
 }
 
 #[derive(Serialize)]
@@ -83,11 +87,13 @@ enum History {
 pub(super) struct Store {
     directory: PathBuf,
     loaded: Mutex<Option<Loaded>>,
+    usage: UsageStore,
 }
 
 impl Store {
     pub(super) fn new(directory: PathBuf) -> Self {
         Self {
+            usage: UsageStore::new(directory.join("usage.json")),
             directory,
             loaded: Mutex::new(None),
         }
@@ -159,18 +165,47 @@ impl Store {
 
     pub(super) fn snapshot(&self) -> Snapshot {
         let mut cell = self.loaded.lock().unwrap();
-        match cell.get_or_insert_with(|| self.load()) {
-            Loaded::Writable(state) => Snapshot {
-                layout: Some(state.layout.clone()),
-                recovery: None,
-                undo: state.undo.latest(),
-            },
-            Loaded::Blocked(reason, layout) => Snapshot {
-                layout: layout.clone(),
-                recovery: Some(*reason),
-                undo: None,
-            },
+        let mut next_id = u32::MAX;
+        let (layout, recovery, undo) = match cell.get_or_insert_with(|| self.load()) {
+            Loaded::Writable(state) => {
+                next_id = state.layout.next_id();
+                (
+                    Some(state.layout.clone()),
+                    None,
+                    state.undo.latest(),
+                )
+            }
+            Loaded::Blocked(reason, layout) => {
+                next_id = layout.as_ref().map_or(next_id, Layout::next_id);
+                (layout.clone(), Some(*reason), None)
+            }
+        };
+        Snapshot {
+            layout,
+            recovery,
+            undo,
+            usage: self.usage.view(next_id),
         }
+    }
+
+    /// Count one opening of a shortcut. It changes no layout revision.
+    pub(super) fn record_launch(&self, card: u32) {
+        let next_id = match self.writable_layout() {
+            Ok(layout) => layout.next_id(),
+            Err(error) => {
+                tracing::debug!(card, %error, "quick panel launch not counted");
+                return;
+            }
+        };
+        self.usage.record(card, next_id);
+    }
+
+    /// Choose how a folder orders its members.
+    pub(super) fn set_sort_mode(&self, folder: u32, mode: SortMode) -> Result<Usage, StoreError> {
+        let next_id = self.writable_layout()?.next_id();
+        self.usage.set_sort_mode(folder, mode);
+        tracing::debug!(folder, ?mode, "quick panel folder sort order changed");
+        Ok(self.usage.view(next_id))
     }
 
     pub(super) fn edit(
@@ -333,10 +368,12 @@ impl Store {
             on_disk: true,
             undo: Undo::default(),
         }));
+        let next_id = layout.next_id();
         Ok(Snapshot {
             layout: Some(layout),
             recovery: None,
             undo: None,
+            usage: self.usage.view(next_id),
         })
     }
 
@@ -407,7 +444,9 @@ fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
 
 fn valid_layout(value: serde_json::Value) -> Option<Layout> {
     let mut layout: Layout = serde_json::from_value(value).ok()?;
-    if matches!(layout.schema_version, 1 | 2) {
+    // Each earlier schema only added fields that read as their defaults, and
+    // every group without a mode is an area.
+    if matches!(layout.schema_version, 1 | 2 | 3) {
         layout.schema_version = SCHEMA_VERSION;
     }
     layout.validate().ok()?;
@@ -452,7 +491,7 @@ fn timestamp() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blink_domain::quick_panel::sync::PortableLayout;
+    use blink_domain::quick_panel::{DisplayMode, sync::PortableLayout};
 
     const DEVICE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -678,5 +717,74 @@ mod tests {
         assert_eq!(merged.cards.len(), 2);
         let state = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
         assert!(!state.contains("removed") && !state.contains("undo"));
+    }
+
+    #[test]
+    fn a_layout_saved_before_folders_existed_opens_as_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        store.edit(0, Edit::CreateGroup {
+            title: "Work".into(),
+            rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+        }, None).unwrap();
+        let placed = store.edit(1, Edit::Add {
+            selection: 0,
+            title: "Inside".into(),
+            place: Place::Grid { group: Some(1), x: 0, y: 0 },
+            duplicate: false,
+        }, Some(file("inside"))).unwrap().layout;
+        // What 0.30.7 wrote down: no group had a display mode.
+        let mut legacy = serde_json::to_value(&placed).unwrap();
+        legacy["schema_version"] = serde_json::json!(3);
+        for group in legacy["groups"].as_array_mut().unwrap() {
+            group.as_object_mut().unwrap().remove("display_mode");
+        }
+        write_json(&directory.path().join("state.json"), &legacy).unwrap();
+        let reopened = Store::new(directory.path().into());
+        let snapshot = reopened.snapshot();
+        assert!(snapshot.recovery.is_none());
+        let layout = snapshot.layout.unwrap();
+        assert_eq!(layout.schema_version, SCHEMA_VERSION);
+        assert_eq!(layout.groups[0].display_mode, DisplayMode::Expanded);
+        assert_eq!((layout.cards, layout.bindings), (placed.cards, placed.bindings));
+        // A folder is a shape an older build cannot read, so it moves the schema on.
+        let folded = reopened.edit(layout.revision, Edit::SetGroupMode {
+            id: 1,
+            mode: DisplayMode::Compact,
+            rect: Rect { x: 0, y: 0, w: 1, h: 1 },
+        }, None).unwrap().layout;
+        assert_eq!(folded.schema_version, SCHEMA_VERSION);
+        let saved = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
+        assert!(saved.contains("\"display_mode\": \"compact\""));
+    }
+
+    #[test]
+    fn launch_counts_and_sort_orders_never_change_the_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        store.edit(0, Edit::CreateGroup {
+            title: "Work".into(),
+            rect: Rect { x: 4, y: 0, w: 2, h: 2 },
+        }, None).unwrap();
+        let placed = add(&store, 1, "one", Place::Grid { group: None, x: 0, y: 0 });
+        store.record_launch(2);
+        store.record_launch(2);
+        let usage = store.set_sort_mode(1, SortMode::Frequent).unwrap();
+        assert_eq!(usage.cards[&2].hit_count, 2);
+        assert_eq!(usage.folders[&1], SortMode::Frequent);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.layout.unwrap().revision, placed.revision);
+        assert_eq!(serde_json::to_value(&snapshot.usage).unwrap(), serde_json::to_value(&usage).unwrap());
+
+        // Both outlive a restart, in a file of their own.
+        let reopened = Store::new(directory.path().into());
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.usage, usage);
+        let names: Vec<_> = std::fs::read_dir(directory.path()).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"usage.json".to_owned()), "{names:?}");
+        let state = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
+        assert!(!state.contains("hit_count") && !state.contains("sort_mode"));
     }
 }

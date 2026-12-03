@@ -3,14 +3,17 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 mod drop_plan;
+mod folder;
 pub mod sync;
 mod target;
 mod undo;
 pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
+pub use folder::DisplayMode;
 pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
 pub use undo::{Undo, UndoInfo, UndoKind};
 
-pub const SCHEMA_VERSION: u32 = 3;
+/// Version 4 gave groups a display mode: an area, or a folder holding a list.
+pub const SCHEMA_VERSION: u32 = 4;
 pub const OPEN_CAPABILITY: &str = "open_quick_panel";
 pub const CHORD_ID: &str = "quick_panel";
 const MAX_COLUMNS: u32 = 128;
@@ -67,6 +70,7 @@ impl Span {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Place {
+    /// Inside a folder `x` is the member's position in its list and `y` is 0.
     Grid { group: Option<u32>, x: u32, y: u32 },
     Dock { index: usize },
 }
@@ -84,6 +88,9 @@ pub struct Group {
     pub id: u32,
     pub title: String,
     pub rect: Rect,
+    /// Groups saved before folders existed are expanded areas.
+    #[serde(default)]
+    pub display_mode: DisplayMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +189,19 @@ pub enum Edit {
         id: u32,
         rect: Rect,
     },
+    /// Gather existing cards into a new folder, in the given order.
+    CreateFolder {
+        title: String,
+        mode: DisplayMode,
+        rect: Rect,
+        members: Vec<u32>,
+    },
+    /// Turn an area into a folder or back. Members keep their order.
+    SetGroupMode {
+        id: u32,
+        mode: DisplayMode,
+        rect: Rect,
+    },
     Dissolve {
         id: u32,
         placements: HashMap<u32, Place>,
@@ -189,6 +209,11 @@ pub enum Edit {
 }
 
 impl Layout {
+    /// One past the largest identity handed out. Identities never come back.
+    pub fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
     pub fn validate(&self) -> Result<(), LayoutError> {
         if self.schema_version != SCHEMA_VERSION
             || self.revision > MAX_REVISION
@@ -205,17 +230,25 @@ impl Layout {
         let mut groups = HashMap::new();
         let mut cells = std::collections::HashSet::new();
         let mut dock = std::collections::HashSet::new();
+        // Positions taken in each folder. They have to add up to a dense list.
+        let mut positions: HashMap<u32, Vec<u32>> = HashMap::new();
         for group in &self.groups {
             let rect = group.rect;
+            // A folder is exactly as large as its mode. An area needs a
+            // heading row and at least one row below it.
+            let shaped = group
+                .display_mode
+                .size()
+                .map_or(rect.h >= 2, |size| (rect.w, rect.h) == size);
             if !valid_id(group.id)
                 || !ids.insert(group.id)
                 || !valid_title(&group.title)
-                || rect.h < 2
+                || !shaped
                 || !rect.fits(self.columns, self.rows)
             {
                 return Err(LayoutError::Invalid);
             }
-            groups.insert(group.id, rect);
+            groups.insert(group.id, (rect, group.display_mode));
             occupy(&mut cells, None, rect)?;
         }
         for card in &self.cards {
@@ -236,7 +269,14 @@ impl Layout {
                 Place::Grid { group, x, y } => {
                     let (w, h) = match group {
                         Some(id) => {
-                            let rect = groups.get(&id).ok_or(LayoutError::NoSpace)?;
+                            let (rect, mode) = groups.get(&id).ok_or(LayoutError::NoSpace)?;
+                            if mode.folded() {
+                                if y != 0 {
+                                    return Err(LayoutError::Invalid);
+                                }
+                                positions.entry(id).or_default().push(x);
+                                continue;
+                            }
                             (rect.w, rect.h - 1)
                         }
                         None => (self.columns, self.rows),
@@ -248,6 +288,20 @@ impl Layout {
                     occupy(&mut cells, group, rect)?;
                 }
             }
+        }
+        for taken in positions.values() {
+            let mut sorted = taken.clone();
+            sorted.sort_unstable();
+            if sorted != (0..sorted.len() as u32).collect::<Vec<_>>() {
+                return Err(LayoutError::Invalid);
+            }
+        }
+        // A folder exists to hold something.
+        if groups
+            .iter()
+            .any(|(id, (_, mode))| mode.folded() && !positions.contains_key(id))
+        {
+            return Err(LayoutError::Invalid);
         }
         if !(0..dock.len()).all(|i| dock.contains(&i)) {
             return Err(LayoutError::Invalid);
@@ -368,13 +422,22 @@ impl Layout {
                     .ok_or(LayoutError::Invalid)?;
                 let card = next.cards.remove(index);
                 next.close_dock_gap(card.place);
+                if let Place::Grid { group: Some(group), .. } = card.place {
+                    next.compact(group);
+                    next.drop_empty_folder(group);
+                }
                 next.archive_synced_binding(id);
                 next.bindings.remove(&id);
                 None
             }
             Edit::CreateGroup { title, rect } => {
                 let id = next.allocate()?;
-                next.groups.push(Group { id, title, rect });
+                next.groups.push(Group {
+                    id,
+                    title,
+                    rect,
+                    display_mode: DisplayMode::Expanded,
+                });
                 Some(id)
             }
             Edit::SetGroupRect { id, rect } => {
@@ -383,6 +446,72 @@ impl Layout {
                     .find(|g| g.id == id)
                     .ok_or(LayoutError::Invalid)?
                     .rect = rect;
+                Some(id)
+            }
+            Edit::CreateFolder {
+                title,
+                mode,
+                rect,
+                members,
+            } => {
+                if !mode.folded() || members.is_empty() {
+                    return Err(LayoutError::Invalid);
+                }
+                let unique: std::collections::HashSet<_> = members.iter().collect();
+                if unique.len() != members.len() {
+                    return Err(LayoutError::Invalid);
+                }
+                let id = next.allocate()?;
+                next.groups.push(Group {
+                    id,
+                    title,
+                    rect,
+                    display_mode: mode,
+                });
+                for (x, member) in members.into_iter().enumerate() {
+                    next.move_card(
+                        member,
+                        Place::Grid {
+                            group: Some(id),
+                            x: x as u32,
+                            y: 0,
+                        },
+                    )?;
+                }
+                Some(id)
+            }
+            Edit::SetGroupMode { id, mode, rect } => {
+                let current = next
+                    .groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .ok_or(LayoutError::Invalid)?
+                    .display_mode;
+                if current != mode {
+                    let order = next.order(id);
+                    if mode.folded() {
+                        if order.is_empty() {
+                            return Err(LayoutError::Invalid);
+                        }
+                        // From here on the members are a list, so say so
+                        // before giving them their positions.
+                        next.groups
+                            .iter_mut()
+                            .find(|g| g.id == id)
+                            .ok_or(LayoutError::Invalid)?
+                            .display_mode = mode;
+                        next.write_order(id, &order);
+                    } else {
+                        next.expand(id, &order, rect)?;
+                    }
+                }
+                let group = next
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.id == id)
+                    .ok_or(LayoutError::Invalid)?;
+                group.rect = rect;
+                group.display_mode = mode;
                 Some(id)
             }
             Edit::Dissolve { id, placements } => {
@@ -424,7 +553,7 @@ impl Layout {
             return Err(LayoutError::Duplicate);
         }
         let id = self.allocate()?;
-        let place = self.insert_place(place)?;
+        let place = self.enter(id, place)?;
         self.cards.push(Card {
             id,
             title,
@@ -477,20 +606,46 @@ impl Layout {
             .count()
     }
 
-    fn insert_place(&mut self, place: Place) -> Result<Place, LayoutError> {
-        if let Place::Dock { index } = place {
-            if index > self.dock_len() {
-                return Err(LayoutError::NoSpace);
-            }
-            for card in &mut self.cards {
-                if let Place::Dock { index: slot } = &mut card.place
-                    && *slot >= index
-                {
-                    *slot += 1;
+    /// The place a card takes among the Dock entries or a folder's members.
+    /// `x` is the position it is inserted at; later ones move down.
+    fn enter(&mut self, id: u32, place: Place) -> Result<Place, LayoutError> {
+        match place {
+            Place::Dock { index } => {
+                if index > self.dock_len() {
+                    return Err(LayoutError::NoSpace);
                 }
+                for card in &mut self.cards {
+                    if let Place::Dock { index: slot } = &mut card.place
+                        && *slot >= index
+                    {
+                        *slot += 1;
+                    }
+                }
+                Ok(place)
             }
+            Place::Grid {
+                group: Some(group),
+                x,
+                y,
+            } if self.is_folded(Some(group)) => {
+                if y != 0 {
+                    return Err(LayoutError::NoSpace);
+                }
+                let mut order = self.order(group);
+                let at = usize::try_from(x).map_err(|_| LayoutError::NoSpace)?;
+                if at > order.len() {
+                    return Err(LayoutError::NoSpace);
+                }
+                order.insert(at, id);
+                self.write_order(group, &order);
+                Ok(Place::Grid {
+                    group: Some(group),
+                    x,
+                    y: 0,
+                })
+            }
+            _ => Ok(place),
         }
-        Ok(place)
     }
 
     fn close_dock_gap(&mut self, before: Place) {
@@ -506,6 +661,13 @@ impl Layout {
     }
 
     fn move_card(&mut self, id: u32, mut place: Place) -> Result<(), LayoutError> {
+        if let Place::Grid {
+            group: Some(group), ..
+        } = place
+            && self.group(group).is_none()
+        {
+            return Err(LayoutError::NoSpace);
+        }
         let index = self
             .cards
             .iter()
@@ -513,7 +675,14 @@ impl Layout {
             .ok_or(LayoutError::Invalid)?;
         let mut card = self.cards.remove(index);
         let before = card.place;
+        // A cell is a free position on the grid or inside an expanded group.
+        // A folder only offers a position in its list, so nothing swaps into it.
+        let cell = match place {
+            Place::Grid { group, .. } => !self.is_folded(group),
+            Place::Dock { .. } => false,
+        };
         if let Place::Grid { group, x, y } = place
+            && cell
             && matches!(before, Place::Grid { .. })
             && card.span.rect(x, y).fits(MAX_COLUMNS, MAX_ROWS)
         {
@@ -526,6 +695,8 @@ impl Layout {
                 && collisions.next().is_none()
             {
                 place = other.place;
+                // The other card takes the place being vacated. In a folder
+                // that is the same position, which is free again.
                 other.place = before;
             }
         }
@@ -535,8 +706,20 @@ impl Layout {
             *new -= 1;
         }
         self.close_dock_gap(before);
-        card.place = self.insert_place(place)?;
+        if let Place::Grid {
+            group: Some(group), ..
+        } = before
+        {
+            self.compact(group);
+        }
+        card.place = self.enter(id, place)?;
         self.cards.insert(index, card);
+        if let Place::Grid {
+            group: Some(group), ..
+        } = before
+        {
+            self.drop_empty_folder(group);
+        }
         Ok(())
     }
 }

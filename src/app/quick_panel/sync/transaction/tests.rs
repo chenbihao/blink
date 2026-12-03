@@ -6,7 +6,9 @@ use std::{
     },
 };
 
-use blink_domain::quick_panel::{Edit, Place, Target, sync::SharedPlace};
+use blink_domain::quick_panel::{DisplayMode, Edit, Place, Rect, Target, sync::SharedPlace};
+
+use super::super::Options;
 
 use super::*;
 
@@ -321,4 +323,161 @@ async fn stale_preview_and_unsupported_cas_cannot_replace_head_or_layout() {
         inspect(&session, &remote).await,
         Err(Error::ConditionalWrite)
     ));
+}
+
+/// What a device running before folders wrote to the shared storage.
+async fn put_earlier_format(remote: &MockRemote, layout: &PortableLayout) {
+    let mut saved = serde_json::to_value(layout).unwrap();
+    for group in saved["groups"].as_object_mut().unwrap().values_mut() {
+        group.as_object_mut().unwrap().remove("display_mode");
+    }
+    let layout: PortableLayout = serde_json::from_value(saved).unwrap();
+    let bytes =
+        serde_json::to_vec(&Snapshot { format_version: 1, parent: None, layout }).unwrap();
+    let digest = snapshot_digest(&bytes);
+    let head = SyncHead {
+        format_version: 1,
+        revision: 1,
+        snapshot: snapshot_name(1, &digest),
+        sha256: digest,
+        device_id: "earlier".into(),
+        updated_at: 0,
+    };
+    remote
+        .snapshots
+        .lock()
+        .unwrap()
+        .insert(head.snapshot.clone(), bytes);
+    *remote.head.lock().unwrap() = Some(HeadInfo {
+        head,
+        etag: Some("\"earlier\"".into()),
+    });
+}
+
+#[tokio::test]
+async fn an_earlier_format_is_read_and_the_next_upload_writes_the_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = setup(dir.path());
+    let remote = MockRemote::default();
+    add(&session, "Local file", 0);
+    // The other device shared an area back when every group was one.
+    let shared = Layout::default()
+        .edit(
+            0,
+            Edit::CreateGroup {
+                title: "Tools".into(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 3,
+                    h: 3,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .0;
+    put_earlier_format(
+        &remote,
+        &PortableLayout::project(&shared, &session.device).unwrap(),
+    )
+    .await;
+
+    let context = inspect(&session, &remote).await.unwrap();
+    assert!(context.base.is_none());
+    let earlier = context.remote.as_ref().unwrap();
+    assert_eq!(
+        earlier.layout.groups[&format!("{}-1", session.device)].display_mode,
+        DisplayMode::Expanded
+    );
+
+    // Keeping the local layout uploads it, in the current format.
+    commit(&session, &remote, &context, context.local.clone())
+        .await
+        .unwrap();
+    let head = remote.read_head().await.unwrap().unwrap().head;
+    assert_eq!((head.format_version, head.revision), (FORMAT_VERSION, 2));
+    let bytes = remote.read_snapshot(&head.snapshot).await.unwrap();
+    let envelope: Version = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope.format_version, FORMAT_VERSION);
+    assert_eq!(
+        Journal::load(&session.journal).unwrap().baseline.unwrap().revision,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_format_this_build_cannot_write_stops_before_touching_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = setup(dir.path());
+    let remote = MockRemote::default();
+    add(&session, "Local file", 0);
+    let context = inspect(&session, &remote).await.unwrap();
+    commit(&session, &remote, &context, context.local.clone())
+        .await
+        .unwrap();
+    for format in [FORMAT_VERSION + 1, 0] {
+        let mut info = remote.head.lock().unwrap().take().unwrap();
+        info.head.format_version = format;
+        *remote.head.lock().unwrap() = Some(info);
+        let error = inspect(&session, &remote).await.err().unwrap();
+        if format > FORMAT_VERSION {
+            assert!(matches!(
+                error,
+                Error::Remote(SyncError::SchemaTooNew { format_version })
+                    if format_version == format
+            ));
+        } else {
+            assert!(matches!(error, Error::RemoteInvalid), "{error:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_journal_and_options_kept_by_an_earlier_build_keep_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = setup(dir.path());
+    let mut journal = Journal::default();
+    journal.format_version = 1;
+    write_json(&session.journal, &journal).unwrap();
+    assert_eq!(
+        Journal::load(&session.journal).unwrap().format_version,
+        FORMAT_VERSION
+    );
+    // The next write keeps it in the current format.
+    let remote = MockRemote::default();
+    add(&session, "Local file", 0);
+    let context = inspect(&session, &remote).await.unwrap();
+    commit(&session, &remote, &context, context.local.clone())
+        .await
+        .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&session.journal).unwrap()).unwrap();
+    assert_eq!(saved["format_version"], FORMAT_VERSION);
+
+    journal.format_version = FORMAT_VERSION + 1;
+    write_json(&session.journal, &journal).unwrap();
+    assert!(matches!(
+        Journal::load(&session.journal),
+        Err(Error::Storage)
+    ));
+
+    let options = dir.path().join("options.json");
+    assert!(Options::load(&options).unwrap().is_none());
+    for format in [1, FORMAT_VERSION] {
+        write_json(
+            &options,
+            &serde_json::json!({"format_version": format, "enabled": true, "device": session.device}),
+        )
+        .unwrap();
+        let loaded = Options::load(&options).unwrap().unwrap();
+        assert!(loaded.enabled);
+        assert_eq!(loaded.format_version, FORMAT_VERSION);
+    }
+    write_json(
+        &options,
+        &serde_json::json!({"format_version": FORMAT_VERSION + 1, "enabled": true, "device": session.device}),
+    )
+    .unwrap();
+    assert!(matches!(Options::load(&options), Err(Error::Storage)));
 }

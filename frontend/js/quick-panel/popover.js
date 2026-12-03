@@ -34,6 +34,7 @@ function finish() {
     actions.replaceChildren();
     message.textContent = "";
     heading.textContent = "";
+    delete popover.dataset.kind;
     closing?.onClose?.();
     return closing;
 }
@@ -115,19 +116,25 @@ popover.addEventListener("toggle", event => {
 
 /**
  * Replace any open popover with a new one. `build` receives the body, the
- * message line and the same `action` helper the dialog uses.
+ * message line and the same `action` helper the dialog uses. `focus` is where
+ * a dismissal returns focus (by default whatever had it), `kind` is exposed
+ * as `data-kind` for styling, and `autofocus` off leaves focus where it is.
  */
-export function openPopover({anchor, avoid = [], order, cancel = true, title = "", onClose, build}) {
+export function openPopover({
+    anchor, avoid = [], order, cancel = true, title = "", kind = "", focus: returnTo, autofocus = true, onClose, build,
+}) {
     // Reuse the open element instead of closing and reopening it in one task:
     // the browser reports a close asynchronously and would finish the new one.
-    const focus = current?.focus ?? document.activeElement;
+    const focus = returnTo ?? current?.focus ?? document.activeElement;
     finish();
     current = {anchor, avoid, order, onClose, focus};
+    if (kind) popover.dataset.kind = kind;
     heading.textContent = title;
     if (cancel) action(tr("cancel"), closePopover, actions);
     build({body, actions, message, confirm});
     if (!isPopoverOpen()) popover.showPopover();
     position();
+    if (!autofocus) return;
     const first = body.querySelector("input, select") ?? actions.querySelector(".qp-primary")
         ?? body.querySelector("button, [tabindex]") ?? actions.firstElementChild;
     first?.focus({preventScroll: true});

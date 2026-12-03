@@ -1,7 +1,7 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
-    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, undoQuickPanel,
-    updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
+    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, setQuickPanelSortMode,
+    undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
@@ -13,9 +13,10 @@ import {
 } from "./dialogs.js";
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
+import {createFolders} from "./folders.js";
 import {cancelEdit, isEditing} from "./inline-edit.js";
 import {placeLabel, undoLabel} from "./labels.js";
-import {CELL, gridPlace} from "./layout.js";
+import {CELL, folderPlace, gridPlace, groupOf, isFolder, members} from "./layout.js";
 import {attachMenu} from "./menu.js";
 import {followAnchor, closePopover, error as popoverError, isPopoverOpen} from "./popover.js";
 import {createSidebar} from "./sidebar.js";
@@ -32,9 +33,14 @@ let inFlight = null;
 let onTop = false;
 let settingOnTop = false;
 let appearanceRevision = 0;
+// Launch counts as they stood when the panel opened. Launching a tile raises
+// its count, and a folder sorted by use must not move its tiles under the
+// pointer: the new order waits for the next time the panel opens.
+let usage = null;
+let counted = false;
 const failed = new Set();
 const opening = new Set();
-const state = () => ({epoch, layout: view.visibleLayout(layout), recovery});
+const state = () => ({epoch, layout: view.visibleLayout(layout), recovery, usage});
 const current = value => value !== 0 && value === epoch;
 const editable = () => !!layout && !layout.locked && !recovery;
 // The dialog, a popover and an inline edit each own input while open.
@@ -54,6 +60,7 @@ const external = attachExternalDrop({
 let closeMenu = () => false;
 let viewportFrame;
 const sidebar = createSidebar({epoch: () => epoch});
+const folders = createFolders({state, usage: () => usage, failed: () => failed, opening: () => opening});
 
 function noteViewport() {
     if (viewportFrame != null) return;
@@ -64,9 +71,11 @@ function noteViewport() {
 }
 
 function render() {
-    view.render(layout, !editable(), failed, opening);
+    view.render(layout, !editable(), failed, opening, usage);
     renderOnTop();
     sidebar.render();
+    // The grid is new nodes, and so is the anchor a flyout hangs from.
+    folders.rendered();
 }
 
 function renderOnTop() {
@@ -119,6 +128,10 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
         }
         ({layout, recovery} = result);
         history = result.undo ?? null;
+        if (!counted) {
+            usage = result.usage ?? null;
+            counted = true;
+        }
         if (recovery) {
             const message = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
             const actions = recovery === "backup" ? [[tr("restore"), () => refresh(epoch, true)]] : [];
@@ -156,6 +169,8 @@ function notice(edit, result, added) {
     if (edit.kind === "remove") return [tr("removed"), actions];
     if (edit.kind === "dissolve") return [tr("dissolved"), actions];
     if (edit.kind === "drop") return [tr("dropAdded", {count: added.length}), actions];
+    if (edit.kind === "create_folder") return [tr("folderCreated", {title: edit.title}), actions];
+    if (edit.kind === "set_group_mode") return [tr("groupModeSet", {mode: tr("mode_" + edit.mode)}), actions];
     const card = added.find(card => card.id === result.focus) ?? added[0];
     return [edit.kind === "add" && card ? tr("placed", {place: placeLabel(layout, card.place)}) : "", actions];
 }
@@ -173,10 +188,13 @@ async function applyCommit(apply, edit, {focus = null, onCollision} = {}) {
         history = result.undo ?? null;
         if (["rebind", "remove", "approve_target", "restore_binding"].includes(edit.kind)) failed.delete(edit.id);
         close();
-        closePopover();
+        // A form is done with once it commits. A folder's flyout shows the
+        // folder, so it stays and is rebuilt over the new layout.
+        if (!folders.isOpen()) closePopover();
         render();
         const object = result.focus ?? focus;
-        if (object) view.focusObject(object);
+        if (folders.isOpen()) folders.restore(object);
+        else if (object) view.focusObject(object);
         else if (edit.kind === "lock") view.optionsButton.focus({preventScroll: true});
         else if (edit.kind === "remove" || edit.kind === "dissolve") view.focusObject(null);
         // Freshly landed cards flash and scroll into view, including ones that
@@ -218,7 +236,9 @@ async function activate(card, reveal = false) {
     }
     const request = epoch;
     opening.add(card.id);
-    document.querySelector(`[data-object="${card.id}"]`)?.setAttribute("aria-busy", "true");
+    // The card may be on show twice: as a folder's tile and in its flyout.
+    const shown = () => document.querySelectorAll(`[data-object="${card.id}"]`);
+    shown().forEach(node => node.setAttribute("aria-busy", "true"));
     try {
         await openQuickPanelTarget(request, layout.revision, card.id, reveal);
         if (!current(request)) return;
@@ -230,14 +250,15 @@ async function activate(card, reveal = false) {
         if (reason !== "invalid_target" && reason !== "open_failed") { showError(error, "openFailed"); return; }
         failed.add(card.id);
         render();
-        view.focusObject(card.id);
+        if (folders.isOpen()) folders.restore(card.id);
+        else view.focusObject(card.id);
         view.feedback(tr(reason === "invalid_target" ? "invalidTarget" : "openFailed"), [
             [tr("retry"), () => activate(card, reveal)], [tr("rebind"), () => dialogs.pickTarget({card})],
         ], true);
     } finally {
         if (current(request)) {
             opening.delete(card.id);
-            document.querySelector(`[data-object="${card.id}"]`)?.removeAttribute("aria-busy");
+            shown().forEach(node => node.removeAttribute("aria-busy"));
         }
     }
 }
@@ -254,6 +275,28 @@ function reviewSharedTarget(card) {
 const item = (key, run, danger = false) => ({label: tr(key), run, danger});
 const reset = () => resetQuickPanelSize(epoch).catch(error => showError(error));
 const lock = () => layout && commit({kind: "lock", locked: !layout.locked});
+// Whether a folder shows its members as they were laid out, which is the only order the user can change.
+const byHand = group => usage?.folders?.[group.id] !== "frequent";
+
+/** Choose whether a folder orders its members by hand or by use. The layout is untouched. */
+async function setSortMode(group, mode) {
+    if (!epoch || busy) return;
+    const request = epoch;
+    try {
+        const next = await setQuickPanelSortMode(request, group.id, mode);
+        if (!current(request)) return;
+        // Only the ways of sorting change now; the counts stay as they were when the panel opened.
+        usage = {...usage, folders: next.folders};
+        render();
+        view.feedback(tr(mode === "frequent" ? "sortedByUse" : "sortedByHand"));
+    } catch (error) { if (current(request)) showError(error); }
+}
+
+/** Move a folder member to the front or the back of its list. */
+function moveWithin(card, owner, front) {
+    return commit({kind: "move", id: card.id, place: front ? gridPlace(owner.id, 0, 0) : folderPlace(layout, owner, card)});
+}
+
 function menuItems(id, event) {
     if (event.target.closest("#sidebar, #image-preview")) {
         return sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem);
@@ -268,6 +311,9 @@ function menuItems(id, event) {
     if (card) {
         const target = layout.bindings[id];
         const shared = layout.sync?.targets?.[id];
+        // A folder shows every member the same size, so its cards have no size to change there.
+        const owner = card.place.kind === "grid" ? groupOf(layout, card.place.group) : null;
+        const filed = isFolder(owner);
         const launchItems = !target ? [
             ...(shared?.pending ? [item("reviewShared", () => reviewSharedTarget(card))] : []),
             item("rebind", () => dialogs.pickTarget({card})),
@@ -296,7 +342,10 @@ function menuItems(id, event) {
             ...(layout.sync?.previous?.[id] ? [item("restoreBinding", () => commit({kind: "restore_binding", id}))] : []),
             ...(!editable() ? [] : [
                 item("rename", () => dialogs.rename(card)),
-                item("resize", () => dialogs.resizeCard(card, at)),
+                ...(filed ? (byHand(owner) ? [
+                    item("moveToFront", () => moveWithin(card, owner, true)),
+                    item("moveToBack", () => moveWithin(card, owner, false)),
+                ] : []) : [item("resize", () => dialogs.resizeCard(card, at))]),
                 item("move", () => dialogs.choosePlace({
                     title: tr("move"), span: card.span, card, preferred: card.place, at,
                     apply: place => commit({kind: "move", id, place}),
@@ -306,11 +355,23 @@ function menuItems(id, event) {
         ];
     }
     if (group && editable()) {
+        const folder = isFolder(group);
         return [
-            item("addToGroup", () => dialogs.pickTarget({group: id, at})),
+            item(folder ? "addToFolder" : "addToGroup", () => dialogs.pickTarget({group: id, at})),
             item("rename", () => dialogs.rename(group)),
-            item("moveGroup", () => dialogs.groupRect(group, "move", at)),
-            item("resize", () => dialogs.groupRect(group, "resize", at)),
+            ...(folder ? [
+                item(group.display_mode === "large" ? "makeCompact" : "makeLarge",
+                    () => dialogs.changeMode(group, group.display_mode === "large" ? "compact" : "large", at)),
+                item("expandFolder", () => dialogs.changeMode(group, "expanded", at)),
+                item(byHand(group) ? "sortByUse" : "sortManual",
+                    () => setSortMode(group, byHand(group) ? "frequent" : "manual")),
+                item("moveFolder", () => dialogs.groupRect(group, "move", at)),
+            ] : [
+                item("moveGroup", () => dialogs.groupRect(group, "move", at)),
+                item("resize", () => dialogs.groupRect(group, "resize", at)),
+                // An empty area has nothing to put in a folder.
+                ...(members(layout, group).length ? [item("foldFolder", () => dialogs.fold(group, at))] : []),
+            ]),
             item("dissolve", () => dialogs.dissolve(group, at), true),
         ];
     }
@@ -362,6 +423,8 @@ function dismiss() {
     busy = false;
     onTop = settingOnTop = false;
     history = null;
+    usage = null;
+    counted = false;
     renderOnTop();
     opening.clear();
     view.feedback("");
@@ -386,7 +449,7 @@ window.showQuickPanel = async (session, intent) => {
     if (intent?.kind === "sidebar_image" || intent?.kind === "sidebar_note") {
         await sidebarReady;
     } else if (intent?.kind === "focus" && layout?.cards.some(card => card.id === intent.id)) {
-        view.focusObject(intent.id);
+        focusCard(intent.id);
     } else if (intent?.kind === "place") {
         if (editable()) dialogs.offerSelection(intent.selection, {duplicate: intent.duplicate});
         else if (layout?.locked) view.feedback(tr("locked"), [], true);
@@ -394,6 +457,16 @@ window.showQuickPanel = async (session, intent) => {
         view.focusObject();
     }
 };
+
+// A card a folder keeps to itself is reached by opening the folder on it.
+function focusCard(id) {
+    const card = layout.cards.find(card => card.id === id);
+    const owner = card?.place.kind === "grid" ? groupOf(layout, card.place.group) : null;
+    if (isFolder(owner) && !view.grid.querySelector(`[data-folder="${owner.id}"] [data-object="${id}"]`)) {
+        folders.show(owner.id);
+        folders.restore(id);
+    } else view.focusObject(id);
+}
 
 async function toggleOnTop() {
     if (!epoch || settingOnTop) return;
@@ -439,6 +512,12 @@ new ResizeObserver(() => {
 window.addEventListener("resize", followAnchor);
 
 document.addEventListener("click", event => {
+    // A folder's tile, name or "more" cell opens what it holds.
+    const opened = Number(event.target.closest("[data-folder-open]")?.dataset.folderOpen);
+    if (layout?.groups.some(group => group.id === opened && isFolder(group))) {
+        folders.toggle(opened);
+        return;
+    }
     const id = Number(event.target.closest(".qp-card")?.dataset.object);
     const card = layout?.cards.find(card => card.id === id);
     if (card) void activate(card);
@@ -464,6 +543,9 @@ document.addEventListener("keydown", event => {
         return;
     }
     if (event.key === "Tab" && cancelDrag()) event.preventDefault();
+    // A folder's flyout is for looking through it: arrows and Ctrl+Z work inside it.
+    if (folders.navigate(event)) return;
+    if (folders.isOpen() && shortcut(event)) return;
     if (layerOpen()) return;
     if (shortcut(event)) return;
     view.navigate(event);

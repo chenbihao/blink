@@ -11,7 +11,7 @@ use blink_domain::{
     },
     quick_panel::{
         Layout,
-        sync::{FORMAT_VERSION, MAX_SNAPSHOT_BYTES, PortableLayout},
+        sync::{FORMAT_VERSION, MAX_SNAPSHOT_BYTES, PortableLayout, readable_version},
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -107,8 +107,10 @@ async fn read_snapshot(remote: &dyn Remote, link: &Link) -> Result<Snapshot> {
 }
 
 fn check_version(version: u32) -> Result<()> {
+    if readable_version(version) {
+        return Ok(());
+    }
     match version {
-        FORMAT_VERSION => Ok(()),
         version if version > FORMAT_VERSION => Err(SyncError::SchemaTooNew {
             format_version: version,
         }
@@ -193,8 +195,10 @@ impl Default for Journal {
 
 impl Journal {
     fn load(path: &Path) -> Result<Self> {
-        let journal = read::<Self>(path)?.unwrap_or_default();
-        if journal.format_version != FORMAT_VERSION
+        let mut journal = read::<Self>(path)?.unwrap_or_default();
+        // A journal kept by an earlier build is just as valid. It is saved
+        // again in the current format the next time anything is written.
+        if !readable_version(journal.format_version)
             || journal.baseline.as_ref().is_some_and(|link| !link.valid())
             || journal.pending.as_ref().is_some_and(|p| {
                 !p.candidate.valid()
@@ -207,6 +211,7 @@ impl Journal {
         {
             return Err(Error::Storage);
         }
+        journal.format_version = FORMAT_VERSION;
         Ok(journal)
     }
 }

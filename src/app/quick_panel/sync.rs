@@ -8,7 +8,7 @@ use blink_domain::{
     config_sync::{SyncError, WebDavClient, model::snapshot_digest},
     quick_panel::{
         LayoutError,
-        sync::{Choice, Conflict, FORMAT_VERSION, Merge, PortableLayout, merge},
+        sync::{Choice, Conflict, FORMAT_VERSION, Merge, PortableLayout, merge, readable_version},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,7 @@ impl Options {
     fn load(path: &Path) -> Result<Option<Self>> {
         let result = read::<Self>(path)?;
         if result.as_ref().is_some_and(|options| {
-            options.format_version != FORMAT_VERSION
+            !readable_version(options.format_version)
                 || options.device.len() != 32
                 || !options
                     .device
@@ -115,7 +115,11 @@ impl Options {
         }) {
             return Err(Error::Storage);
         }
-        Ok(result)
+        // Options kept by an earlier build are saved again in the current format.
+        Ok(result.map(|mut options| {
+            options.format_version = FORMAT_VERSION;
+            options
+        }))
     }
 }
 
@@ -160,7 +164,15 @@ impl Plan {
                 (layout, conflicts)
             } else {
                 let layout = match self.direction {
-                    Some(Choice::Local) => Some(self.context.local.clone()),
+                    // Taking the local layout replaces what this device shows.
+                    // A section only a newer build writes is not part of that
+                    // and stays as the remote has it.
+                    Some(Choice::Local) => Some(PortableLayout {
+                        workspaces: remote
+                            .map(|remote| remote.layout.workspaces.clone())
+                            .unwrap_or_default(),
+                        ..self.context.local.clone()
+                    }),
                     Some(Choice::Remote) => remote.map(|remote| remote.layout.clone()),
                     None => None,
                 };
