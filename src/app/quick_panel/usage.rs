@@ -1,7 +1,8 @@
-//! How often each shortcut opens, and how each folder sorts its members.
+//! How often each shortcut opens, how each folder sorts its members, and the
+//! other preferences that stay on this device.
 //!
-//! Both stay on this device. Opening a shortcut never touches the layout, so
-//! it produces no revision and nothing for a sync to preview.
+//! All of them stay here. Opening a shortcut never touches the layout, so it
+//! produces no revision and nothing for a sync to preview.
 
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Mutex};
 
@@ -21,6 +22,17 @@ pub(crate) enum SortMode {
     Frequent,
 }
 
+/// How large the panel draws a cell, and with it its icons. Small is the size
+/// the panel has always had.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Density {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Launches {
     pub hit_count: u32,
@@ -29,13 +41,14 @@ pub(crate) struct Launches {
 }
 
 /// What the panel reads: the counts, the sort order of every folder, and the
-/// last active workspace on this device.
+/// last active workspace and density on this device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Usage {
     pub cards: BTreeMap<u32, Launches>,
     pub folders: BTreeMap<u32, SortMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_workspace: Option<u32>,
+    pub density: Density,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -46,6 +59,8 @@ struct Saved {
     folders: BTreeMap<u32, SortMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_workspace: Option<u32>,
+    /// Missing from files saved before the tiers existed, which drew small.
+    density: Density,
 }
 
 impl Saved {
@@ -89,6 +104,21 @@ impl UsageStore {
         write_json(&self.path, saved).map_err(|e| io::Error::other(e.to_string()))
     }
 
+    pub(super) fn density(&self) -> Density {
+        self.loaded(&mut self.state.lock().unwrap()).density
+    }
+
+    /// Choose how large the panel draws its cells.
+    pub(super) fn set_density(&self, density: Density) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let saved = self.loaded(&mut state);
+        if saved.density == density {
+            return Ok(());
+        }
+        saved.density = density;
+        write_json(&self.path, saved).map_err(|e| io::Error::other(e.to_string()))
+    }
+
     /// Counts and sort orders, without entries no layout can refer to again.
     /// `next_id` is [`u32::MAX`] when no layout is loaded.
     pub(super) fn view(&self, next_id: u32) -> Usage {
@@ -98,6 +128,7 @@ impl UsageStore {
             cards: self.loaded(&mut state).cards.clone(),
             folders: self.loaded(&mut state).folders.clone(),
             active_workspace: self.loaded(&mut state).active_workspace,
+            density: self.loaded(&mut state).density,
         };
         // Keep the file from growing with entries nobody can read.
         if forgotten {
@@ -225,6 +256,26 @@ mod tests {
         store.set_sort_mode(8, SortMode::Manual);
         assert_eq!(UsageStore::new(path).view(100).folders,
             BTreeMap::from([(7, SortMode::Frequent), (8, SortMode::Manual)]));
+    }
+
+    #[test]
+    fn the_density_is_small_until_chosen_and_then_outlives_a_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.json");
+        // A file from before the tiers existed drew small, and still does.
+        std::fs::write(&path, r#"{"format_version": 1, "cards": {}}"#).unwrap();
+        let store = UsageStore::new(path.clone());
+        assert_eq!(store.density(), Density::Small);
+
+        store.set_density(Density::Large).unwrap();
+        assert_eq!(UsageStore::new(path.clone()).density(), Density::Large);
+        assert_eq!(
+            serde_json::to_value(store.view(100)).unwrap()["density"],
+            "large"
+        );
+        // Counting a launch keeps the choice.
+        UsageStore::new(path.clone()).record(1, 100);
+        assert_eq!(UsageStore::new(path).density(), Density::Large);
     }
 
     #[test]

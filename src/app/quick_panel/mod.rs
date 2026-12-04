@@ -248,7 +248,7 @@ async fn show(
 ) -> Result<(), String> {
     let positions = state.clone();
     blocking(move || {
-        positions.positions.load();
+        positions.positions.load(positions.store.density());
         Ok(())
     })
     .await?;
@@ -367,7 +367,7 @@ async fn show(
 pub(crate) async fn preheat(app: AppHandle) {
     let state = panel(&app);
     if let Err(error) = blocking(move || {
-        state.positions.load();
+        state.positions.load(state.store.density());
         Ok(())
     })
     .await
@@ -394,7 +394,9 @@ fn get_or_create(app: &AppHandle, anchor: Option<(i32, i32)>) -> Result<(), Stri
 fn build(app: &AppHandle, anchor: Option<(i32, i32)>) -> tauri::Result<WebviewWindow> {
     let state = panel(app);
     state.ready.store(false, Ordering::Release);
-    let (width, height) = position::default_size();
+    // The positions were loaded before, so the tier is already read.
+    let (width, height) =
+        position::default_size(position::Metrics::for_density(state.store.density()));
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("quick-panel.html".into()))
         .title("Blink · Quick Panel")
         .inner_size(width, height)
@@ -503,7 +505,13 @@ fn save_geometry(app: &AppHandle, closing: bool) {
         schedule_geometry(app);
         return;
     }
-    if let Some(persist) = state.positions.settle(&window, !closing) {
+    persist_geometry(state, &window, !closing);
+}
+
+/// Snap the window to whole cells when `snap`, and save where it ended up.
+/// Persisting runs off the UI thread, once no later save has overtaken it.
+fn persist_geometry(state: Arc<Panel>, window: &WebviewWindow, snap: bool) {
+    if let Some(persist) = state.positions.settle(window, snap) {
         let revision = state.geometry_revision.fetch_add(1, Ordering::Relaxed) + 1;
         tauri::async_runtime::spawn_blocking(move || persist(&state.positions, revision));
     }
@@ -873,6 +881,37 @@ pub async fn quick_panel_set_sort_mode(
             .store
             .set_sort_mode(group, mode)
             .map_err(layout_error)
+    })
+    .await
+}
+
+/// Choose how large the panel draws its cells. A preference of this device.
+#[tauri::command]
+pub async fn quick_panel_set_density(
+    window: WebviewWindow,
+    epoch: u64,
+    density: usage::Density,
+) -> Result<(), String> {
+    let state = require_panel(&window)?;
+    blocking(move || {
+        {
+            let session = state.session.lock().unwrap();
+            if session.epoch != epoch || session.stage != Stage::Shown {
+                return Err("old_session".into());
+            }
+        }
+        state.store.set_density(density).map_err(layout_error)
+    })
+    .await?;
+    on_ui(&window.app_handle().clone(), move |app| {
+        let state = panel(app);
+        if state.shown(epoch) {
+            // What is saved is counted in the new cells, then the window snaps
+            // to whole ones: it keeps about the size it had.
+            state.positions.retier(density);
+            persist_geometry(state, &window, true);
+        }
+        Ok(())
     })
     .await
 }

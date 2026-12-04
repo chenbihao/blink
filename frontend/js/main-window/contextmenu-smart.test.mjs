@@ -99,10 +99,10 @@ test('快速识别只弹出一次最终菜单，省去 loading 闪动', async ()
     assert.equal(h.menus().length, 1);
     const updated = h.menus().at(-1);
     assert.equal(updated[0].label, 'suggestionbar.openUrl_with:https://example.com');
-    assert.equal(updated[0].icon, 'globe');
+    assert.equal(updated[0].icon, undefined, '右键菜单回归纯文本，不带图标');
     assert.equal(updated[0].generation, 1, '智能组更新推进内容代次');
     assert.equal(updated[1].label, 'suggestionbar.revealInExplorer_with:C:\\a');
-    assert.equal(updated[1].icon, 'folder-search');
+    assert.equal(updated[1].icon, undefined);
     // 基础菜单保留且同步代次
     assert.equal(updated.find(item => item.label === 'menu.copy').generation, 1);
 });

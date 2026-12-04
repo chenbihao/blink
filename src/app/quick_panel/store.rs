@@ -10,7 +10,7 @@ use std::{
 };
 use thiserror::Error;
 
-use super::usage::{SortMode, Usage, UsageStore};
+use super::usage::{Density, SortMode, Usage, UsageStore};
 
 #[derive(Debug, Error)]
 pub(super) enum StoreError {
@@ -259,6 +259,18 @@ impl Store {
             return Err(LayoutError::Invalid.into());
         }
         self.usage.set_active_workspace(workspace)?;
+        Ok(())
+    }
+
+    /// How large the panel draws its cells. A preference of this device, so it
+    /// is read whether or not a layout can be.
+    pub(super) fn density(&self) -> Density {
+        self.usage.density()
+    }
+
+    pub(super) fn set_density(&self, density: Density) -> Result<(), StoreError> {
+        tracing::debug!(?density, "quick panel density changed");
+        self.usage.set_density(density)?;
         Ok(())
     }
 
@@ -828,5 +840,24 @@ mod tests {
             .pin_default(Rect { x: 0, y: 0, w: 6, h: 4 }, "Doc".into(), file("doc"))
             .unwrap();
         assert!(matches!(outcome2, PinOutcome::Added { place: Place::Grid { workspace: 1, .. }, .. }));
+    }
+
+    #[test]
+    fn the_density_stays_on_the_device_and_leaves_the_layout_alone() {
+        // It is read with no layout at all.
+        assert_eq!(Store::new(tempfile::tempdir().unwrap().path().into()).density(), Density::Small);
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        let placed = add(&store, 0, "one", Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
+        store.set_density(Density::Medium).unwrap();
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.usage.density, Density::Medium);
+        assert_eq!(snapshot.layout.unwrap().revision, placed.revision);
+
+        let reopened = Store::new(directory.path().into());
+        assert_eq!(reopened.density(), Density::Medium);
+        assert_eq!(reopened.snapshot().usage.density, Density::Medium);
+        let state = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
+        assert!(!state.contains("density"), "the layout does not carry the density");
     }
 }

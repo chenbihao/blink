@@ -1,5 +1,4 @@
 .qp-content {
-    --qp-sidebar-width: calc(3 * var(--qp-cell));
     position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) var(--qp-sidebar-width);
@@ -149,22 +148,29 @@
 .qp-receipt header button { display: grid; place-items: center; background: transparent; }
 .qp-receipt header .icon { width: 16px; height: 16px; }
 
-@media (width < 672px) {
-    .qp-content { grid-template-columns: minmax(0, 1fr); }
-    .qp-sidebar {
-        z-index: 3;
-        position: absolute;
-        inset: 0 0 0 auto;
-        width: var(--qp-sidebar-width);
-        margin: 0;
-        padding: var(--space-xs);
-        border: 1px solid var(--qp-line);
-        border-image: none;
-        border-radius: var(--qp-frame-radius);
-        background: var(--qp-flyout-bg);
-        backdrop-filter: var(--qp-surface-blur);
-        box-shadow: 0 4px 20px var(--shadow);
-    }
-    .qp-sidebar-tabs, .qp-sidebar-scroll { margin-inline: 0; padding-inline: var(--space-2xs); }
-    .qp-image-preview { width: min(390px, max(210px, calc(100% - var(--qp-sidebar-width)))); inset-inline-start: 0; inset-inline-end: auto; }
+/* Too narrow for the sidebar beside the grid. The page marks its root from the
+   window's width, the density's cell and the sidebar's width (see density.js),
+   so the switch follows the tier instead of one fixed width; the sidebar then
+   opens as a drawer over the grid. */
+:root[data-narrow] .qp-content { grid-template-columns: minmax(0, 1fr); }
+:root[data-narrow] .qp-sidebar {
+    z-index: 3;
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: var(--qp-sidebar-width);
+    margin: 0;
+    padding: var(--space-xs);
+    border: 1px solid var(--qp-line);
+    border-image: none;
+    border-radius: var(--qp-frame-radius);
+    background: var(--qp-flyout-bg);
+    backdrop-filter: var(--qp-surface-blur);
+    box-shadow: 0 4px 20px var(--shadow);
+}
+:root[data-narrow] .qp-sidebar-tabs,
+:root[data-narrow] .qp-sidebar-scroll { margin-inline: 0; padding-inline: var(--space-2xs); }
+:root[data-narrow] .qp-image-preview {
+    width: min(390px, max(210px, calc(100% - var(--qp-sidebar-width))));
+    inset-inline-start: 0;
+    inset-inline-end: auto;
 }

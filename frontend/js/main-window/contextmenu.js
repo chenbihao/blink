@@ -91,7 +91,9 @@ function estimateMenuWidth(items) {
         if (it.separator) continue;
         const labelW = estimateTextWidth(it.label);
         const shortcutW = it.shortcut ? estimateTextWidth(it.shortcut) : 0;
-        const row = labelW + (it.shortcut ? 16 + shortcutW : 0);
+        // icon 行（渲染协议仍支持 icon 字段）额外宽度：图标 15px + gap
+        // （--space-md 12px）= 27px，取 31 略宽留白——宁可偏宽不裁字
+        const row = labelW + (it.shortcut ? 16 + shortcutW : 0) + (it.icon ? 31 : 0);
         if (row > maxRow) maxRow = row;
     }
     return maxRow + 32 + 16;
@@ -354,12 +356,6 @@ function showItemsPopup(items) {
 
 // ── 0.26.10 右键智能操作（打开类条目派生）─────────────────────────────
 
-/** 打开类 Kind → Lucide 图标（与 SuggestionBar iconFor 同映射）。 */
-const SMART_ACTION_ICONS = {
-    openUrl: "globe",
-    openPath: "folder-open",
-    revealInExplorer: "folder-search",
-};
 /** 智能组目标摘要截断（与 SuggestionBar OPEN_TARGET_PREVIEW_MAX 对齐）。 */
 const SMART_TARGET_PREVIEW = 40;
 
@@ -414,7 +410,6 @@ async function updateSmartActions(session) {
             label: t(`suggestionbar.${action.kind}_with`, {
                 text: truncateTarget(action.target || ""),
             }),
-            icon: SMART_ACTION_ICONS[action.kind] || "zap",
             run: () => {
                 // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
                 if (!isSmartSessionCurrent(session, false)) return;
@@ -746,7 +741,6 @@ function itemMenu(li, {selectedText = ""} = {}) {
         if (aiHintsEnabled) {
             items.push({
                 label: t("menu.askAiImage"),
-                icon: "sparkles",
                 run: () => {
                     signClipboardHistoryImage(clipboardRef.id).then((signed) => {
                         if (!signed?.ref) return;
@@ -784,7 +778,6 @@ function itemMenu(li, {selectedText = ""} = {}) {
         items.push({separator: true});
         items.push({
             label: t("menu.sendTextToChat"),
-            icon: "message-square",
             run: () => {
                 getClipboardText(clipboardRef.id).then((text) => {
                     const value = String(text ?? "").trim();

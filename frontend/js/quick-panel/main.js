@@ -1,8 +1,8 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
     pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, setQuickPanelActiveWorkspace,
-    setQuickPanelSortMode, undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop,
-    receiveQuickPanelDrop,
+    setQuickPanelDensity, setQuickPanelSortMode, undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget,
+    commitQuickPanelDrop, receiveQuickPanelDrop,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
@@ -15,8 +15,9 @@ import {
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
 import {createFolders} from "./folders.js";
-import {cancelEdit, isEditing, startEdit} from "./inline-edit.js";
+import {cancelEdit, editInline, isEditing} from "./inline-edit.js";
 import {placeLabel, undoLabel} from "./labels.js";
+import {density} from "./density.js";
 import {
     activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members, workspaceView,
 } from "./layout.js";
@@ -175,6 +176,9 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
         }
         ({layout, recovery} = result);
         history = result.undo ?? null;
+        // The tier is this device's, and it is in force before anything is
+        // drawn. A wider cell can leave the window too narrow for the sidebar.
+        if (view.applyDensity(result.usage?.density) !== 1) sidebar.measure();
         if (!counted) {
             usage = result.usage ?? null;
             counted = true;
@@ -567,7 +571,8 @@ function renameWorkspaceInline(ws) {
     if (!editable() || !ws) return;
     const tab = view.workspaceTabs?.querySelector(`[data-workspace-id="${ws.id}"]`);
     if (!tab) return;
-    startEdit(tab, ws.title, title => commit({kind: "rename_workspace", id: ws.id, title}));
+    // The input covers the tab, as it covers a card's name.
+    editInline({anchor: tab, value: ws.title, save: title => commit({kind: "rename_workspace", id: ws.id, title})});
 }
 
 async function createWorkspace() {
@@ -624,6 +629,37 @@ async function toggleOnTop() {
     }
 }
 
+/**
+ * Draw at another density. The host keeps the window about the size it had,
+ * so the grid now holds other cells: the view stays on the cell it showed and
+ * scrolls to whatever no longer fits.
+ */
+async function setDensity(name) {
+    if (!epoch || busy || name === density()) return;
+    const request = epoch;
+    const shown = {left: view.workspace.scrollLeft, top: view.workspace.scrollTop};
+    busy = true;
+    try {
+        await setQuickPanelDensity(request, name);
+        if (!current(request)) return;
+        const ratio = view.applyDensity(name);
+        usage = {...usage, density: name};
+        for (const saved of scrollMemory.values()) {
+            saved.left *= ratio;
+            saved.top *= ratio;
+        }
+        view.workspace.scrollTo(shown.left * ratio, shown.top * ratio);
+        sidebar.measure();
+        render();
+        // The same window now reports a different number of cells.
+        noteViewport();
+    } catch (error) {
+        if (current(request)) showError(error);
+    } finally {
+        if (current(request)) busy = false;
+    }
+}
+
 view.byId("add").addEventListener("click", () => dialogs.pickTarget());
 view.workspaceAdd?.addEventListener("click", () => void createWorkspace());
 view.workspaceTabs?.addEventListener("click", event => {
@@ -642,6 +678,9 @@ view.workspaceTabs?.addEventListener("wheel", event => {
     }
 }, {passive: false});
 view.options.addEventListener("click", event => {
+    // A tier takes effect at once. The menu stays open to try the others.
+    const tier = event.target.closest("[data-density]")?.dataset.density;
+    if (tier) { void setDensity(tier); return; }
     const action = event.target.closest("button")?.id;
     if (!action) return;
     view.options.hidePopover();
@@ -663,6 +702,15 @@ new ResizeObserver(() => {
     noteViewport();
 }).observe(view.workspace);
 window.addEventListener("resize", followAnchor);
+// Icons come in two files, chosen by how many device pixels they are drawn at.
+// That changes when the window moves to a screen of another scale.
+let resolution = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+resolution.addEventListener("change", function rescaled() {
+    resolution.removeEventListener("change", rescaled);
+    resolution = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+    resolution.addEventListener("change", rescaled);
+    if (epoch && !layerOpen()) render();
+});
 
 document.addEventListener("click", event => {
     // A folder's tile, name or "more" cell opens what it holds.

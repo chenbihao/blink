@@ -6,7 +6,7 @@ import {listen, normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
 import {getLang} from "../i18n/index.js";
 import {STICKY_COLORS} from "../sticky/palette.js";
-import {button, byId, feedback} from "./view.js";
+import {button, byId, feedback, narrow as windowIsNarrow} from "./view.js";
 import {chooseSidebarNote, confirmPanelAction, error as dialogError, isOpen} from "./dialogs.js";
 import {createImagePreview, imageTitle} from "./image-preview.js";
 import {tr} from "./strings.js";
@@ -14,7 +14,6 @@ import {tr} from "./strings.js";
 const aside = byId("sidebar");
 const list = byId("sidebar-scroll");
 const toggle = byId("sidebar-toggle");
-const narrow = matchMedia("(width < 672px)");
 const tabs = {images: byId("sidebar-images"), notes: byId("sidebar-notes")};
 const sidebarEvents = [
     EVENTS.QUICK_PANEL_SIDEBAR_CHANGED, EVENTS.PIN_WINDOW_CLOSED,
@@ -45,6 +44,9 @@ function cardText(card, title, detail) {
 
 export function createSidebar({epoch}) {
     let data, tab, drawer = false, loadSequence = 0, prefs = Promise.resolve();
+    // Whether the window is too narrow for the sidebar beside the grid. The
+    // threshold follows the density's cell, so it is measured again on a change.
+    let narrow = false;
     let displayed, observer, reloadTimer, picker = 0;
     const thumbnailUrls = new Set();
     const pendingActions = new Map();
@@ -57,14 +59,22 @@ export function createSidebar({epoch}) {
     }
 
     function setDrawer(open, restoreFocus = false) {
-        drawer = open && narrow.matches;
-        aside.hidden = narrow.matches && !drawer;
-        toggle.hidden = !narrow.matches;
+        drawer = open && narrow;
+        aside.hidden = narrow && !drawer;
+        toggle.hidden = !narrow;
         toggle.setAttribute("aria-expanded", String(drawer));
         if (aside.hidden) {
             preview.close(false);
             if (restoreFocus) toggle.focus();
         }
+    }
+
+    /** Measure the window. A sidebar that stopped fitting closes, and what had focus returns to its toggle. */
+    function measure() {
+        const next = windowIsNarrow();
+        if (next === narrow) return;
+        narrow = next;
+        setDrawer(false, aside.contains(document.activeElement));
     }
 
     function render(force = false) {
@@ -330,7 +340,7 @@ export function createSidebar({epoch}) {
         setDrawer(!drawer);
         if (drawer) tabs[tab ?? "images"].focus();
     });
-    narrow.addEventListener("change", () => setDrawer(false, aside.contains(document.activeElement)));
+    window.addEventListener("resize", measure);
     list.addEventListener("keydown", event => {
         const step = {ArrowUp: -1, ArrowDown: 1}[event.key];
         if (!step || !event.target.dataset.sidebarItem) return;
@@ -339,12 +349,14 @@ export function createSidebar({epoch}) {
         event.preventDefault();
         if (target) focus(target.dataset.sidebarItem);
     });
+    measure();
     setDrawer(false);
     render();
 
     return {
         render,
         menuItems,
+        measure,
         async start(request, intent) {
             const target = {sidebar_image: "images", sidebar_note: "notes"}[intent?.kind];
             if (target) {

@@ -49,27 +49,27 @@
             row.setAttribute('aria-disabled', String(!!item.disabled));
             row.tabIndex = -1;
             row.dataset.action = index;
-            // 0.26.10：智能操作项带 Lucide 图标（与 SuggestionBar 同图标集）
+            // 菜单项 icon 字段渲染 Lucide 图标（协议保留；当前主窗各菜单已回归纯文本）
             if (item.icon) {
                 try { row.appendChild(renderIcon(item.icon)); } catch { /* sprite 未就绪时退化为纯文本 */ }
             }
             // 0.18.4：chord 项有 shortcut 字段时，拆成 label + shortcut 两个 span 渲染
             // 0.20.3：颜色项 shortcut 同行显示，用 has-subtext 标记等宽小号样式
+            // label 统一包 span（与 shortcut 行同构）：裸文本节点是独立 flex 项，
+            // 曾被 space-between 推到行尾，icon 行错位成「图标最左、文字最右」
+            const labelSpan = document.createElement('span');
+            labelSpan.className = 'context-menu-label';
+            labelSpan.textContent = item.label;
+            row.appendChild(labelSpan);
             if (item.shortcut) {
-                const labelSpan = document.createElement('span');
-                labelSpan.className = 'context-menu-label';
-                labelSpan.textContent = item.label;
                 const shortcutSpan = document.createElement('span');
                 shortcutSpan.className = 'context-menu-shortcut';
                 shortcutSpan.textContent = item.shortcut;
-                row.appendChild(labelSpan);
                 row.appendChild(shortcutSpan);
                 // 颜色格式预览（#xxx / rgb(...) / hsl(...)）→ 等宽小号
                 if (item.shortcut.startsWith('#') || item.shortcut.startsWith('rgb') || item.shortcut.startsWith('hsl')) {
                     row.classList.add('has-subtext');
                 }
-            } else {
-                row.append(document.createTextNode(item.label));
             }
             row.addEventListener('mousedown', () => {
                 if (item.disabled) return;

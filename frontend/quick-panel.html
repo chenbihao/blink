@@ -21,6 +21,14 @@
         <button type="button" id="sidebar-toggle" hidden aria-controls="sidebar"></button>
         <button type="button" id="options-button" popovertarget="options"></button>
         <div class="qp-options" id="options" popover="auto">
+            <div class="qp-density">
+                <span id="density-label"></span>
+                <div class="qp-segmented" id="density" role="group" aria-labelledby="density-label">
+                    <button type="button" data-density="small"></button>
+                    <button type="button" data-density="medium"></button>
+                    <button type="button" data-density="large"></button>
+                </div>
+            </div>
             <button type="button" id="group"></button>
             <button type="button" id="lock"></button>
             <button type="button" id="keep-on-top"></button>

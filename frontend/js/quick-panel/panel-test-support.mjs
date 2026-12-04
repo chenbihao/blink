@@ -197,8 +197,10 @@ export class Element {
 
 /** The elements the panel's modules look up by id, laid out as the page has them. */
 function page() {
+    const root = new Element("html");
+    ROOTS.add(root);
     const body = new Element("body");
-    ROOTS.add(body);
+    root.append(body);
     const byId = new Map();
     const element = (id, tag = "div", parent = body) => {
         const node = new Element(tag);
@@ -207,12 +209,23 @@ function page() {
         byId.set(id, node);
         return node;
     };
-    for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "add", "group", "lock"]) {
+    for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "add", "group", "lock",
+        "title", "close", "dismiss-status", "keep-on-top"]) {
         element(id);
     }
+    element("title-text", "span", byId.get("title"));
+    // The density tiers of the options menu.
+    element("density-label", "span");
+    const density = element("density");
+    for (const tier of ["small", "medium", "large"]) {
+        element(`density-${tier}`, "button", density).setAttribute("data-density", tier);
+    }
+    const feedback = element("feedback");
+    element("status", "span", feedback);
+    element("status-actions", "div", feedback);
     const popover = element("popover");
     for (const part of ["title", "body", "actions", "message", "form"]) element(`popover-${part}`, "div", popover);
-    return {body, byId, popover};
+    return {root, body, byId, popover};
 }
 
 /**
@@ -220,9 +233,10 @@ function page() {
  * before importing them: they look their elements up as they load.
  */
 export function installPanel() {
-    const {body, byId} = page();
+    const {root, body, byId} = page();
     const document = {
         body,
+        documentElement: root,
         activeElement: body,
         /** What `elementFromPoint` gives, until a test changes it. */
         under: null,

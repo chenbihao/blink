@@ -95,7 +95,9 @@ fn main() {
             // path 段形如 "/C%3A%5C..."，去掉前导 '/' 后做 percent-decode 还原真实路径。
             let raw = request.uri().path().trim_start_matches('/').to_string();
             let path = percent_decode(&raw);
-            let large_icon = request.uri().query() == Some("size=64");
+            // 0.30.10：快捷面板按「图标 CSS 尺寸 × devicePixelRatio」选 `size=64` / `size=128`，
+            // 其余查询与 `stock:` / `browser:` 前缀一律走列表档（32px）。
+            let panel_size = crate::infra::platform::icon::PanelIconSize::from_query(request.uri().query());
             // tracing::debug!(%path, "blink-icon: 收到图标请求");
             tauri::async_runtime::spawn(async move {
                 let path_for_log = path.clone();
@@ -113,8 +115,8 @@ fn main() {
                             .and_then(crate::infra::platform::icon::get_stock_icon_png)
                     } else if let Some(browser) = path.strip_prefix("browser:") {
                         crate::infra::platform::icon::get_browser_icon_png(browser)
-                    } else if large_icon {
-                        crate::infra::platform::icon::get_quick_panel_icon_png(&path)
+                    } else if let Some(size) = panel_size {
+                        crate::infra::platform::icon::get_quick_panel_icon_png(&path, size)
                     } else {
                         crate::infra::platform::icon::get_icon_png(&path)
                             .or_else(|| crate::infra::platform::icon::get_stock_icon_png(SIID_APPLICATION))
@@ -129,7 +131,8 @@ fn main() {
                         .header("Content-Type", "image/png")
                         .body(bytes)
                         .unwrap(),
-                    None if large_icon => tauri::http::Response::builder()
+                    // 面板档位自己画占位图标，提取不到就回 204，不落入列表档的通用图标兜底。
+                    None if panel_size.is_some() => tauri::http::Response::builder()
                         .status(204)
                         .body(Vec::new())
                         .unwrap(),
@@ -2114,6 +2117,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::quick_panel::quick_panel_open,
         app::quick_panel::quick_panel_set_sort_mode,
         app::quick_panel::quick_panel_set_active_workspace,
+        app::quick_panel::quick_panel_set_density,
         app::quick_panel::sync::quick_panel_sync,
         app::quick_panel::sync::quick_panel_approve_target,
         app::quick_panel::image_shelf::quick_panel_stage_image,

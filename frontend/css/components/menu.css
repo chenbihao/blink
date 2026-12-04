@@ -19,7 +19,9 @@
     white-space: nowrap;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    /* 行内对齐：label 左、shortcut 靠 .context-menu-shortcut { margin-left: auto }
+       恒右（views 层）。不能用 space-between——icon 行只有图标+label 两个
+       flex 项，会把文字推到行尾与 shortcut 行错位。 */
     gap: var(--space-md);
 }
 

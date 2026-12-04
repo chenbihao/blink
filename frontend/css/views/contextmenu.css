@@ -34,7 +34,8 @@ html, body {
     white-space: nowrap;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    /* 与 components/menu.css 同步：对齐靠 shortcut 的 margin-left:auto，
+       space-between 会把 icon 行（图标+裸 label）拆到两端 */
     gap: var(--space-md);
 }
 
@@ -74,6 +75,8 @@ html, body {
 
 /* 0.18.4：chord 快捷键淡色显示（括号包裹的 Alt+键） */
 .context-menu-shortcut {
+    /* 行布局为 flex-start，快捷键恒右对齐由这里负责（替代原 space-between） */
+    margin-left: auto;
     opacity: 0.6;
     flex-shrink: 0;
 }

@@ -130,10 +130,42 @@ pub fn get_icon_png(path: &str) -> Option<Vec<u8>> {
     get_cached_icon_png(path, path, ICON_SIZE)
 }
 
-/// 快捷面板按需取高分辨率图标，避免重用列表缓存里的 32px 位图。
-pub fn get_quick_panel_icon_png(path: &str) -> Option<Vec<u8>> {
-    let cache_key = format!("panel64:{path}");
-    get_cached_icon_png(path, &cache_key, 64)
+/// 快捷面板绘制图标的档位，单位是物理像素。
+///
+/// `IShellItemImageFactory::GetImage` 按请求尺寸出图：请求 64 就给 64×64，画到
+/// 更大的位置上只能放大。面板按「图标 CSS 尺寸 × devicePixelRatio」选较小且够用的一档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelIconSize {
+    P64,
+    P128,
+}
+
+impl PanelIconSize {
+    /// 只认协议约定的两个字面量，其余查询一律回 `None`（走列表档），协议不能被当成任意尺寸提取口。
+    pub fn from_query(query: Option<&str>) -> Option<Self> {
+        match query {
+            Some("size=64") => Some(Self::P64),
+            Some("size=128") => Some(Self::P128),
+            _ => None,
+        }
+    }
+
+    fn pixels(self) -> i32 {
+        match self {
+            Self::P64 => 64,
+            Self::P128 => 128,
+        }
+    }
+
+    /// 各档位独立缓存键（`panel64:` / `panel128:`），同一份位图不串档。
+    fn cache_key(self, path: &str) -> String {
+        format!("panel{}:{path}", self.pixels())
+    }
+}
+
+/// 快捷面板按档位取图标，避免重用列表缓存里的 32px 位图。
+pub fn get_quick_panel_icon_png(path: &str, size: PanelIconSize) -> Option<Vec<u8>> {
+    get_cached_icon_png(path, &size.cache_key(path), size.pixels())
 }
 
 fn get_cached_icon_png(path: &str, cache_key: &str, size: i32) -> Option<Vec<u8>> {
@@ -694,6 +726,52 @@ mod tests {
     fn encode_rejects_mismatched_len() {
         // 长度与 w*h*4 不符应返回 None
         assert!(encode_rgba_to_png(&[0u8; 7], 2, 2).is_none());
+    }
+
+    /// 0.30.10：面板图标两档各自成键，协议只认 `size=64` / `size=128`。
+    #[test]
+    fn panel_icon_sizes_are_a_whitelist_with_a_cache_each() {
+        use PanelIconSize::{P64, P128};
+        assert_eq!(PanelIconSize::from_query(Some("size=64")), Some(P64));
+        assert_eq!(PanelIconSize::from_query(Some("size=128")), Some(P128));
+        for query in [
+            None,
+            Some(""),
+            Some("size=32"),
+            Some("size=256"),
+            Some("SIZE=64"),
+            Some("size=64&x=1"),
+        ] {
+            assert_eq!(PanelIconSize::from_query(query), None, "{query:?}");
+        }
+        assert_eq!(P64.cache_key("a.exe"), "panel64:a.exe");
+        assert_eq!(P128.cache_key("a.exe"), "panel128:a.exe");
+    }
+
+    /// 0.30.10：`GetImage` 按请求尺寸出图——大档 × 高 DPI 下 64 档只能放大发糊，128 档才够用。
+    /// explorer.exe 全平台稳定存在；环境异常提不出图时跳过（与下文同款防御）。
+    #[test]
+    fn panel_icons_are_extracted_at_the_size_requested() {
+        let path = "C:\\Windows\\explorer.exe";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("跳过：{} 不存在", path);
+            return;
+        }
+        for size in [PanelIconSize::P64, PanelIconSize::P128] {
+            match get_quick_panel_icon_png(path, size) {
+                Some(png) => {
+                    let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+                    let reader = decoder.read_info().expect("PNG 应可解析");
+                    let (width, height) = (reader.info().width, reader.info().height);
+                    let pixels = size.pixels() as u32;
+                    assert!(
+                        width >= pixels && height >= pixels,
+                        "{size:?}: {width}×{height}"
+                    );
+                }
+                None => eprintln!("{size:?}：explorer.exe 未提取到图标（环境相关），跳过断言"),
+            }
+        }
     }
 
     #[test]

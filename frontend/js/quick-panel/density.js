@@ -1,0 +1,49 @@
+// The density tiers: how large a cell is and what beside the grid does not
+// follow it exactly. The panel's CSS has the same numbers on its root, and the
+// Rust that sizes the window has them too; tests compare the three.
+
+import {CELL, setCell} from "./layout.js";
+
+/** A cell's side and the sidebar's width, in CSS px, for each tier. */
+export const DENSITIES = {
+    small: {cell: 64, sidebar: 192},
+    medium: {cell: 76, sidebar: 208},
+    large: {cell: 88, sidebar: 216},
+};
+// The window's padding around the grid and sidebar, and the fewest columns
+// that stay in view beside the sidebar before it becomes a drawer.
+const GUTTER = 32;
+const SIDEBAR_MIN_COLUMNS = 7;
+
+let current = "small";
+
+export const density = () => current;
+
+/** A card's icon is this share of a cell (36px of 64), as the panel's CSS draws it. */
+export const CARD_ART = 0.5625;
+
+/**
+ * Draw the layout at another tier. Returns how much every size scales by, or 1
+ * when it is already this tier and nothing moved.
+ */
+export function setDensity(name) {
+    const tier = DENSITIES[name] ? name : "small";
+    if (tier === current) return 1;
+    const from = DENSITIES[current].cell;
+    current = tier;
+    setCell(DENSITIES[tier].cell);
+    return CELL / from;
+}
+
+/** The window width from which the sidebar fits beside the grid. */
+export const narrowBelow = () => {
+    const {cell, sidebar} = DENSITIES[current];
+    return GUTTER + SIDEBAR_MIN_COLUMNS * cell + sidebar;
+};
+
+/**
+ * The icon file to draw in a box `cssPx` wide: 64 or 128 pixels, whichever is
+ * the smaller one that is not smaller than the box on this display.
+ */
+export const iconSize = (cssPx, scale = globalThis.devicePixelRatio ?? 1) =>
+    (Math.round(cssPx * scale) > 64 ? 128 : 64);

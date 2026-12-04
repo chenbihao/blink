@@ -4,10 +4,12 @@ import {
     activeWorkspace, canvasSize, CELL, dockCards, groupHead, inFolder, isFolder, MAX_WORKSPACES,
     positionRect, setGroupHead, shownMembers, workspaceView,
 } from "./layout.js";
+import {CARD_ART, density, iconSize, narrowBelow, setDensity} from "./density.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
 
 export const byId = id => document.getElementById(id);
+const root = document.documentElement;
 export const workspace = byId("workspace");
 export const grid = byId("grid");
 export const dock = byId("dock");
@@ -102,6 +104,39 @@ let gridFocus = null;
 let dockFocus = null;
 const visibleObjects = () => [...document.querySelectorAll("[data-object]")];
 
+/**
+ * Draw the panel at a density tier: the root's attribute lets the CSS follow,
+ * and the layout's cell with it. Returns how much every size scaled by, or 1
+ * when it was already this tier.
+ */
+export function applyDensity(name) {
+    const ratio = setDensity(name);
+    if (ratio !== 1) root.setAttribute("data-density", density());
+    return ratio;
+}
+
+/**
+ * Whether the window is too narrow for the sidebar beside the grid. The root
+ * carries it for the CSS, and the sidebar keeps its own drawer state.
+ */
+export function narrow() {
+    const tight = window.innerWidth < narrowBelow();
+    root.toggleAttribute("data-narrow", tight);
+    return tight;
+}
+
+/** Mark the tier in force in the options menu. */
+function renderDensity() {
+    for (const control of document.querySelectorAll("#density [data-density]")) {
+        const tier = control.dataset.density;
+        control.textContent = tr("density_" + tier);
+        control.title = tr("density_" + tier + "Title");
+        control.setAttribute("aria-pressed", String(tier === density()));
+    }
+    const caption = byId("density-label");
+    if (caption) caption.textContent = tr("iconSize");
+}
+
 // An area's heading may be sized by a calc(); only a laid-out box resolves it.
 function headingHeight() {
     const probe = document.createElement("div");
@@ -144,6 +179,7 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
     const restore = visibleObjects().includes(active) ? Number(active.dataset.object) : null;
     byId("title-text").textContent = tr("title");
     byId("title").title = tr("title");
+    renderDensity();
     renderWorkspaces(rawLayout, layout?.activeWorkspaceId ?? activeWorkspace(rawLayout, activeWorkspaceId).id, locked);
     button(tr("add"), "plus", true, add).classList.add("qp-primary");
     button(tr("newGroup"), "folder", true, toolbarGroup);
@@ -222,7 +258,9 @@ function artwork(card, layout, className = "qp-card-art") {
     img.onerror = () => img.remove();
     art.append(fallback);
     if (target && target.kind !== "web") {
-        img.src = iconUrl(targetLocation(target)) + "?size=64";
+        // A micro cell is a quarter of the art, under either icon file at any scale.
+        const side = className === "qp-card-art" ? CELL * CARD_ART : 0;
+        img.src = iconUrl(targetLocation(target)) + "?size=" + iconSize(side);
         art.append(img);
     }
     return art;
@@ -256,7 +294,7 @@ export function cardButton(card, layout, failed, opening) {
 
 /**
  * A folder: a small one is a single tile with a preview of what is inside, a
- * large one a box of tiles over its name. Three members open in place, and a
+ * large one a box of tiles under its name. Three members open in place, and a
  * fourth does too for as long as the folder holds no more than four.
  */
 function folder(frame, group, layout, failed, opening, usage) {
@@ -282,7 +320,8 @@ function folder(frame, group, layout, failed, opening, usage) {
         const name = document.createElement("span");
         name.className = "qp-card-name";
         name.textContent = group.title;
-        tile.append(micro(list), name);
+        // The name leads the tile, as the large folder's name leads its box.
+        tile.append(name, micro(list));
         frame.append(tile);
         return frame;
     }
@@ -301,7 +340,7 @@ function folder(frame, group, layout, failed, opening, usage) {
             const rest = button(label, null, false);
             rest.className = "qp-folder-more";
             rest.dataset.folderOpen = group.id;
-            // The name under the box is where the keyboard gets in.
+            // The name above the box is where the keyboard gets in.
             rest.tabIndex = -1;
             const count = document.createElement("span");
             count.className = "qp-folder-count";
@@ -317,7 +356,8 @@ function folder(frame, group, layout, failed, opening, usage) {
     name.dataset.group = group.id;
     name.dataset.folderOpen = group.id;
     name.title = label;
-    frame.append(box, name);
+    // The name heads the frame, like an expanded group's heading does.
+    frame.append(name, box);
     return frame;
 }
 

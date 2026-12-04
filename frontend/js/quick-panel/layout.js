@@ -1,4 +1,7 @@
-export const CELL = 64;
+// A cell's side in CSS px. It follows the density tier (density.js sets it), and
+// the modules that place things by it read it as each of them runs.
+export let CELL = 64;
+export const setCell = pixels => { CELL = pixels; };
 export const SINGLE = {w: 1, h: 1};
 export const MAX_COLUMNS = 128;
 export const MAX_ROWS = 512;
