@@ -274,7 +274,7 @@ pub fn merge(
         }
     }
 
-    let ws_order = if has_workspaces {
+    let mut ws_order = if has_workspaces {
         let surviving: BTreeSet<_> = merged_ws_titles.keys().collect();
         let filter_ws = |order: &[String]| -> Vec<String> {
             order
@@ -317,8 +317,6 @@ pub fn merge(
     } else {
         Vec::new()
     };
-    let primary_ws = ws_order.first().cloned();
-    let surviving_ws: HashSet<&str> = ws_order.iter().map(String::as_str).collect();
 
     // 2. Merge groups across workspaces.
     let mut merged_groups: BTreeMap<String, LocatedGroup> = BTreeMap::new();
@@ -370,13 +368,7 @@ pub fn merge(
             _ => decisions.value(id, Field::Group, title, &b, &l, &r).cloned(),
         };
         if let Some(group) = group {
-            let alive = match &group.workspace {
-                Some(ws) if has_workspaces => surviving_ws.contains(ws.as_str()),
-                _ => true,
-            };
-            if alive {
-                merged_groups.insert(id.clone(), group);
-            }
+            merged_groups.insert(id.clone(), group);
         }
     }
 
@@ -445,18 +437,43 @@ pub fn merge(
             }
         };
         if let Some((ws, card)) = card {
-            let alive = match (&card.place, &ws) {
-                (SharedPlace::Dock, _) => true,
-                (_, Some(ws)) if has_workspaces => surviving_ws.contains(ws.as_str()),
-                _ => true,
-            };
-            if alive {
-                merged_cards.insert(id.clone(), (ws, card));
-            }
+            merged_cards.insert(id.clone(), (ws, card));
         }
     }
 
-    // 4. Merge global Dock order.
+    // 4. A group or card that stays takes its workspace along when a device
+    // deleted that, so nothing the merge kept is dropped for where it lives.
+    // The workspace returns where a device that still had it listed it.
+    let kept_ws: BTreeSet<&String> = merged_groups
+        .values()
+        .filter_map(|group| group.workspace.as_ref())
+        .chain(merged_cards.values().filter_map(|(ws, _)| ws.as_ref()))
+        .collect();
+    for ws in kept_ws {
+        if merged_ws_titles.contains_key(ws) {
+            continue;
+        }
+        let title = nl
+            .titles
+            .get(ws)
+            .or_else(|| nr.titles.get(ws))
+            .or_else(|| nb.titles.get(ws))
+            .cloned();
+        let Some(title) = title else {
+            continue;
+        };
+        merged_ws_titles.insert(ws.clone(), title);
+        let side = [&nl.order, &nr.order, &nb.order]
+            .into_iter()
+            .find(|side| side.iter().any(|id| id == ws));
+        let at = side
+            .and_then(|side| returning_position(&ws_order, side, ws))
+            .unwrap_or(ws_order.len());
+        ws_order.insert(at, ws.clone());
+    }
+    let primary_ws = ws_order.first().cloned();
+
+    // 5. Merge global Dock order.
     let dock_ids: BTreeSet<_> = merged_cards
         .iter()
         .filter(|(_, (_, card))| card.place == SharedPlace::Dock)
@@ -491,7 +508,7 @@ pub fn merge(
     let secondary = if std::ptr::eq(primary, &l) { &r } else { &l };
     let merged_dock = combine_dock_orders(primary, secondary);
 
-    // 5. Reassemble into PortableLayout and settle/resolve geometry per workspace.
+    // 6. Reassemble into PortableLayout and settle/resolve geometry per workspace.
     let mut layout = PortableLayout {
         groups: BTreeMap::new(),
         cards: BTreeMap::new(),
@@ -665,6 +682,26 @@ fn combine_dock_orders(primary: &[String], secondary: &[String]) -> Vec<String> 
     }
     order.extend(additions.remove(&None).into_iter().flatten().rev());
     order
+}
+
+/// Where `ws` returns in `order`: after the nearest one before it on `side`
+/// that remains, or else before the nearest one after it that remains.
+fn returning_position(order: &[String], side: &[String], ws: &str) -> Option<usize> {
+    let at = side.iter().position(|id| id == ws)?;
+    side[..at]
+        .iter()
+        .rev()
+        .find_map(|id| {
+            order
+                .iter()
+                .position(|kept| kept == id)
+                .map(|index| index + 1)
+        })
+        .or_else(|| {
+            side[at + 1..]
+                .iter()
+                .find_map(|id| order.iter().position(|kept| kept == id))
+        })
 }
 
 fn reordered<'a>(base: &[String], side: &'a [String]) -> HashSet<&'a String> {

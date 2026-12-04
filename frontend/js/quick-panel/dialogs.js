@@ -568,10 +568,15 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
                 });
                 select.value = selected < 0 ? "" : String(selected);
                 const show = () => {
-                    const chosen = suggestions[Number(select.value)];
+                    const chosen = selected < 0 ? undefined : suggestions[selected];
                     path.textContent = path.title = chosen?.location ?? "";
                 };
-                select.addEventListener("change", () => { selected = Number(select.value); show(); onChange(); });
+                select.addEventListener("change", () => {
+                    // Skipping is the option without a value, which is not the first candidate.
+                    selected = select.value === "" ? -1 : Number(select.value);
+                    show();
+                    onChange();
+                });
                 show();
                 choice.append(select, path, byHand);
             }

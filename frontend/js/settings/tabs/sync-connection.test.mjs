@@ -147,6 +147,22 @@ test("摘要上的「测试连接」只测已保存的连接，并说出测得�
     assert.equal(buttons.get("test-saved").disabled, false);
 });
 
+test("改成连不上的连接并「保存并测试」后，摘要不再说已连接", async () => {
+    // The saved connection passed a test a moment ago.
+    assert.match(markup, /data-kind="ok">Connected</);
+    await showForm(true);
+    fill("sync_url", "https://changed.test/dav");
+    testError = true;
+    await click("test-conn");
+    assert.equal(calls.slice(-2).map(c => c.cmd).join(), "save_sync_settings,test_sync_connection");
+    assert.match(statuses.get("sync-conn-status").textContent, /连接失败/);
+    // What was just saved is not the connection that passed: the summary says how this one did.
+    assert.match(markup, /data-kind="error">Connection failed</);
+    assert.doesNotMatch(markup, /data-kind="ok">Connected</);
+    assert.equal(formOpen(), true, "表单留着，连接还没测通");
+    testError = false;
+});
+
 test("连接摘要只留主机名与账号", () => {
     assert.equal(connectionSummary("https://dav.example.com/private/folder?token=1#x", "me@x.test"), "dav.example.com · me@x.test");
     assert.equal(connectionSummary("https://user:secret@dav.example.com/dav", "user"), "dav.example.com · user");

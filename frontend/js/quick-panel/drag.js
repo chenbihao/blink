@@ -106,8 +106,10 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
             x: Math.floor((event.clientX - area.left) / CELL),
             y: Math.floor((event.clientY - area.top) / CELL),
         } : {x: 0, y: 0};
+        // The workspace it is in now. Its own tab offers it nowhere new to go.
+        const origin = card?.place.kind === "grid" ? card.place.workspace ?? null : group?.workspace ?? null;
         drag = {epoch, layout, usage, group, card, resize: !!grip, pointer: event.pointerId,
-            startX: event.clientX, startY: event.clientY, offset, active: false,
+            startX: event.clientX, startY: event.clientY, offset, active: false, origin, arrived: null,
             // A tile picked up in the flyout starts there. The flyout steps
             // aside once the pointer carries the tile out of it.
             home: card && event.target.closest('#popover[data-kind="folder"]')
@@ -207,6 +209,26 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
         const wsTab = !drag.resize && !drag.home
             ? document.elementFromPoint(drag.x, drag.y)?.closest(".qp-workspace-tab") : null;
         const wsTargetId = wsTab ? Number(wsTab.dataset.workspaceId) : null;
+        if (wsTab && wsTargetId && wsTargetId === drag.origin) {
+            clearWorkspaceDrop();
+            clearDwell();
+            view.clearPreview();
+            drag.still = true;
+            return;
+        }
+        if (wsTab && wsTargetId && wsTargetId === drag.arrived
+            && wsTargetId === drag.layout.activeWorkspaceId) {
+            // Dwelling switched the panel to that workspace. A release on the
+            // tab still lands there, as it does without the wait.
+            clearDwell();
+            view.clearPreview();
+            clearWorkspaceDrop();
+            wsTab.setAttribute("data-drop-target", "");
+            drag.edit = drag.card
+                ? {kind: "move_card_to_workspace", id: drag.card.id, workspace: wsTargetId}
+                : {kind: "move_group_workspace", id: drag.group.id, workspace: wsTargetId, rect: null};
+            return;
+        }
         if (wsTab && wsTargetId && wsTargetId !== drag.layout.activeWorkspaceId) {
             clearDwell();
             view.clearPreview();
@@ -226,6 +248,7 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
                     if (drag?.wsDwell !== wsDwell) return;
                     if (switchWorkspace(wsTargetId)) {
                         drag.layout = state().layout;
+                        drag.arrived = wsTargetId;
                         clearWorkspaceDrop();
                         preview();
                     }

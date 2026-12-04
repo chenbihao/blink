@@ -408,7 +408,16 @@ function bindEvents(container) {
                         state.editing = true;
                         if (action === "test-conn") {
                             status("#sync-conn-status", t("sync.conn.testing"), false);
-                            const result = await invoke("test_sync_connection");
+                            // 刚保存的连接还没测过，上一条测通了也不算。
+                            state.tested = null;
+                            let result;
+                            try {
+                                result = await invoke("test_sync_connection");
+                            } catch (e) {
+                                state.tested = "error";
+                                render();
+                                throw e;
+                            }
                             state.tested = "ok";
                             state.editing = null;
                             state.draft = null;

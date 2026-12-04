@@ -12,11 +12,15 @@ const {tr} = await import("./strings.js");
 // Each attachDrag adds its own document listeners, so the file shares one.
 const shown = {layout: null, usage: null};
 const edits = [];
+const feedbacks = [];
+// What the panel does when a drag asks it to switch workspace. A test sets it.
+const hooks = {switchWorkspace: () => false};
 const cancelDrag = attachDrag({
     state: () => ({layout: shown.layout, epoch: 1, recovery: null, usage: shown.usage}),
     commit: edit => edits.push(edit),
     busy: () => false,
-    feedback: () => {},
+    feedback: message => feedbacks.push(message),
+    switchWorkspace: id => hooks.switchWorkspace(id),
 });
 const {grid, workspace} = panel;
 
@@ -37,6 +41,7 @@ function show(layout) {
     grid.replaceChildren();
     document.under = null;
     edits.length = 0;
+    feedbacks.length = 0;
     shown.layout = layout;
 }
 
@@ -123,4 +128,69 @@ test("a member dragged out of the flyout and dropped back on its folder goes to 
     pointer("pointerup", flyTile, middle(0), middle(0));
     assert.deepEqual(edits, [{kind: "move", id: 2, place: gridPlace(7, 2, 0)}]);
     cancelDrag();
+});
+
+test("a drag resting on another workspace's tab switches there, and a release on the tab still moves it", t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const workspace = id => ({id, title: `Workspace ${id}`});
+    const tab = id => {
+        const tab = document.createElement("button");
+        tab.className = "qp-workspace-tab";
+        tab.dataset.workspaceId = String(id);
+        panel.body.append(tab);
+        return tab;
+    };
+    const other = tab(2), own = tab(1);
+    hooks.switchWorkspace = id => {
+        shown.layout = {...shown.layout, activeWorkspaceId: id};
+        return true;
+    };
+    // A card of the first workspace, shown there.
+    const layout = () => ({columns: 12, rows: 6, groups: [], bindings: {}, sync: {}, activeWorkspaceId: 1,
+        workspaces: [workspace(1), workspace(2)],
+        cards: [{id: 1, title: "Card", span: {w: 1, h: 1}, place: {...gridPlace(null, 0, 0), workspace: 1}}]});
+    // The tab bar is above the grid, so a point on a tab is over no cell.
+    const onto = over => {
+        document.under = over;
+        pointer("pointermove", over, middle(3), -20);
+    };
+    try {
+        show(layout());
+        let dragged = tileOf(1);
+        // Released on the other workspace's tab at once, the card moves there.
+        pointer("pointerdown", dragged, middle(0), middle(0));
+        onto(other);
+        pointer("pointerup", other, middle(3), -20);
+        assert.deepEqual(edits, [{kind: "move_card_to_workspace", id: 1, workspace: 2}]);
+        assert.deepEqual(feedbacks, []);
+
+        // Held there instead, the panel switches to that workspace. The tab
+        // stays where the card is going, and a release on it still moves it.
+        dragged = tileOf(1);
+        pointer("pointerdown", dragged, middle(0), middle(0));
+        onto(other);
+        t.mock.timers.tick(400);
+        assert.equal(shown.layout.activeWorkspaceId, 2);
+        assert.equal(other.hasAttribute("data-drop-target"), true);
+        pointer("pointerup", other, middle(3), -20);
+        assert.deepEqual(edits, [
+            {kind: "move_card_to_workspace", id: 1, workspace: 2},
+            {kind: "move_card_to_workspace", id: 1, workspace: 2},
+        ]);
+        assert.deepEqual(feedbacks, []);
+
+        // Released on the tab of the workspace it came from: it is there
+        // already, so nothing changes and nothing is said.
+        show(layout());
+        dragged = tileOf(1);
+        pointer("pointerdown", dragged, middle(0), middle(0));
+        onto(own);
+        pointer("pointerup", own, middle(3), -20);
+        assert.deepEqual([edits, feedbacks], [[], []]);
+    } finally {
+        hooks.switchWorkspace = () => false;
+        other.remove();
+        own.remove();
+        cancelDrag();
+    }
 });

@@ -8,7 +8,7 @@ use std::{
 
 use blink_domain::quick_panel::{DisplayMode, Edit, Place, Rect, Target, sync::SharedPlace};
 
-use super::super::Options;
+use super::super::{Choice, Options, Plan, new_id, preview_json};
 
 use super::*;
 
@@ -122,6 +122,15 @@ fn local_edit(session: &Session, edit: Edit, target: Option<Target>) -> Layout {
         .layout
 }
 
+fn target(name: &str) -> Target {
+    Target::File {
+        path: std::env::temp_dir()
+            .join(name)
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
 fn add(session: &Session, name: &str, x: u32) {
     local_edit(
         session,
@@ -136,13 +145,58 @@ fn add(session: &Session, name: &str, x: u32) {
             },
             duplicate: false,
         },
-        Some(Target::File {
-            path: std::env::temp_dir()
-                .join(name)
-                .to_string_lossy()
-                .into_owned(),
-        }),
+        Some(target(name)),
     );
+}
+
+fn add_in(session: &Session, name: &str, workspace: u32) -> Layout {
+    local_edit(
+        session,
+        Edit::Add {
+            selection: 0,
+            title: name.into(),
+            place: Place::Grid {
+                workspace,
+                group: None,
+                x: 0,
+                y: 0,
+            },
+            duplicate: false,
+        },
+        Some(target(name)),
+    )
+}
+
+/// A layout of three workspaces, with a card in each.
+fn three_workspaces(session: &Session) -> Layout {
+    let added = local_edit(session, Edit::CreateWorkspace { title: "Work".into() }, None);
+    let work = added.workspaces[1].id;
+    let added = local_edit(session, Edit::CreateWorkspace { title: "More".into() }, None);
+    let more = added.workspaces[2].id;
+    add_in(session, "One", 1);
+    add_in(session, "Two", work);
+    add_in(session, "Three", more)
+}
+
+/// What a preview would commit, made the way `Request::Preview` makes it, and
+/// then with `direction` chosen the way `Request::Resolve` leaves it.
+async fn first_plan(
+    session: &Session,
+    remote: &MockRemote,
+    direction: Option<Choice>,
+) -> (Option<PortableLayout>, Context) {
+    let context = inspect(session, remote).await.unwrap();
+    let (mut plan, _) = Plan::preview(new_id().unwrap(), String::new(), context).unwrap();
+    if let Some(direction) = direction {
+        plan.direction = Some(direction);
+        preview_json(&mut plan).unwrap();
+    }
+    let Plan {
+        candidate,
+        context,
+        ..
+    } = plan;
+    (candidate, context)
 }
 
 #[tokio::test]
@@ -482,4 +536,63 @@ async fn a_journal_and_options_kept_by_an_earlier_build_keep_working() {
     )
     .unwrap();
     assert!(matches!(Options::load(&options), Err(Error::Storage)));
+}
+
+/// A device with several workspaces turns syncing on while the remote is
+/// empty. What goes up is all of it, and committing leaves it as it was.
+#[tokio::test]
+async fn a_first_upload_carries_every_workspace_and_changes_nothing_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = setup(dir.path());
+    let remote = MockRemote::default();
+    let before = three_workspaces(&session);
+    let (candidate, context) = first_plan(&session, &remote, None).await;
+    assert!(context.remote.is_none());
+    let candidate = candidate.unwrap();
+    assert_eq!(candidate.workspaces.order.len(), 3);
+    commit(&session, &remote, &context, candidate)
+        .await
+        .unwrap();
+    let after = session.store.writable_layout().unwrap();
+    assert_eq!(
+        (after.workspaces.clone(), after.cards.clone()),
+        (before.workspaces, before.cards)
+    );
+    assert_eq!(after.launch_target(2), Ok(&target("Two")));
+    let uploaded = read_remote(&remote).await.unwrap().unwrap();
+    assert_eq!(uploaded.layout, context.local);
+}
+
+/// Another device was there first. Keeping the local layout is that choice all
+/// the way: every workspace of this device replaces what was up there.
+#[tokio::test]
+async fn keeping_the_local_layout_on_a_first_sync_uploads_every_workspace() {
+    let remote = MockRemote::default();
+    let first = setup(tempfile::tempdir().unwrap().path());
+    let first = Session {
+        device: "22222222222222222222222222222222".into(),
+        ..first
+    };
+    add(&first, "From the other device", 0);
+    let context = inspect(&first, &remote).await.unwrap();
+    commit(&first, &remote, &context, context.local.clone())
+        .await
+        .unwrap();
+
+    let late = setup(tempfile::tempdir().unwrap().path());
+    let before = three_workspaces(&late);
+    let (candidate, context) = first_plan(&late, &remote, Some(Choice::Local)).await;
+    assert!(context.remote.is_some() && context.base.is_none());
+    commit(&late, &remote, &context, candidate.unwrap())
+        .await
+        .unwrap();
+    let after = late.store.writable_layout().unwrap();
+    assert_eq!(
+        (after.workspaces.clone(), after.cards.clone()),
+        (before.workspaces, before.cards)
+    );
+    assert_eq!(after.launch_target(3), Ok(&target("Three")));
+    let uploaded = read_remote(&remote).await.unwrap().unwrap();
+    assert_eq!(uploaded.layout, context.local);
+    assert_eq!(uploaded.layout.workspaces.order.len(), 3);
 }

@@ -137,6 +137,36 @@ test("a review goes through the cards together and binds what was chosen in one 
     ]}]);
 });
 
+test("skipping a card leaves it out of the commit", async () => {
+    commits.length = 0;
+    dialogs.matchAll([wechat, notes]);
+    await settle();
+    // A candidate with its own name was chosen for the first card. The user decides against it.
+    const first = rows()[0].querySelector("select");
+    first.value = "";
+    first.emit("change", {});
+    assert.equal(rows()[0].querySelector(".qp-match-path").textContent, "");
+    assert.equal(save().textContent, "绑定所选（0）");
+    assert.equal(save().disabled, true);
+
+    // A candidate chosen on the other card, then skipped again.
+    const second = rows()[1].querySelector("select");
+    second.value = "1";
+    second.emit("change", {});
+    assert.equal(save().textContent, "绑定所选（1）");
+    second.value = "";
+    second.emit("change", {});
+    assert.equal(rows()[1].querySelector(".qp-match-path").textContent, "");
+    assert.equal(save().textContent, "绑定所选（0）");
+
+    // One chosen again is bound, and the skipped card is left alone.
+    second.value = "1";
+    second.emit("change", {});
+    byId("form").emit("submit", {preventDefault() {}});
+    await settle();
+    assert.deepEqual(commits, [{kind: "rebind_batch", bindings: [{id: 2, selection: 22}]}]);
+});
+
 test("a choice made by hand can be put back, and only one row's search is live", async () => {
     dialogs.matchAll([notes, report]);
     await settle();

@@ -833,3 +833,133 @@ fn workspaces_merge_order_titles_and_per_workspace_geometry_independently() {
     assert_eq!(legacy_applied.workspaces.len(), 1);
     assert_eq!(legacy_applied.cards.len(), 1);
 }
+
+/// The layout both devices start from: two cards in the first workspace and
+/// one in a second workspace called "Work". Returns it with `Work`'s identity.
+fn with_work() -> (Layout, u32) {
+    let layout = add(&Layout::default(), file("a.txt"), "A", grid(0));
+    let layout = add(&layout, file("b.txt"), "B", grid(1));
+    let layout = edit(
+        &layout,
+        Edit::CreateWorkspace {
+            title: "Work".into(),
+        },
+        None,
+    );
+    let work = layout.workspaces[1].id;
+    let layout = add(
+        &layout,
+        file("work.txt"),
+        "WorkCard",
+        Place::Grid {
+            workspace: work,
+            group: None,
+            x: 0,
+            y: 0,
+        },
+    );
+    (layout, work)
+}
+
+#[test]
+fn a_card_kept_by_choice_takes_back_the_workspace_another_device_deleted() {
+    let (base_layout, work) = with_work();
+    let base = project(&base_layout, A);
+    // This device deletes the workspace and everything in it.
+    let deleted = edit(
+        &base_layout,
+        Edit::RemoveWorkspace {
+            id: work,
+            target: None,
+        },
+        None,
+    );
+    let local = project(&deleted, A);
+    // The other device renames the card that lives there.
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    let remote = edit(
+        &remote,
+        Edit::Rename {
+            id: 3,
+            title: "Renamed".into(),
+        },
+        None,
+    );
+    let remote = project(&remote, B);
+    let (workspace, card) = (format!("{A}-2"), format!("{A}-3"));
+
+    // The card was removed here and changed there: that is for the user to say.
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert_eq!(
+        plan.conflicts.iter().map(|conflict| conflict.key.clone()).collect::<Vec<_>>(),
+        [format!("card:{card}")]
+    );
+
+    // Keeping what this device did leaves the workspace gone.
+    let choices = BTreeMap::from([(plan.conflicts[0].key.clone(), Choice::Local)]);
+    let merged = merge(&base, &local, &remote, &choices).layout.unwrap();
+    assert_eq!(merged.workspaces.order, [format!("{A}-1")]);
+    assert_eq!(merged.cards.len(), 2);
+
+    // Keeping the other device's card takes the workspace it lives in along,
+    // listed where that device has it.
+    let choices = BTreeMap::from([(plan.conflicts[0].key.clone(), Choice::Remote)]);
+    let merged = merge(&base, &local, &remote, &choices).layout.unwrap();
+    assert_eq!(merged.workspaces.order, [format!("{A}-1"), workspace.clone()]);
+    assert_eq!(merged.workspaces.items[&workspace].title, "Work");
+    assert_eq!(
+        merged.workspaces.items[&workspace].cards[&card].title,
+        "Renamed"
+    );
+    merged.validate().unwrap();
+    let applied = merged.into_local(&deleted, A, None).unwrap();
+    assert_eq!(applied.workspaces.len(), 2);
+    assert_eq!(
+        applied.cards.iter().map(|card| card.title.as_str()).collect::<Vec<_>>(),
+        ["A", "B", "Renamed"]
+    );
+}
+
+#[test]
+fn a_card_added_to_a_workspace_another_device_deleted_stays_with_it() {
+    let (base_layout, work) = with_work();
+    let base = project(&base_layout, A);
+    let local = project(
+        &edit(
+            &base_layout,
+            Edit::RemoveWorkspace {
+                id: work,
+                target: None,
+            },
+            None,
+        ),
+        A,
+    );
+    // The other device, not knowing, files a new shortcut there.
+    let remote = base.into_local(&Layout::default(), B, None).unwrap();
+    let work = remote.workspaces[1].id;
+    let remote = add(
+        &remote,
+        file("new.txt"),
+        "New",
+        Place::Grid {
+            workspace: work,
+            group: None,
+            x: 1,
+            y: 0,
+        },
+    );
+    let remote = project(&remote, B);
+
+    let plan = merge(&base, &local, &remote, &BTreeMap::new());
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    let merged = plan.layout.unwrap();
+    // The card that was there went with this device's deletion. The new one
+    // stays, and so does the workspace it was filed in.
+    let workspace = format!("{A}-2");
+    assert_eq!(merged.workspaces.order, [format!("{A}-1"), workspace.clone()]);
+    let cards = &merged.workspaces.items[&workspace].cards;
+    assert_eq!(cards.len(), 1);
+    assert!(cards.values().all(|card| card.title == "New"));
+    merged.validate().unwrap();
+}

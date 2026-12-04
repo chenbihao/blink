@@ -155,6 +155,27 @@ struct Plan {
 }
 
 impl Plan {
+    /// The plan a preview starts from. With nothing on the remote the only way
+    /// is up, so what a commit sends is the local layout as it stands.
+    fn preview(
+        token: String,
+        connection: String,
+        context: Context,
+    ) -> Result<(Self, serde_json::Value)> {
+        let direction = context.remote.is_none().then_some(Choice::Local);
+        let mut plan = Self {
+            token,
+            connection,
+            context,
+            direction,
+            choices: BTreeMap::new(),
+            allowed_choices: Vec::new(),
+            candidate: None,
+        };
+        let value = preview_json(&mut plan)?;
+        Ok((plan, value))
+    }
+
     fn build(&mut self) -> Preview<'_> {
         let remote = self.context.remote.as_ref();
         let (candidate, conflicts) =
@@ -164,15 +185,9 @@ impl Plan {
                 (layout, conflicts)
             } else {
                 let layout = match self.direction {
-                    // Taking the local layout replaces what this device shows.
-                    // A section only a newer build writes is not part of that
-                    // and stays as the remote has it.
-                    Some(Choice::Local) => Some(PortableLayout {
-                        workspaces: remote
-                            .map(|remote| remote.layout.workspaces.clone())
-                            .unwrap_or_default(),
-                        ..self.context.local.clone()
-                    }),
+                    // Taking the local layout replaces what this device shows,
+                    // workspaces included: its projection carries them all.
+                    Some(Choice::Local) => Some(self.context.local.clone()),
                     Some(Choice::Remote) => remote.map(|remote| remote.layout.clone()),
                     None => None,
                 };
@@ -352,21 +367,8 @@ async fn run(window: &WebviewWindow, request: Request) -> Result<serde_json::Val
         Request::Preview => {
             panel.sync.plan.lock().unwrap().take();
             let context = transaction::inspect(&session, &client).await?;
-            let (plan, value) = work(move || {
-                let direction = context.remote.is_none().then_some(Choice::Local);
-                let mut plan = Plan {
-                    token: new_id()?,
-                    connection,
-                    context,
-                    direction,
-                    choices: BTreeMap::new(),
-                    allowed_choices: Vec::new(),
-                    candidate: None,
-                };
-                let value = preview_json(&mut plan)?;
-                Ok((plan, value))
-            })
-            .await?;
+            let (plan, value) =
+                work(move || Plan::preview(new_id()?, connection, context)).await?;
             panel.sync.plan.lock().unwrap().replace(plan);
             Ok(value)
         }
