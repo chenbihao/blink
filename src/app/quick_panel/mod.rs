@@ -9,10 +9,12 @@ mod store;
 pub(crate) mod sync;
 mod usage;
 
-use blink_domain::quick_panel::{Edit, Target, display_title, shell_app_path};
-use serde::Serialize;
+use blink_domain::quick_panel::{
+    Confidence, Edit, PinCandidate, Target, display_title, same_kind, shell_app_path,
+};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -29,12 +31,21 @@ use crate::domain::capability::{
     CapabilityRegistry, InvocationOrigin, InvokeContext, RuntimeCapabilities,
 };
 use crate::domain::event_names::EventNames;
+use crate::domain::search::SearchService;
 use position::Positions;
 use store::Store;
 pub(crate) use store::{Commit, Snapshot};
 
 pub(crate) const LABEL: &str = "quick-panel";
 pub(crate) use blink_domain::quick_panel::OPEN_CAPABILITY;
+/// How many candidates one card is offered.
+const SUGGESTIONS: usize = 5;
+/// The most cards one confirmation binds.
+const BATCH_LIMIT: usize = 256;
+/// Targets a commit may still refer to. A review offers every candidate of
+/// each of its cards, and all of them have to still be there when it is
+/// confirmed; what is left over is for the choices made one at a time.
+const SELECTION_LIMIT: usize = BATCH_LIMIT * SUGGESTIONS + 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -47,7 +58,8 @@ enum Stage {
 struct Session {
     epoch: u64,
     stage: Stage,
-    selection: Option<Selection>,
+    /// What the user has chosen or been offered this time the panel is open.
+    selections: VecDeque<Selection>,
     picking: bool,
     dom_focused: bool,
     opening: HashSet<u32>,
@@ -77,6 +89,29 @@ pub(crate) struct Selection {
     title: String,
 }
 
+/// A candidate for a card this device has nothing to open. The target stays
+/// with the session: a commit names it by `selection`.
+#[derive(Serialize)]
+pub(crate) struct Suggestion {
+    selection: u32,
+    #[serde(flatten)]
+    candidate: PinCandidate,
+    confidence: Confidence,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Suggestions {
+    id: u32,
+    suggestions: Vec<Suggestion>,
+}
+
+/// One card and the chosen candidate it is to be bound to.
+#[derive(Deserialize)]
+pub(crate) struct BatchBinding {
+    id: u32,
+    selection: u32,
+}
+
 enum ShowIntent {
     Focus {
         id: u32,
@@ -88,6 +123,8 @@ enum ShowIntent {
         title: String,
         duplicate: bool,
     },
+    /// Review what the cards without a binding here could be bound to.
+    Match,
 }
 
 #[derive(Serialize)]
@@ -102,6 +139,7 @@ enum ShowPayload {
         selection: Selection,
         duplicate: bool,
     },
+    Match,
 }
 
 impl Panel {
@@ -111,7 +149,7 @@ impl Panel {
             session: Mutex::new(Session {
                 epoch: 0,
                 stage: Stage::Hidden,
-                selection: None,
+                selections: VecDeque::new(),
                 picking: false,
                 dom_focused: false,
                 opening: HashSet::new(),
@@ -137,7 +175,7 @@ impl Panel {
         session.epoch += 1;
         session.stage = Stage::Queued;
         session.dom_focused = false;
-        session.selection = None;
+        session.selections.clear();
         session.picking = false;
         session.opening.clear();
         session.search.cancel(u64::MAX);
@@ -164,7 +202,7 @@ impl Panel {
         }
         session.epoch += 1;
         session.stage = Stage::Hidden;
-        session.selection = None;
+        session.selections.clear();
         session.opening.clear();
         session.search.cancel(u64::MAX);
         session.intent = None;
@@ -178,9 +216,17 @@ impl Panel {
             target,
             title,
         };
-        session.selection = Some(selection.clone());
+        if session.selections.len() >= SELECTION_LIMIT {
+            session.selections.pop_front();
+        }
+        session.selections.push_back(selection.clone());
         selection
     }
+}
+
+/// A target the panel was asked for or offered earlier this time it is open.
+fn selection(session: &Session, id: u32) -> Option<&Selection> {
+    session.selections.iter().find(|item| item.id == id)
 }
 
 fn panel(app: &AppHandle) -> Arc<Panel> {
@@ -332,6 +378,7 @@ async fn show(
                 Some(ShowIntent::Focus { id }) => Some(ShowPayload::Focus { id }),
                 Some(ShowIntent::SidebarImage { id }) => Some(ShowPayload::SidebarImage { id }),
                 Some(ShowIntent::SidebarNote { id }) => Some(ShowPayload::SidebarNote { id }),
+                Some(ShowIntent::Match) => Some(ShowPayload::Match),
                 Some(ShowIntent::Place {
                     target,
                     title,
@@ -662,7 +709,7 @@ pub async fn quick_panel_edit(
             _ => None,
         };
         let target = selection_id
-            .and_then(|id| session.selection.as_ref().filter(|item| item.id == id))
+            .and_then(|id| selection(&session, id))
             .map(|item| item.target.clone());
         drop(session);
         state
@@ -671,6 +718,143 @@ pub async fn quick_panel_edit(
             .map_err(layout_error)
     })
     .await
+}
+
+/// What this device could bind a card to, of the kind the card shares. The
+/// candidates are kept with the session: a commit names one by its selection
+/// instead of sending a target back.
+#[tauri::command]
+pub async fn quick_panel_suggest(
+    window: WebviewWindow,
+    epoch: u64,
+    revision: u64,
+    id: u32,
+) -> Result<Suggestions, String> {
+    let state = require_panel(&window)?;
+    let service = window.state::<Arc<SearchService>>().inner().clone();
+    if !state.shown(epoch) {
+        return Err("old_session".into());
+    }
+    // The card and what it shares, as they are at this revision.
+    let store = state.clone();
+    let (title, shared) = blocking(move || {
+        let layout = store.store.writable_layout().map_err(layout_error)?;
+        if layout.revision != revision {
+            return Err("layout_conflict".into());
+        }
+        let card = layout
+            .cards
+            .iter()
+            .find(|card| card.id == id)
+            .ok_or("invalid_target")?;
+        let shared = layout.shared_target(id).ok_or("invalid_target")?;
+        Ok::<_, String>((card.title.clone(), shared))
+    })
+    .await?;
+    let candidates = service
+        .suggest_quick_panel(&shared, &title, SUGGESTIONS)
+        .await;
+    // Reading what kind of thing each candidate is touches the file system, so
+    // it runs off the session: nothing else waits on the panel for a slow disk.
+    let found = blocking(move || {
+        let found: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|(candidate, confidence)| {
+                let target = candidate.resolve().ok()?;
+                same_kind(&shared, &target).then_some((candidate, target, confidence))
+            })
+            .collect();
+        Ok::<_, String>(found)
+    })
+    .await?;
+    blocking(move || {
+        let mut session = state.session.lock().unwrap();
+        if session.epoch != epoch || session.stage != Stage::Shown {
+            return Err("old_session".into());
+        }
+        Ok(Suggestions {
+            id,
+            suggestions: found
+                .into_iter()
+                .map(|(candidate, target, confidence)| {
+                    let title = candidate.title.clone();
+                    Suggestion {
+                        selection: state.select(&mut session, target, title).id,
+                        candidate,
+                        confidence,
+                    }
+                })
+                .collect(),
+        })
+    })
+    .await
+}
+
+/// Bind each card to the candidate chosen for it. They were confirmed as one
+/// list, so they are committed as one edit: all of them or none.
+#[tauri::command]
+pub async fn quick_panel_rebind_batch(
+    window: WebviewWindow,
+    epoch: u64,
+    revision: u64,
+    bindings: Vec<BatchBinding>,
+) -> Result<Commit, String> {
+    let state = require_panel(&window)?;
+    if bindings.is_empty() || bindings.len() > BATCH_LIMIT {
+        return Err("invalid_target".into());
+    }
+    blocking(move || {
+        let targets = {
+            let session = state.session.lock().unwrap();
+            if session.epoch != epoch || session.stage != Stage::Shown {
+                return Err("old_session".into());
+            }
+            bindings
+                .iter()
+                .map(|binding| {
+                    selection(&session, binding.selection)
+                        .map(|chosen| (binding.id, chosen.target.clone()))
+                        .ok_or("invalid_target")
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let commit = state
+            .store
+            .rebind_batch(revision, targets)
+            .map_err(layout_error)?;
+        tracing::debug!(
+            revision = commit.layout.revision,
+            count = commit.undo.map_or(0, |info| info.count),
+            "quick panel cards bound"
+        );
+        Ok(commit)
+    })
+    .await
+}
+
+/// Open the panel on a review of the cards this device has nothing to open.
+/// Asked for from the settings page after a sync; with nothing to review the
+/// panel stays as it is.
+#[tauri::command]
+pub async fn quick_panel_match(window: WebviewWindow) -> Result<bool, String> {
+    if window.label() != "settings" {
+        return Err("wrong_window".into());
+    }
+    let state = panel(window.app_handle());
+    let unbound = blocking(move || {
+        Ok(state
+            .store
+            .writable_layout()
+            .map_err(layout_error)?
+            .unbound()
+            .count())
+    })
+    .await?;
+    if unbound == 0 {
+        return Ok(false);
+    }
+    request_with(window.app_handle(), Some(ShowIntent::Match));
+    Ok(true)
 }
 
 fn layout_error(error: store::StoreError) -> String {

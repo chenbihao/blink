@@ -1,81 +1,59 @@
 /* ── 配置同步（0.28.6：固定范围 WebDAV；0.28.8：同步流程合并单卡状态机；
    0.28.9：独立 tab 合入存储页——选择器作用域从 #sync 面板改绑 #sync-container，随容器走；
-   连接卡+同步卡合并为一张卡，卡内子区以 .sync-subhead 分隔）── */
+   0.30.11：连接折叠为一行摘要，通用配置与快捷面板布局各成一张同构模块卡，
+   状态胶囊、内联状态横幅与双栏冲突卡两项同步共用）── */
 
-/* 卡内子区标题：连接设置 / 手动同步。非首个子区带上边线与呼吸间距 */
-#sync-container .sync-subhead {
-    font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
-    color: var(--text-dim);
-    margin: 0 0 var(--space-xs, 4px);
-    padding-top: var(--space-md, 12px);
-    border-top: 1px solid var(--surface);
-}
-
-#sync-container .extension-body > .sync-subhead:first-child {
-    border-top: none;
-    padding-top: 0;
-}
-
-/* 报告态：报告区与常驻「立即同步」操作区的分隔 */
-#sync-container .sync-flow-divider {
-    border-top: 1px solid var(--surface);
-    margin: var(--space-sm, 8px) 0;
-}
-
-#quick-panel-sync {
-    margin-top: var(--space-md);
-}
-
-.sync-panel-toggle,
-.sync-panel-choices label {
-    display: flex;
-    align-items: baseline;
-    gap: var(--space-xs);
-}
-
-.sync-panel-preview {
-    display: grid;
-    gap: var(--space-xs);
-    margin-block: var(--space-sm);
-}
-
-.sync-panel-preview details {
+/* ── 状态胶囊与内联状态横幅（两项同步共用）── */
+#sync-container .sync-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
     border: 1px solid var(--surface);
-    border-radius: var(--radius-sm);
-    padding: var(--space-xs) var(--space-sm);
-}
-
-.sync-panel-preview summary {
-    cursor: pointer;
-}
-
-.sync-panel-list {
-    max-height: 16em;
-    overflow: auto;
-    padding-inline-start: var(--space-lg);
-    overflow-wrap: anywhere;
-}
-
-.sync-panel-list span,
-.sync-panel-choices span {
-    display: block;
+    border-radius: var(--radius-pill);
     color: var(--text-sub);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-normal);
+    line-height: 1.5;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+#sync-container .sync-pill[data-kind="ok"] {
+    color: var(--green);
+    background: var(--green-bg);
+    border-color: transparent;
+}
+#sync-container .sync-pill[data-kind="warn"] {
+    color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 14%, transparent);
+    border-color: transparent;
+}
+#sync-container .sync-pill[data-kind="error"] {
+    color: var(--red);
+    background: var(--red-bg);
+    border-color: transparent;
+}
+
+#sync-container .sync-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-xs, 4px);
+    margin: 0 0 var(--space-sm, 8px);
+}
+
+#sync-container .sync-status {
+    margin: var(--space-xs, 4px) 0 0;
+    padding: var(--space-xs, 4px) var(--space-sm, 8px);
+    border-left: 2px solid transparent;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: var(--text-base);
     overflow-wrap: anywhere;
 }
-
-.sync-panel-choices {
-    display: grid;
-    gap: var(--space-xs);
-}
-
-.sync-panel-choices label {
-    flex-wrap: wrap;
-}
-
-.sync-panel-choices span {
-    flex-basis: 100%;
-}
+#sync-container .sync-status:empty { display: none; }
+#sync-container .sync-status[data-kind="ok"] { color: var(--green); border-left-color: var(--green); }
+#sync-container .sync-status[data-kind="warn"] { color: var(--warning); border-left-color: var(--warning); }
+#sync-container .sync-status[data-kind="error"] { color: var(--red); border-left-color: var(--red); }
 
 #sync-container .sync-actions {
     display: flex;
@@ -90,31 +68,114 @@
     cursor: not-allowed;
 }
 
-#sync-container .sync-http-warning,
-#sync-container .sync-pending-hint {
+#sync-container .sync-http-warning {
     color: var(--warning, #fab387);
 }
 
-#sync-container .sync-conflict-row {
+/* ── 连接：已配置时是一行摘要，未配置或编辑时才展开表单 ── */
+/* 正文没有可看的行时（空的，或只剩藏起来的状态行）不占位：卡就是一行标题，底边不画线。 */
+#sync-container .extension-body:not(:has(:not(.hidden))) {
+    display: none;
+}
+#sync-container .extension-header:not(:has(+ .extension-body:has(:not(.hidden)))) {
+    border-bottom: 0;
+    border-radius: var(--radius-md);
+}
+#sync-container .sync-connection .extension-info {
+    min-width: 0;
+}
+#sync-container .sync-connection .extension-desc {
+    overflow-wrap: anywhere;
+}
+/* 长段同步范围说明收进可折叠说明条 */
+#sync-container .sync-scope {
+    margin-top: var(--space-sm, 8px);
     border: 1px solid var(--surface);
     border-radius: var(--radius-sm);
-    padding: var(--space-sm, 8px);
-    margin-bottom: var(--space-sm, 8px);
+    padding: var(--space-xs, 4px) var(--space-sm, 8px);
+}
+#sync-container .sync-scope > summary {
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: var(--text-base);
+    font-weight: var(--weight-semibold);
+}
+#sync-container .sync-scope[open] > summary {
+    margin-bottom: var(--space-xs, 4px);
+}
+#sync-container .sync-scope > summary:hover { color: var(--accent); }
+#sync-container .sync-scope > p {
+    font-size: var(--text-base);
+    line-height: var(--leading-relaxed);
 }
 
+/* ── 模块卡：图标 + 标题与状态胶囊 + 说明，右侧是上次同步与操作 ── */
+#sync-container .sync-module-head {
+    flex-wrap: wrap;
+    row-gap: var(--space-sm, 8px);
+}
+#sync-container .sync-module-head .extension-info {
+    min-width: 0;
+    flex: 1 1 240px;
+}
+#sync-container .sync-module-side {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--space-xs, 4px);
+    margin-left: auto;
+    /* 说明文字到此为止：右侧一栏再宽，也不贴着它排。 */
+    padding-left: var(--space-md, 12px);
+    flex: 0 0 auto;
+}
+#sync-container .sync-last {
+    margin: 0;
+    color: var(--text-dim);
+    font-size: var(--text-xs);
+    text-align: right;
+}
+#sync-container .sync-module-side .sync-actions {
+    margin: 0;
+}
+/* 快捷面板布局的开关：与设置页其他开关同一组件，名字点得到 */
+#sync-container .sync-toggle {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm, 8px);
+    font-size: var(--text-md);
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+}
+#sync-container .sync-toggle .switch {
+    flex: none;
+}
+#sync-container .sync-toggle:has(input:disabled) {
+    cursor: default;
+    opacity: var(--opacity-disabled);
+}
+
+/* ── 双栏冲突卡（配置同步与快捷面板同步共用）：点哪一栏即选哪一侧 ── */
+#sync-container .sync-conflicts {
+    display: grid;
+    gap: var(--space-sm, 8px);
+    margin: var(--space-sm, 8px) 0;
+}
+#sync-container .sync-conflict-card {
+    border: 1px solid var(--surface);
+    border-radius: var(--radius-md);
+    padding: var(--space-sm, 8px);
+}
 #sync-container .sync-conflict-head {
     display: flex;
     align-items: center;
     gap: var(--space-sm, 8px);
     flex-wrap: wrap;
 }
-
-#sync-container .sync-conflict-key {
-    font-size: var(--text-xs);
-    color: var(--accent, var(--text));
-    word-break: break-all;
+#sync-container .sync-conflict-name {
+    font-weight: var(--weight-semibold);
+    overflow-wrap: anywhere;
 }
-
 #sync-container .sync-conflict-kind {
     font-size: var(--text-xs);
     padding: 1px 8px;
@@ -122,32 +183,126 @@
     border: 1px solid var(--surface);
     color: var(--text-dim);
 }
-
 #sync-container .sync-conflict-hint {
     font-size: var(--text-xs);
     color: var(--warning, #fab387);
-    margin: 4px 0;
+    margin: var(--space-xs, 4px) 0 0;
 }
-
-#sync-container .sync-conflict-choices {
+#sync-container .sync-conflict-sides {
     display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 4px var(--space-sm, 8px);
-    align-items: center;
-    margin-top: 6px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-sm, 8px);
+    margin-top: var(--space-sm, 8px);
 }
-
-#sync-container .sync-conflict-value {
-    margin: 0;
-    padding: 4px 8px;
+#sync-container .sync-conflict-side {
+    display: grid;
+    gap: var(--space-xs, 4px);
+    padding: var(--space-sm, 8px);
+    border: 1px solid var(--surface);
+    border-radius: var(--radius-md);
     background: var(--surface);
+    cursor: pointer;
+    min-width: 0;
+    transition: border-color var(--transition-base), background-color var(--transition-base);
+}
+#sync-container .sync-conflict-side:hover:not(.is-unavailable) { border-color: var(--text-dim); }
+#sync-container .sync-conflict-side:has(input:checked) {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+}
+#sync-container .sync-conflict-side:has(input:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+#sync-container .sync-conflict-side.is-unavailable {
+    cursor: default;
+    opacity: var(--opacity-disabled);
+}
+/* 单选框本身不占位：选中的那一栏由边框与勾标表示 */
+#sync-container .sync-conflict-side input {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+}
+#sync-container .sync-conflict-side-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs, 4px);
+    color: var(--text-dim);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+}
+#sync-container .sync-conflict-mark {
+    width: 12px;
+    height: 12px;
+    border: 1px solid var(--text-dim);
+    border-radius: 50%;
+    flex: none;
+}
+#sync-container .sync-conflict-side:has(input:checked) .sync-conflict-mark {
+    border-color: var(--accent);
+    background: radial-gradient(circle at center, var(--accent) 0 3px, transparent 3.5px);
+}
+#sync-container .sync-conflict-side:has(input:checked) .sync-conflict-side-head { color: var(--text); }
+#sync-container .sync-conflict-value {
+    display: block;
+    padding: var(--space-xs, 4px) var(--space-sm, 8px);
+    background: var(--bg);
     border-radius: var(--radius-sm);
+    font-family: var(--font-mono);
     font-size: var(--text-xs);
     color: var(--text);
     white-space: pre-wrap;
-    word-break: break-all;
+    /* 先在空格处折行；整段没有空格的路径或地址才从中间断开。 */
+    overflow-wrap: anywhere;
     max-height: 5.2em;
     overflow: hidden;
+}
+#sync-container .sync-conflict-note {
+    color: var(--text-faint);
+    font-size: var(--text-xs);
+}
+
+/* ── 快捷面板预览：变更摘要在前，全量明细折叠在后 ── */
+#sync-container .sync-panel-preview {
+    display: grid;
+    gap: var(--space-xs, 4px);
+}
+#sync-container .sync-details {
+    margin-top: var(--space-sm, 8px);
+    border: 1px solid var(--surface);
+    border-radius: var(--radius-sm);
+    padding: var(--space-xs, 4px) var(--space-sm, 8px);
+}
+#sync-container .sync-details > summary {
+    cursor: pointer;
+    color: var(--text-dim);
+    font-size: var(--text-base);
+    font-weight: var(--weight-semibold);
+    padding: var(--space-xs, 4px) 0;
+}
+#sync-container .sync-details > summary:hover { color: var(--accent); }
+#sync-container .sync-layout + .sync-layout {
+    margin-top: var(--space-sm, 8px);
+}
+#sync-container .sync-layout h4,
+#sync-container .sync-panel-preview h4 {
+    margin: var(--space-sm, 8px) 0 var(--space-xs, 4px);
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+    color: var(--text);
+}
+#sync-container .sync-panel-list {
+    max-height: 16em;
+    overflow: auto;
+    padding-inline-start: var(--space-lg);
+    overflow-wrap: anywhere;
+}
+#sync-container .sync-panel-list span {
+    display: block;
+    color: var(--text-sub);
+    overflow-wrap: anywhere;
 }
 
 #sync-container .sync-report-row {
@@ -177,4 +332,9 @@
 #sync-container .sync-backup-note {
     opacity: 0.75;
     word-break: break-all;
+}
+
+@media (max-width: 560px) {
+    #sync-container .sync-conflict-sides { grid-template-columns: minmax(0, 1fr); }
+    #sync-container .sync-module-side { align-items: flex-start; margin-left: 0; }
 }

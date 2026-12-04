@@ -670,6 +670,74 @@ impl SearchService {
             .collect()
     }
 
+    /// What this device has that a card sharing `target` and called `title`
+    /// could be bound to. Only the index that keeps that kind of thing is
+    /// searched, and the names nearest to the card's come first.
+    pub async fn suggest_quick_panel(
+        &self,
+        target: &crate::quick_panel::sync::SharedTarget,
+        title: &str,
+        limit: usize,
+    ) -> Vec<(crate::quick_panel::PinCandidate, crate::quick_panel::Confidence)> {
+        use crate::quick_panel::sync::SharedTarget;
+
+        let title = title.trim();
+        if title.is_empty() || crate::quick_panel::sync::is_placeholder_title(title) {
+            return Vec::new();
+        }
+        // Shortcuts already used on this device are the likelier ones of one name.
+        let history = if matches!(target, SharedTarget::Application { .. }) {
+            blink_infra::data::history::get_weights(&self.pool).await
+        } else {
+            Default::default()
+        };
+        let language = self.language.read().unwrap().clone();
+        let context = QueryContext {
+            history: &history,
+            snapshot: &ContextSnapshot::default(),
+            disabled_builtin_actions: &[],
+            disabled_context_bindings: &[],
+            language: &language,
+            takeover_keyword: None,
+        };
+        let mut items = Vec::new();
+        match target {
+            // The Start menu and the desktop, with packaged apps.
+            SharedTarget::Application { .. } => {
+                for engine in &self.sync_engines {
+                    if engine.id() == "start_menu" {
+                        items.extend(engine.search(title, &context).await);
+                    }
+                }
+            }
+            SharedTarget::Web { .. } => {
+                for engine in &self.sync_engines {
+                    match engine.id() {
+                        "weblinks" => items.extend(engine.search(title, &context).await),
+                        "bookmarks" => {
+                            if let Some(bookmarks) =
+                                engine.as_any().downcast_ref::<super::BookmarkEngine>()
+                            {
+                                items.extend(bookmarks.search_for_panel(title));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            SharedTarget::File | SharedTarget::Directory => {
+                let directory = matches!(target, SharedTarget::Directory);
+                for engine in &self.async_engines {
+                    if let Some(files) = engine.as_any().downcast_ref::<super::file_engine::FileEngine>()
+                    {
+                        items.extend(files.search_typed(title, directory, 32).await);
+                    }
+                }
+            }
+        }
+        rank_suggestions(items, title, limit)
+    }
+
     pub fn system_entries(&self) -> Option<super::system_entries::SystemEntries> {
         self.sync_engines.iter().find_map(|engine| {
             engine
@@ -1513,6 +1581,35 @@ fn fuse_items(items: Vec<SearchItem>, limit: usize) -> Vec<SearchItem> {
     deduped
 }
 
+/// One search's results as candidates for a card called `title`, the names
+/// nearest to the card's first. Candidates as sure as each other keep the
+/// order the search ranked them in, and one target is listed once.
+fn rank_suggestions(
+    items: Vec<SearchItem>,
+    title: &str,
+    limit: usize,
+) -> Vec<(crate::quick_panel::PinCandidate, crate::quick_panel::Confidence)> {
+    use crate::quick_panel::{PinCandidate, confidence};
+
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for (order, item) in fuse_items(items, 32).into_iter().enumerate() {
+        let Some(candidate) = PinCandidate::from_entry(item.into_app_entry()) else {
+            continue;
+        };
+        if seen.insert(candidate.location.clone()) {
+            let level = confidence(title, &candidate.title);
+            found.push((candidate, order, level));
+        }
+    }
+    found.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    found
+        .into_iter()
+        .take(limit)
+        .map(|(candidate, _, level)| (candidate, level))
+        .collect()
+}
+
 // source_rank / bake_source_boost 已统一移到 scorer.rs
 
 /// emit 增量结果到前端。
@@ -1975,6 +2072,175 @@ mod tests {
             .collect();
         let r = fuse_items(items, 3);
         assert_eq!(r.len(), 3);
+    }
+
+    /// An engine that lists the entries whose name has the query's characters
+    /// in order. It stands in for a real index, so a test says what is in it.
+    struct Listed {
+        id: &'static str,
+        entries: Vec<(&'static str, &'static str)>,
+    }
+
+    #[async_trait::async_trait]
+    impl SearchEngine for Listed {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn lane(&self) -> Lane {
+            Lane::Sync
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        async fn search(&self, query: &str, _: &QueryContext<'_>) -> Vec<SearchItem> {
+            self.entries
+                .iter()
+                .filter(|(name, _)| {
+                    let lowered = name.to_lowercase();
+                    let mut chars = lowered.chars();
+                    query
+                        .to_lowercase()
+                        .chars()
+                        .all(|wanted| chars.by_ref().any(|ch| ch == wanted))
+                })
+                .map(|(name, path)| SearchItem {
+                    title: (*name).into(),
+                    ..item(path, 1.0, self.id)
+                })
+                .collect()
+        }
+    }
+
+    async fn listed_service(engines: Vec<Arc<dyn SearchEngine>>) -> SearchService {
+        struct Events;
+        impl EventPort for Events {
+            fn emit(&self, _: &str, _: serde_json::Value) -> Result<(), String> { Ok(()) }
+            fn emit_to(&self, _: &str, _: &str, _: serde_json::Value) -> Result<(), String> { Ok(()) }
+        }
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE history (lnk_path TEXT, hit_count INTEGER, last_used_at INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        SearchService::new(
+            Arc::new(Events),
+            pool.clone(),
+            engines,
+            Arc::new(PluginEngine::new(vec![], pool, None)),
+            Arc::new(crate::intent::RuleRouter::new(true)),
+            Arc::new(RwLock::new(SuggestionRuntimeConfig::default())),
+            SuggestionCoordinator::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(vec![])),
+            Arc::new(RwLock::new(vec![])),
+        )
+    }
+
+    async fn suggested(
+        service: &SearchService,
+        target: &crate::quick_panel::sync::SharedTarget,
+        title: &str,
+    ) -> Vec<(String, crate::quick_panel::Confidence)> {
+        service
+            .suggest_quick_panel(target, title, 5)
+            .await
+            .into_iter()
+            .map(|(candidate, level)| (candidate.title, level))
+            .collect()
+    }
+
+    /// Candidates for an unbound card come from the index of the kind it
+    /// shares, nearest names first, each target once.
+    #[tokio::test]
+    async fn suggestions_follow_the_shared_kind_and_put_the_nearest_names_first() {
+        use crate::quick_panel::sync::SharedTarget;
+        let shortcuts = Arc::new(Listed {
+            id: "start_menu",
+            entries: vec![
+                ("WeChat DevTools", "C:\\Apps\\devtools.lnk"),
+                ("WeChat", "C:\\Apps\\WeChat.lnk"),
+                ("WeChat (copy)", "C:\\Apps\\WeChat.lnk"),
+                ("Web Chat", "C:\\Apps\\webchat.lnk"),
+                ("微信", "shell:AppsFolder\\TencentWeChat_12345!App"),
+            ],
+        });
+        let links = Arc::new(Listed {
+            id: "weblinks",
+            entries: vec![
+                ("GitHub", "https://github.com"),
+                ("GitHub Docs", "https://docs.github.com"),
+            ],
+        });
+        let service = listed_service(vec![shortcuts, links]).await;
+
+        // The same name leads. The others follow as sure as they are, and as
+        // sure as each other in the search's own order. A shortcut the index
+        // lists twice is one candidate.
+        assert_eq!(
+            suggested(&service, &SharedTarget::Application { app_id: None }, "wechat").await,
+            [
+                ("WeChat".to_owned(), crate::quick_panel::Confidence::Exact),
+                ("WeChat DevTools".to_owned(), crate::quick_panel::Confidence::Likely),
+                ("Web Chat".to_owned(), crate::quick_panel::Confidence::Possible),
+            ]
+        );
+        // A packaged application is an application too.
+        assert_eq!(
+            suggested(&service, &SharedTarget::Application { app_id: None }, "微信").await,
+            [("微信".to_owned(), crate::quick_panel::Confidence::Exact)]
+        );
+        // A website is looked for among links and bookmarks.
+        assert_eq!(
+            suggested(&service, &SharedTarget::Web { url: None }, "github").await,
+            [
+                ("GitHub".to_owned(), crate::quick_panel::Confidence::Exact),
+                ("GitHub Docs".to_owned(), crate::quick_panel::Confidence::Likely),
+            ]
+        );
+        assert!(
+            suggested(&service, &SharedTarget::Web { url: None }, "wechat")
+                .await
+                .is_empty()
+        );
+        // An application is not looked for among links, nor a website among
+        // shortcuts.
+        let links_only = listed_service(vec![Arc::new(Listed {
+            id: "weblinks",
+            entries: vec![("WeChat", "https://weixin.qq.com")],
+        })])
+        .await;
+        assert!(
+            suggested(&links_only, &SharedTarget::Application { app_id: None }, "WeChat")
+                .await
+                .is_empty()
+        );
+        // A title that stands for a path or a URL says nothing to search for.
+        for title in ["", "  ", "Local shortcut", "Website"] {
+            assert!(
+                suggested(&service, &SharedTarget::Application { app_id: None }, title)
+                    .await
+                    .is_empty(),
+                "{title}"
+            );
+        }
+        // Only as many as asked for.
+        assert_eq!(
+            suggested(&service, &SharedTarget::Application { app_id: None }, "wechat")
+                .await
+                .len(),
+            3
+        );
+        assert_eq!(
+            service
+                .suggest_quick_panel(&SharedTarget::Application { app_id: None }, "wechat", 2)
+                .await
+                .len(),
+            2
+        );
     }
 }
 

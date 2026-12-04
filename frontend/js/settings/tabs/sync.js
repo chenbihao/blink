@@ -1,26 +1,37 @@
 /**
  * 配置同步（0.28.6：固定范围 WebDAV 同步；0.28.8：同步+动态流程合并单卡状态机；
- * 0.28.9：从独立 tab 合入存储页顶部——宿主 #sync-container 位置变了，逻辑不变）
+ * 0.28.9：从独立 tab 合入存储页；0.30.11：连接折叠为一行摘要，两项同步各成一张模块卡）
  *
  * 交互流：
- * - 连接设置三项（地址/用户名/密码）——密码只存本机凭据管理器，回显掩码；
- * - 「配置同步」单卡状态机：idle（立即同步）/ 首次初始化 / 冲突裁决 / 同步报告。
+ * - 连接：未配置时展开三项表单（地址/用户名/密码）与「保存并测试」；已配置后折叠为一行
+ *   摘要（主机名 + 账号 + 状态），可测试连接或展开编辑。密码只存本机凭据管理器，回显掩码；
+ * - 「通用配置」模块卡：idle（立即同步）/ 首次初始化 / 冲突裁决 / 同步报告。
  *   首次与冲突进行中主按钮让位给该轮流程操作（可取消回 idle）；
  *   报告态可收起，「立即同步」常驻可连续操作；
- * - 同步报告分组展示：已生效 / 本机覆盖 / 待装插件 / 待填密钥 / 保留的未知字段。
+ * - 「快捷面板布局」模块卡由 quick-panel-sync.js 画成同一结构。
  */
 
 import {confirmDialog, invoke, normalizeError} from "../../shared/tauri.js";
 import {onLangChange, t} from "../../i18n/index.js";
 import {iconHTML} from "../../shared/icon.js";
 import {initQuickPanelSync, invalidateQuickPanelSync, renderQuickPanelSync} from "./quick-panel-sync.js";
+import {conflictCard, escapeHtml, pill, statusBanner, syncModule} from "./sync-shared.js";
+
+/** 未读取到设置、或尚未保存过连接时的空连接。 */
+const NO_CONNECTION = {url: "", username: "", has_password: false, password_hint: "", is_http: false};
+
+const CONNECTION_ACTIONS = ["save-conn", "test-conn", "clear-password", "test-saved", "toggle-conn"];
 
 /** 模块状态（语言切换重渲染用） */
 const state = {
     settings: null, // get_sync_settings 结果
     lastView: null, // 最近一次 run_sync 视图（needs_init/plan/report）
     busy: false, // 同步进行中（按钮禁用）
+    connecting: false, // 连接请求进行中：只原地禁用，不重画表单
     draft: null, // 未提交表单只留在当前页面内存；重绘不回填旧配置
+    editing: null, // 连接表单是否展开；null 时未配置则展开、已配置则折叠
+    testing: false, // 正在测试已保存的连接
+    tested: null, // 本次打开页面后对已保存连接的测试结果："ok" / "error"
 };
 
 export function initSyncTab() {
@@ -50,7 +61,7 @@ function render() {
             if (input) input.value = value;
         }
     }
-    container.querySelectorAll(".plugin-field").forEach((input) => { input.readOnly = state.busy; });
+    container.querySelectorAll(".plugin-field").forEach((input) => { input.readOnly = state.busy || state.connecting; });
     bindEvents(container);
     renderQuickPanelSync();
 }
@@ -58,54 +69,64 @@ function render() {
 // ── 渲染 ─────────────────────────────────────────────────────────────────────
 
 function renderAll() {
-    return renderSyncCard();
+    return renderConnection() + renderConfigModule() + `<section id="quick-panel-sync"></section>`;
 }
 
 /**
- * 配置同步单卡（0.28.9：连接卡 + 同步卡合并——本质同一功能流）。
- * 卡内两个子区：连接设置（三字段 + 保存/测试）与同步状态机
- * （idle（立即同步）/ 首次初始化 / 冲突裁决 / 同步报告）。
- * 头部恒显上次同步状态；首次/冲突进行中主按钮让位给该轮流程；
- * 报告态报告与「立即同步」并存（分隔线隔开），可收起可连续同步。
+ * A saved connection as host and account. The host leaves out the path, which
+ * can name a private folder, and whatever credentials the address may carry.
  */
-function renderSyncCard() {
-    const s = state.settings || {url: "", username: "", has_password: false, password_hint: "", is_http: false};
-    const last = s.last_sync;
-    const pending = s.has_pending_conflicts;
-    const overrides = s.overrides || 0;
-    const view = state.lastView;
+export function connectionSummary(url, username = "") {
+    const value = (url ?? "").trim();
+    let host = "";
+    if (value) {
+        try {
+            host = new URL(value).host;
+        } catch {
+            // No address the browser can parse: the host is what comes before the first path,
+            // query or fragment, without whatever account the address carries.
+            const scheme = value.indexOf("//");
+            const rest = scheme < 0 ? value : value.slice(scheme + 2);
+            host = rest.split(/[\\/?#]/)[0].split("@").pop();
+        }
+    }
+    return [host, username].filter(Boolean).join(" · ");
+}
 
-    let flowHtml = "";
-    if (view?.outcome === "needs_init") flowHtml = renderInitBody(view);
-    else if (view?.outcome === "awaiting_resolution") flowHtml = renderConflictBody(view.plan);
-    else if (view?.outcome === "done") flowHtml = renderReportBody(view.report);
-    // up_to_date 与无视图都落 idle（up_to_date 由状态行回显）
-    const inFlow = view?.outcome === "needs_init" || view?.outcome === "awaiting_resolution";
+/** Whether the connection form is showing: expanded by the user, or by default until one is saved. */
+const connectionOpen = () => state.editing ?? !state.settings?.url;
 
-    const connActions = `
-        <div class="sync-actions">
-          <button class="btn-small" data-action="save-conn" ${state.busy ? "disabled" : ""}>${t("sync.conn.save")}</button>
-          <button class="btn-small" data-action="test-conn" ${state.busy ? "disabled" : ""}>${t("sync.conn.test")}</button>
-          ${s.has_password ? `<button class="btn-small btn-danger" data-action="clear-password" ${state.busy ? "disabled" : ""}>${t("sync.conn.clear_password")}</button>` : ""}
-        </div>`;
-
-    const idleActions = `
-        <div class="sync-actions">
-          <button class="btn-primary" data-action="run-sync" ${state.busy ? "disabled" : ""}>${state.busy ? t("sync.run.busy") : t("sync.run.now")}</button>
-          ${overrides > 0 ? `<button class="btn-small" data-action="reset-overrides" ${state.busy ? "disabled" : ""}>${t("sync.run.reset_overrides")}</button>` : ""}
-        </div>`;
-
+/**
+ * 连接卡：已配置时折叠为一行摘要，未配置或点「编辑」时展开表单。
+ * 状态只说明本次打开页面后测过的结果：没测过就是「未验证」。
+ */
+function renderConnection() {
+    const s = state.settings || NO_CONNECTION;
+    const open = connectionOpen();
+    const saved = !!s.url;
+    const status = state.testing ? pill(t("sync.conn.testing"))
+        : state.tested === "ok" ? pill(t("sync.conn.state.ok"), "ok")
+            : state.tested === "error" ? pill(t("sync.conn.state.error"), "error")
+                : saved ? pill(t("sync.conn.state.untested")) : "";
+    const http = s.is_http ? pill(t("sync.conn.state.http"), "warn") : "";
+    const summary = connectionSummary(s.url, s.username) || t("sync.conn.unset");
     return `
-    <div class="extension-card">
+    <div class="extension-card sync-connection">
       <div class="extension-header">
-        <div class="extension-icon">${iconHTML("refresh-cw")}</div>
+        <div class="extension-icon">${iconHTML("server")}</div>
         <div class="extension-info">
-          <h3>${t("sync.card.title")}</h3>
-          <p class="extension-desc">${t("sync.card.desc")}</p>
+          <h3>${t("sync.conn.title")}${status}${http}</h3>
+          <p class="extension-desc">${escapeHtml(summary)}</p>
+          <p class="sync-status hidden" id="sync-conn-status" role="status"></p>
         </div>
+        ${saved ? `
+        <div class="sync-actions">
+          <button class="btn-small" data-action="test-saved">${t("sync.conn.test_saved")}</button>
+          <button class="btn-small" data-action="toggle-conn" aria-expanded="${open}">${open ? t("sync.conn.collapse") : t("sync.conn.edit")}</button>
+        </div>` : ""}
       </div>
+      ${open ? `
       <div class="extension-body">
-        <div class="sync-subhead">${t("sync.conn.title")}</div>
         <p class="extension-desc">${t("sync.conn.desc")}</p>
         <div class="setting-row">
           <label class="setting-label">${t("sync.conn.url")}</label>
@@ -122,22 +143,66 @@ function renderSyncCard() {
           <input type="password" class="input-wide plugin-field" data-key="sync_password"
                  placeholder="${s.has_password ? t("sync.conn.password.saved", {hint: s.password_hint}) : t("sync.conn.password.ph")}" />
         </div>
-        ${connActions}
-        <p class="network-status hidden" id="sync-conn-status"></p>
+        <div class="sync-actions">
+          <button class="btn-primary" data-action="test-conn">${t("sync.conn.test")}</button>
+          ${saved ? `<button class="btn-small" data-action="save-conn">${t("sync.conn.save")}</button>` : ""}
+          ${s.has_password ? `<button class="btn-small btn-danger" data-action="clear-password">${t("sync.conn.clear_password")}</button>` : ""}
+        </div>
         ${s.is_http ? `<p class="extension-desc sync-http-warning">${iconHTML("triangle-alert")} ${t("sync.conn.http_warning")}</p>` : ""}
-        <p class="extension-desc">${t("sync.conn.scope_note")}</p>
-
-        <div class="sync-subhead">${t("sync.run.title")}</div>
-        <p class="extension-desc">${t("sync.run.desc")}</p>
-        ${pending && !inFlow ? `<p class="extension-desc sync-pending-hint">${iconHTML("triangle-alert")} ${t("sync.run.pending_hint")}</p>` : ""}
-        <p class="extension-desc">${last ? renderLastSync(last) : t("sync.run.never")}</p>
-        ${flowHtml}
-        ${flowHtml && !inFlow ? `<div class="sync-flow-divider"></div>` : ""}
-        ${inFlow ? "" : idleActions}
-        <p class="network-status hidden" id="sync-run-status"></p>
-        <section id="quick-panel-sync"></section>
-      </div>
+        <details class="sync-scope">
+          <summary>${t("sync.conn.scope")}</summary>
+          <p class="extension-desc">${t("sync.conn.scope_note")}</p>
+        </details>
+      </div>` : ""}
     </div>`;
+}
+
+/** The module's status: how its last request went, or what is waiting for the user. */
+function configStatus() {
+    const view = state.lastView;
+    if (state.busy) return pill(t("sync.run.busy"));
+    if (view?.outcome === "needs_init") return pill(t("sync.state.first"), "warn");
+    if (view?.outcome === "awaiting_resolution") return pill(t("sync.state.pending"), "warn");
+    if (view?.outcome === "done") return pill(t("sync.state.done"), "ok");
+    const last = state.settings?.last_sync;
+    if (state.settings?.has_pending_conflicts) return pill(t("sync.state.pending"), "warn");
+    if (last?.outcome === "error") return pill(t("sync.state.failed"), "error");
+    if (last) return pill(t("sync.state.fresh"), "ok");
+    return pill(t("sync.state.never"));
+}
+
+/**
+ * 「通用配置」模块卡。卡内是同步状态机（idle（立即同步）/ 首次初始化 / 冲突裁决 / 同步报告）；
+ * 首次/冲突进行中主按钮让位给该轮流程；报告态报告与「立即同步」并存，可收起可连续同步。
+ */
+function renderConfigModule() {
+    const s = state.settings || NO_CONNECTION;
+    const overrides = s.overrides || 0;
+    const view = state.lastView;
+    const inFlow = view?.outcome === "needs_init" || view?.outcome === "awaiting_resolution";
+    const disabled = state.busy ? "disabled" : "";
+
+    let flow = "";
+    if (view?.outcome === "needs_init") flow = renderInitBody(view);
+    else if (view?.outcome === "awaiting_resolution") flow = renderConflictBody(view.plan);
+    else if (view?.outcome === "done") flow = renderReportBody(view.report);
+
+    const actions = inFlow ? "" : `
+          <button class="btn-primary" data-action="run-sync" ${disabled}>${t("sync.run.now")}</button>
+          ${overrides > 0 ? `<button class="btn-small" data-action="reset-overrides" ${disabled}>${t("sync.run.reset_overrides")}</button>` : ""}`;
+
+    return syncModule({
+        icon: "settings",
+        title: t("sync.module.config"),
+        pills: configStatus(),
+        desc: t("sync.card.desc"),
+        last: s.last_sync ? renderLastSync(s.last_sync) : t("sync.run.never"),
+        actions,
+        body: `
+          ${s.has_pending_conflicts && !inFlow ? statusBanner(t("sync.run.pending_hint"), "warn") : ""}
+          ${flow}
+          ${inFlow ? "" : statusBanner("", "", {id: "sync-run-status", hidden: true})}`,
+    });
 }
 
 function renderLastSync(last) {
@@ -156,6 +221,7 @@ function renderLastSync(last) {
 
 /** 首次初始化（needs_init）：远端状态 + 方向选择，取消回 idle。 */
 function renderInitBody(view) {
+    const disabled = state.busy ? "disabled" : "";
     const remote = view.remote_revision != null
         ? t("sync.init.remote_found", {
             revision: view.remote_revision,
@@ -168,46 +234,39 @@ function renderInitBody(view) {
         <p class="extension-desc">${remote}</p>
         <p class="extension-desc">${t("sync.init.local_items", {count: view.local_items})}</p>
         <div class="sync-actions">
-          <button class="btn-primary" data-action="init-upload" ${state.busy ? "disabled" : ""}>${t("sync.init.upload")}</button>
-          <button class="btn-small" data-action="init-download" ${state.busy || view.remote_revision == null ? "disabled" : ""}>${t("sync.init.download")}</button>
-          <button class="btn-small" data-action="cancel-flow" ${state.busy ? "disabled" : ""}>${t("sync.flow.cancel")}</button>
+          <button class="btn-primary" data-action="init-upload" ${disabled}>${t("sync.init.upload")}</button>
+          <button class="btn-small" data-action="init-download" ${disabled || view.remote_revision == null ? "disabled" : ""}>${t("sync.init.download")}</button>
+          <button class="btn-small" data-action="cancel-flow" ${disabled}>${t("sync.flow.cancel")}</button>
         </div>
         <p class="extension-desc">${t("sync.init.confirm_note")}</p>`;
 }
 
 /** 冲突裁决（awaiting_resolution）：逐项/批量选择 + 提交，取消回 idle。 */
 function renderConflictBody(plan) {
-    const rows = plan.conflicts.map((c, i) => {
-        const kindText = {
-            value: t("sync.conflict.kind.value"),
-            delete_vs_modify: t("sync.conflict.kind.delete"),
-            order: t("sync.conflict.kind.order"),
-            reference: t("sync.conflict.kind.reference"),
-        }[c.kind] || c.kind;
-        const hint = c.hint ? `<p class="sync-conflict-hint">${escapeHtml(c.hint)}</p>` : "";
-        return `
-        <div class="sync-conflict-row" data-conflict-idx="${i}">
-          <div class="sync-conflict-head">
-            <code class="sync-conflict-key">${escapeHtml(c.key)}</code>
-            <span class="sync-conflict-kind">${kindText}</span>
-          </div>
-          ${hint}
-          <div class="sync-conflict-choices">
-            <label class="radio radio-inline"><input type="radio" name="conflict-${i}" value="local" /><span class="radio-dot"></span><span class="label-text">${t("sync.conflict.local")}</span></label>
-            <pre class="sync-conflict-value">${escapeHtml(summarizeValue(c.local))}</pre>
-            <label class="radio radio-inline"><input type="radio" name="conflict-${i}" value="remote" /><span class="radio-dot"></span><span class="label-text">${t("sync.conflict.remote")}</span></label>
-            <pre class="sync-conflict-value">${escapeHtml(summarizeValue(c.remote))}</pre>
-          </div>
-        </div>`;
-    }).join("");
+    const disabled = state.busy ? "disabled" : "";
+    const kinds = {
+        value: t("sync.conflict.kind.value"),
+        delete_vs_modify: t("sync.conflict.kind.delete"),
+        order: t("sync.conflict.kind.order"),
+        reference: t("sync.conflict.kind.reference"),
+    };
+    const cards = plan.conflicts.map((c, i) => conflictCard({
+        radio: `conflict-${i}`,
+        name: shortItem(c.key),
+        kind: kinds[c.kind] || c.kind,
+        hint: c.hint,
+        labels: [t("sync.conflict.local"), t("sync.conflict.remote")],
+        local: {text: summarizeValue(c.local)},
+        remote: {text: summarizeValue(c.remote)},
+    })).join("");
     return `
         <p class="extension-desc"><strong>${t("sync.conflict.title", {count: plan.conflicts.length})}</strong> — ${t("sync.conflict.desc")}</p>
-        ${rows}
+        <div class="sync-conflicts">${cards}</div>
         <div class="sync-actions">
           <button class="btn-small" data-action="conflict-all-local">${t("sync.conflict.all_local")}</button>
           <button class="btn-small" data-action="conflict-all-remote">${t("sync.conflict.all_remote")}</button>
-          <button class="btn-primary" data-action="conflict-commit" ${state.busy ? "disabled" : ""}>${t("sync.conflict.commit")}</button>
-          <button class="btn-small" data-action="cancel-flow" ${state.busy ? "disabled" : ""}>${t("sync.flow.cancel")}</button>
+          <button class="btn-primary" data-action="conflict-commit" ${disabled}>${t("sync.conflict.commit")}</button>
+          <button class="btn-small" data-action="cancel-flow" ${disabled}>${t("sync.flow.cancel")}</button>
         </div>`;
 }
 
@@ -262,19 +321,13 @@ function bindEvents(container) {
     container.querySelectorAll(".plugin-field").forEach((input) => {
         input.addEventListener("input", () => { state.draft = readDraft(); });
     });
-    // kind 三态：true=失败（红）/ "ok"=成功（绿）/ 其他=中性（进行中、已保存等）
+    // kind："ok"=成功 / true=失败 / 其他=中性（进行中、已保存等）
     const status = (id, message, kind) => {
         const el = container.querySelector(id);
         if (!el) return;
-        if (!message) {
-            el.classList.add("hidden");
-            el.textContent = "";
-            return;
-        }
-        el.classList.remove("hidden");
+        el.classList.toggle("hidden", !message);
         el.textContent = message;
-        el.classList.toggle("network-status-error", kind === true);
-        el.classList.toggle("network-status-ok", kind === "ok");
+        el.dataset.kind = kind === true ? "error" : kind === "ok" ? "ok" : "";
     };
 
     const field = (key) => container.querySelector(`.plugin-field[data-key="${key}"]`)?.value?.trim() || "";
@@ -284,28 +337,57 @@ function bindEvents(container) {
         // 重渲染后恢复状态行
         if (busy) status("#sync-run-status", t("sync.run.busy"), false);
     };
-    // 连接操作原位禁用，避免点击测试时重建表单、丢失草稿与焦点。
-    const disabledActions = new Map();
+    // 连接请求只原地禁用：重建表单会丢草稿与焦点。请求期间若重画过，新画的按钮
+    // 只保留自己本就禁用的（带 disabled 属性），其余随请求结束恢复。
     const setConnectionBusy = (busy) => {
-        state.busy = busy;
+        state.connecting = busy;
         container.querySelectorAll("button[data-action]").forEach((button) => {
-            if (busy) disabledActions.set(button.dataset.action, button.disabled);
-            button.disabled = busy || disabledActions.get(button.dataset.action) === true;
+            button.disabled = busy || button.hasAttribute("disabled");
         });
         container.querySelectorAll(".plugin-field").forEach((input) => { input.readOnly = busy; });
     };
-
+    const connecting = () => {
+        state.draft = readDraft();
+        setConnectionBusy(true);
+    };
     container.querySelectorAll("button[data-action]").forEach((btn) => {
         btn.addEventListener("click", async () => {
             const action = btn.dataset.action;
-            if (state.busy) return;
-            const connectionAction = ["save-conn", "test-conn", "clear-password"].includes(action);
+            if (state.busy || state.connecting) return;
+            const connectionAction = CONNECTION_ACTIONS.includes(action);
             try {
-                if (connectionAction) {
-                    state.draft = readDraft();
-                    setConnectionBusy(true);
-                }
+                if (connectionAction) connecting();
                 switch (action) {
+                    case "toggle-conn": {
+                        // 收起即放弃未保存的改动：摘要说明的是已保存的连接。
+                        state.draft = null;
+                        state.editing = !connectionOpen();
+                        render();
+                        if (state.editing) container.querySelector('.plugin-field[data-key="sync_url"]')?.focus();
+                        else container.querySelector('[data-action="toggle-conn"]')?.focus();
+                        return;
+                    }
+                    case "test-saved": {
+                        state.testing = true;
+                        state.tested = null;
+                        render();
+                        let outcome = "ok";
+                        let message;
+                        try {
+                            const result = await invoke("test_sync_connection");
+                            message = result.status === "ok"
+                                ? t("sync.conn.ok", {revision: result.head_revision ?? 0})
+                                : t("sync.conn.empty_server");
+                        } catch (e) {
+                            outcome = "error";
+                            message = normalizeError(e).message;
+                        }
+                        state.testing = false;
+                        state.tested = outcome;
+                        render();
+                        status("#sync-conn-status", message, outcome === "ok" ? "ok" : true);
+                        return;
+                    }
                     case "save-conn":
                     case "test-conn": {
                         const url = field("sync_url");
@@ -322,25 +404,32 @@ function bindEvents(container) {
                         // 换连接后旧初始化/冲突计划不再适用于当前连接。
                         state.lastView = null;
                         invalidateQuickPanelSync();
+                        // 保存后表单先留在这里：连接还没测通，或用户还没说改完了。
+                        state.editing = true;
                         if (action === "test-conn") {
                             status("#sync-conn-status", t("sync.conn.testing"), false);
                             const result = await invoke("test_sync_connection");
+                            state.tested = "ok";
+                            state.editing = null;
                             state.draft = null;
                             render();
                             status("#sync-conn-status", result.status === "ok"
                                 ? t("sync.conn.ok", {revision: result.head_revision ?? 0})
                                 : t("sync.conn.empty_server"), "ok");
-                            break;
+                        } else {
+                            state.tested = null;
+                            state.editing = null;
+                            state.draft = null;
+                            render();
+                            status("#sync-conn-status", t("sync.conn.saved"), false);
                         }
-                        state.draft = null;
-                        render();
-                        status("#sync-conn-status", t("sync.conn.saved"), false);
                         break;
                     }
                     case "clear-password":
                         state.settings = await invoke("clear_sync_password");
                         invalidateQuickPanelSync();
                         if (state.draft) state.draft.sync_password = "";
+                        state.editing = true;
                         render();
                         status("#sync-conn-status", t("sync.conn.password.cleared"), false);
                         break;
@@ -371,7 +460,7 @@ function bindEvents(container) {
                     case "conflict-all-remote": {
                         const value = action.endsWith("local") ? "local" : "remote";
                         container.querySelectorAll("input[type=radio][name^=conflict-]").forEach((r) => {
-                            r.checked = r.value === value;
+                            r.checked = value === r.value;
                         });
                         return;
                     }
@@ -417,16 +506,11 @@ function bindEvents(container) {
                         : err.code === "sync_schema_too_new"
                             ? t("sync.err.schema_too_new")
                             : err.message;
-                // 0.28.8 单卡状态机后同步流程共用一个状态行：连接卡三操作回连接卡，
-                // 其余（同步/首次/冲突/报告）全落同步卡唯一状态行
-                const target = ["save-conn", "test-conn", "clear-password"].includes(action)
-                    ? "#sync-conn-status"
-                    : "#sync-run-status";
+                // 连接操作回连接摘要，其余（同步/首次/冲突/报告）回通用配置模块内的状态行
+                const target = connectionAction ? "#sync-conn-status" : "#sync-run-status";
                 status(target, message, true);
             } finally {
-                if (connectionAction) {
-                    setConnectionBusy(false);
-                }
+                if (connectionAction) setConnectionBusy(false);
             }
         });
     });
@@ -506,10 +590,6 @@ export function formatSyncTime(unixSeconds) {
     const date = new Date(unixSeconds * 1000);
     const pad = (n) => String(n).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function escapeHtml(str) {
-    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function escapeAttr(str) {

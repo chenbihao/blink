@@ -62,6 +62,8 @@ export class Element {
         this.hidden = false;
         this.tabIndex = 0;
         this.shown = false;
+        // A <dialog>: `open` once it is shown, as the page reads it.
+        this.open = false;
     }
 
     // `data-*` attributes are one store, read and written either way.
@@ -191,6 +193,13 @@ export class Element {
         this.emit("toggle", {newState: "closed"});
     }
 
+    showModal() { this.open = true; }
+    close() {
+        this.open = false;
+        this.emit("close");
+    }
+    select() {}
+
     scrollIntoView() {}
     scrollBy() {}
 }
@@ -210,7 +219,7 @@ function page() {
         return node;
     };
     for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "add", "group", "lock",
-        "title", "close", "dismiss-status", "keep-on-top"]) {
+        "title", "close", "dismiss-status", "keep-on-top", "match"]) {
         element(id);
     }
     element("title-text", "span", byId.get("title"));
@@ -225,6 +234,14 @@ function page() {
     element("status-actions", "div", feedback);
     const popover = element("popover");
     for (const part of ["title", "body", "actions", "message", "form"]) element(`popover-${part}`, "div", popover);
+    // The center dialog, and the input an inline rename types into.
+    const dialog = element("dialog", "dialog");
+    const form = element("form", "form", dialog);
+    element("dialog-title", "h2", form);
+    element("dialog-body", "div", form);
+    element("dialog-message", "p", form);
+    element("dialog-actions", "div", form);
+    element("inline-input", "input");
     return {root, body, byId, popover};
 }
 
@@ -258,6 +275,14 @@ export function installPanel() {
     Object.assign(globalThis, {
         document, Element,
         Image: class extends Element {},
+        // An <option> of a <select>: its text, and the value it stands for.
+        Option: class extends Element {
+            constructor(text, value) {
+                super("option");
+                this.textContent = text;
+                this.value = value;
+            }
+        },
         window: globalThis, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
         requestAnimationFrame: () => 0,
         cancelAnimationFrame: () => {},

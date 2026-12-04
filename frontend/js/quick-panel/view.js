@@ -5,6 +5,7 @@ import {
     positionRect, setGroupHead, shownMembers, workspaceView,
 } from "./layout.js";
 import {CARD_ART, density, iconSize, narrowBelow, setDensity} from "./density.js";
+import {matchable} from "./match.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
 
@@ -24,6 +25,7 @@ export const workspaceAdd = byId("workspace-add");
 const add = byId("add");
 const toolbarGroup = byId("group");
 const lock = byId("lock");
+const match = byId("match");
 const row = dock.parentElement;
 let renderedLayout;
 let expansion = {};
@@ -195,6 +197,10 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
     toolbarGroup.disabled = locked || !layout;
     lock.disabled = !layout;
     byId("close").disabled = false;
+    // Binding is this device's own, which a lock does not forbid. A review is
+    // offered once there is a list of cards to go through.
+    const unbound = rawLayout ? matchable(rawLayout, failed).length : 0;
+    button(tr("matchAllTitle", {count: unbound}), "sparkles", true, match).hidden = unbound < 2;
     grid.replaceChildren();
     updateCanvas();
     if (layout) {

@@ -40,6 +40,107 @@ fn edit(layout: &Layout, edit: Edit, target: Option<Target>) -> Layout {
 }
 
 #[test]
+fn a_batch_of_bindings_is_one_edit_that_stays_on_its_device_and_goes_back_as_one() {
+    let url = "https://one.example";
+    let local = add(&Layout::default(), file("a.txt"), "One", grid(0));
+    let local = add(&local, file("b.txt"), "Two", grid(1));
+    let local = add(
+        &local,
+        Target::from_url(url).unwrap(),
+        "Site",
+        Place::Dock { index: 0 },
+    );
+    let local = edit(
+        &local,
+        Edit::ShareUrl {
+            id: 3,
+            url: Some(url.into()),
+        },
+        None,
+    );
+    let wire = PortableLayout::project(&local, A).unwrap();
+    let remote = wire.into_local(&Layout::default(), B, None).unwrap();
+
+    // This device opens none of them. The site waits for a review that could
+    // bind it, so it is not one a search is for.
+    assert_eq!(
+        remote
+            .unbound()
+            .map(|card| card.id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(remote.sync.is_pending(3));
+    assert!(!remote.unbound().any(|card| card.id == 3));
+    assert_eq!(remote.shared_target(2), Some(SharedTarget::File));
+
+    let site = Target::from_url(url).unwrap();
+    assert_eq!(
+        remote.rebind_batch(remote.revision, []).unwrap_err(),
+        LayoutError::Invalid
+    );
+    assert_eq!(
+        remote
+            .rebind_batch(remote.revision - 1, [(1, file("x.txt"))])
+            .unwrap_err(),
+        LayoutError::Conflict
+    );
+    for bindings in [
+        vec![(99, file("x.txt"))],
+        vec![(1, file("x.txt")), (1, file("y.txt"))],
+        vec![(1, file("x.txt")), (99, file("y.txt"))],
+    ] {
+        assert_eq!(
+            remote
+                .rebind_batch(remote.revision, bindings)
+                .unwrap_err(),
+            LayoutError::Invalid
+        );
+    }
+
+    let (bound, focus) = remote
+        .rebind_batch(
+            remote.revision,
+            [(2, file("y.txt")), (1, file("x.txt")), (3, site.clone())],
+        )
+        .unwrap();
+    assert_eq!((focus, bound.revision), (Some(2), remote.revision + 1));
+    assert_eq!(bound.unbound().count(), 0);
+    assert_eq!(bound.launch_target(1), Ok(&file("x.txt")));
+    assert_eq!(bound.launch_target(2), Ok(&file("y.txt")));
+    // Choosing a target settles the review the site was waiting for.
+    assert!(!bound.sync.is_pending(3));
+    assert_eq!(bound.launch_target(3), Ok(&site));
+    assert_eq!(bound.cards, remote.cards);
+
+    // What other devices get does not change: a binding is this device's own.
+    assert_eq!(
+        PortableLayout::project(&bound, B).unwrap(),
+        PortableLayout::project(&remote, B).unwrap()
+    );
+
+    // One step takes the whole batch back, with the shared bookkeeping as it
+    // was. It returns to the first card that had been given another target.
+    let (restored, focus) = bound.restored(&remote).unwrap();
+    assert_eq!(focus, Some(1));
+    assert_eq!(
+        restored.unbound().map(|card| card.id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(restored.sync.is_pending(3));
+    assert_eq!(restored.sync.ids, bound.sync.ids);
+    assert_eq!(restored.bindings, remote.bindings);
+
+    // Binding is allowed under a lock, as a single rebinding is.
+    let locked = edit(&bound, Edit::Lock { locked: true }, None);
+    let (still_locked, _) = locked
+        .rebind_batch(locked.revision, [(1, file("z.txt"))])
+        .unwrap();
+    assert_eq!(still_locked.launch_target(1), Ok(&file("z.txt")));
+    assert!(still_locked.locked);
+}
+
+#[test]
 fn projection_keeps_only_shared_targets_and_safe_titles() {
     let private_file = file("private-product-plan.txt");
     let path = private_file.path().unwrap();

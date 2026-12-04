@@ -4,11 +4,13 @@ use thiserror::Error;
 
 mod drop_plan;
 mod folder;
+pub mod matching;
 pub mod sync;
 mod target;
 mod undo;
 pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
 pub use folder::DisplayMode;
+pub use matching::{Confidence, confidence, same_kind};
 pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
 pub use undo::{Undo, UndoInfo, UndoKind};
 
@@ -484,6 +486,18 @@ impl Layout {
             .iter()
             .find(|card| current_cards.get(&card.id).copied() != Some(card))
             .map(|card| card.id)
+            // A batch of bindings changes no card: the first card that got
+            // another target is where to return to.
+            .or_else(|| {
+                before
+                    .cards
+                    .iter()
+                    .find(|card| {
+                        current_cards.contains_key(&card.id)
+                            && self.bindings.get(&card.id) != before.bindings.get(&card.id)
+                    })
+                    .map(|card| card.id)
+            })
             .or_else(|| {
                 before
                     .groups
@@ -534,12 +548,8 @@ impl Layout {
             }
             Edit::Rebind { id, .. } => {
                 next.card_mut(id)?;
-                next.remember_shared_target(id);
-                if let Some(shared) = next.sync.targets.get_mut(&id) {
-                    shared.pending = false;
-                }
-                next.bindings
-                    .insert(id, target.ok_or(LayoutError::InvalidTarget)?);
+                let target = target.ok_or(LayoutError::InvalidTarget)?;
+                next.rebind(id, target)?;
                 Some(id)
             }
             Edit::ShareUrl { id, url } => {
@@ -837,6 +847,53 @@ impl Layout {
         };
         next.finish_edit()?;
         Ok((next, focus))
+    }
+
+    /// Cards that share something this device has not bound yet. A card whose
+    /// shared target waits for the user's review is not among them: the review
+    /// comes first and may bind it.
+    pub fn unbound(&self) -> impl Iterator<Item = &Card> {
+        self.cards.iter().filter(|card| {
+            self.bindings.get(&card.id).is_none() && !self.sync.is_pending(card.id)
+        })
+    }
+
+    /// Bind each of these cards on this device. They are confirmed as one
+    /// decision, so they are applied as one edit: all of them or none, and one
+    /// step takes them all back. Like any binding this is allowed under a lock.
+    pub fn rebind_batch(
+        &self,
+        revision: u64,
+        bindings: impl IntoIterator<Item = (u32, Target)>,
+    ) -> Result<(Self, Option<u32>), LayoutError> {
+        if self.revision != revision {
+            return Err(LayoutError::Conflict);
+        }
+        let mut next = self.clone();
+        let mut focus = None;
+        let mut seen = std::collections::HashSet::new();
+        for (id, target) in bindings {
+            if !seen.insert(id) {
+                return Err(LayoutError::Invalid);
+            }
+            next.rebind(id, target)?;
+            focus.get_or_insert(id);
+        }
+        let focus = focus.ok_or(LayoutError::Invalid)?;
+        next.finish_edit()?;
+        Ok((next, Some(focus)))
+    }
+
+    /// Give a card a target of this device. Choosing one is also how a shared
+    /// target waiting for review is settled.
+    fn rebind(&mut self, id: u32, target: Target) -> Result<(), LayoutError> {
+        self.card_mut(id)?;
+        self.remember_shared_target(id);
+        if let Some(shared) = self.sync.targets.get_mut(&id) {
+            shared.pending = false;
+        }
+        self.bindings.insert(id, target);
+        Ok(())
     }
 
     fn normalize_place(&self, place: Place) -> Result<Place, LayoutError> {

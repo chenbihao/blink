@@ -76,7 +76,8 @@ struct Writable {
 
 /// How a commit relates to the undo history.
 enum History {
-    /// A structural edit: remember the content that preceded it.
+    /// A structural edit, or a batch of bindings: remember the content that
+    /// preceded it.
     Record(UndoInfo),
     /// Bindings and sharing have their own reverse operations.
     Break,
@@ -248,6 +249,31 @@ impl Store {
         // Report what the next Ctrl+Z reverses, not the edit just undone.
         commit.undo = state.undo.latest();
         Ok(commit)
+    }
+
+    /// Bind a batch of cards in one commit. Unlike a single rebinding, which
+    /// has its own way back, the batch was confirmed as one list: it is one
+    /// edit, so one step takes all of it back.
+    pub(super) fn rebind_batch(
+        &self,
+        revision: u64,
+        bindings: Vec<(u32, Target)>,
+    ) -> Result<Commit, StoreError> {
+        let mut cell = self.loaded.lock().unwrap();
+        let Loaded::Writable(state) = cell.get_or_insert_with(|| self.load()) else {
+            return Err(StoreError::RecoveryRequired);
+        };
+        let count = u32::try_from(bindings.len()).map_err(|_| LayoutError::Invalid)?;
+        let (candidate, focus) = state.layout.rebind_batch(revision, bindings)?;
+        state.commit(
+            &self.directory,
+            candidate,
+            focus,
+            History::Record(UndoInfo {
+                kind: UndoKind::Rebind,
+                count,
+            }),
+        )
     }
 
     pub(super) fn set_active_workspace(&self, workspace: u32) -> Result<(), StoreError> {
@@ -738,6 +764,64 @@ mod tests {
         assert_eq!(merged.cards.len(), 2);
         let state = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
         assert!(!state.contains("removed") && !state.contains("undo"));
+    }
+
+    #[test]
+    fn a_batch_of_bindings_goes_back_in_one_step() {
+        let store = Store::new(tempfile::tempdir().unwrap().path().into());
+        let one = add(&store, 0, "one", Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
+        let two = add(&store, one.revision, "two", Place::Grid { workspace: 1, group: None, x: 1, y: 0 });
+        let recorded = Some(UndoInfo { kind: UndoKind::Add, count: 1 });
+        let batch = UndoInfo { kind: UndoKind::Rebind, count: 2 };
+
+        let bound = store
+            .rebind_batch(two.revision, vec![(2, file("moved")), (1, file("other"))])
+            .unwrap();
+        assert_eq!((bound.undo, bound.focus, bound.reverted), (Some(batch), Some(2), None));
+        assert_eq!(bound.layout.cards, two.cards);
+        assert_eq!(bound.layout.revision, two.revision + 1);
+        assert_eq!(bound.layout.launch_target(1), Ok(&file("other")));
+        assert_eq!(bound.layout.launch_target(2), Ok(&file("moved")));
+        // Nothing is bound by a batch that cannot be committed.
+        assert_eq!(
+            failure(store.rebind_batch(two.revision, vec![(1, file("stale"))])),
+            "layout_conflict"
+        );
+        assert_eq!(
+            failure(store.rebind_batch(
+                bound.layout.revision,
+                vec![(1, file("a")), (1, file("b"))]
+            )),
+            "invalid_layout"
+        );
+        assert_eq!(
+            failure(store.rebind_batch(bound.layout.revision, vec![(9, file("missing"))])),
+            "invalid_layout"
+        );
+        assert_eq!(store.snapshot().undo, Some(batch));
+        assert_eq!(store.writable_layout().unwrap().launch_target(1), Ok(&file("other")));
+
+        // One step takes the whole batch back, and the edits before it follow.
+        let undone = store.undo(bound.layout.revision).unwrap();
+        assert_eq!((undone.reverted, undone.focus), (Some(batch), Some(1)));
+        assert_eq!(undone.undo, recorded);
+        assert_eq!(undone.layout.bindings, two.bindings);
+        assert_eq!(undone.layout.launch_target(1), Ok(&file("one")));
+        let back = store.undo(undone.layout.revision).unwrap();
+        assert_eq!(back.reverted, recorded);
+
+        // A binding changed by hand afterwards leaves nothing to replay over it.
+        let bound = store
+            .rebind_batch(back.layout.revision, vec![(1, file("again"))])
+            .unwrap();
+        let rebound = store
+            .edit(bound.layout.revision, Edit::Rebind { id: 1, selection: 0 }, Some(file("hand")))
+            .unwrap();
+        assert_eq!(rebound.undo, None);
+        assert!(matches!(
+            store.undo(rebound.layout.revision),
+            Err(StoreError::NothingToUndo)
+        ));
     }
 
     #[test]

@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "blink"
-version = "0.30.10"
+version = "0.30.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

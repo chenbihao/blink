@@ -12,7 +12,7 @@ use blink_domain::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use thiserror::Error;
 
 use super::{
@@ -276,9 +276,14 @@ async fn run(window: &WebviewWindow, request: Request) -> Result<serde_json::Val
     let directory = panel.store.sync_directory();
     let options_path = directory.join("options.json");
     if matches!(request, Request::Status) {
-        let enabled =
-            work(move || Ok(Options::load(&options_path)?.is_some_and(|o| o.enabled))).await?;
-        return Ok(serde_json::json!({ "enabled": enabled }));
+        let options = work(move || Ok(Options::load(&options_path)?)).await?;
+        let enabled = options.is_some_and(|options| options.enabled);
+        let revision = if enabled {
+            synced_revision(app, &directory).await
+        } else {
+            None
+        };
+        return Ok(serde_json::json!({ "enabled": enabled, "revision": revision }));
     }
     // Serialize against connection changes and every in-flight panel operation.
     let _gate = config_sync_service::SYNC_RUN_LOCK.lock().await;
@@ -372,7 +377,11 @@ async fn run(window: &WebviewWindow, request: Request) -> Result<serde_json::Val
             }
             let candidate = plan.candidate.take().ok_or(Error::InvalidChoice)?;
             let revision = transaction::commit(&session, &client, &plan.context, candidate).await?;
-            Ok(serde_json::json!({ "revision": revision }))
+            // Cards this device now has nothing to open. The settings page
+            // offers to review them while the user is looking at the result.
+            let store = session.store.clone();
+            let unbound = work(move || Ok(store.writable_layout()?.unbound().count())).await?;
+            Ok(serde_json::json!({ "revision": revision, "unbound": unbound }))
         }
         _ => unreachable!("status, enablement and resolution handled above"),
     }
@@ -383,6 +392,21 @@ fn connection_keys(config: &blink_domain::config_sync::WebDavConfig) -> Result<(
         serde_json::to_vec(&(&config.root, &config.username)).map_err(|_| Error::Storage)?;
     let current = serde_json::to_vec(config).map_err(|_| Error::Storage)?;
     Ok((snapshot_digest(&account), snapshot_digest(&current)))
+}
+
+/// The revision this device last synced the panel at, for the connection that
+/// is saved now. `None` without a saved connection or a first sync.
+async fn synced_revision(app: &AppHandle, directory: &Path) -> Option<u64> {
+    let pools = app.state::<blink_infra::data::DbPools>();
+    let config = config_sync_service::connection_config(&pools.config)
+        .await
+        .ok()?;
+    let (scope, _) = connection_keys(&config).ok()?;
+    let path = directory.join(format!("{scope}.json"));
+    work(move || Ok(transaction::synced_revision(&path)))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]

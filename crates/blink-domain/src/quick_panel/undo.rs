@@ -26,11 +26,16 @@ pub enum UndoKind {
     Folder,
     Mode,
     Workspace,
+    /// A batch of bindings confirmed together. A single binding has its own
+    /// way back (restoring the previous one), so it is never recorded here.
+    Rebind,
 }
 
 impl UndoKind {
     /// Structural edits can be undone. Bindings and sharing have their own
-    /// reverse operations and never ride on an older snapshot.
+    /// reverse operations and never ride on an older snapshot; the one
+    /// exception is a batch of bindings, which is recorded by the store as a
+    /// single decision the user made.
     pub fn for_edit(edit: &Edit) -> Option<Self> {
         match edit {
             Edit::Add { .. } => Some(Self::Add),

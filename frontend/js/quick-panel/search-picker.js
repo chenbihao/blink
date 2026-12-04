@@ -5,12 +5,22 @@ import {button} from "./view.js";
 import {tr} from "./strings.js";
 
 let generation = 0;
+let mounted = 0;
 
-export function mountSearch({container, epoch, choose, initial = "", allowPlace = true}) {
+/**
+ * A field to search what can be pinned, with its results under it.
+ *
+ * `lead` is a promise of candidates the host suggests for what is being looked
+ * for. They are listed ahead of the results, with how sure a match each is,
+ * and choosing one calls `choose` with a selection rather than a search result.
+ * A field that starts with a name looks the name up at once.
+ */
+export function mountSearch({container, epoch, choose, initial = "", allowPlace = true, lead = null}) {
     let seq = 0;
     let timer;
     let pending = false;
-    let results = [];
+    // What is listed: the suggested candidates, then the search's results.
+    let items = [];
     let selected = 0;
     const field = document.createElement("input");
     const list = document.createElement("div");
@@ -20,7 +30,7 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
     const place = button(tr("choosePosition"));
     const direct = () => /^(?:https?:|["]?(?:[A-Za-z]:[\\/]|[\\/]{2}))/i.test(field.value.trim());
     list.className = "qp-search-results";
-    list.id = "qp-search-results";
+    list.id = `qp-search-results-${++mounted}`;
     list.setAttribute("role", "listbox");
     list.setAttribute("aria-label", tr("searchResults"));
     hint.className = "qp-search-status";
@@ -48,34 +58,43 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
     }
 
     function render() {
-        list.hidden = !results.length;
+        list.hidden = !items.length;
         field.setAttribute("aria-expanded", String(!list.hidden));
-        list.replaceChildren(...results.map((result, index) => {
+        list.replaceChildren(...items.map((item, index) => {
             const row = document.createElement("div");
-            row.id = `qp-search-option-${result.index}`;
+            row.id = `qp-search-option-${item.selection == null ? item.index : `s${item.selection}`}`;
             row.className = "qp-search-result";
             row.setAttribute("role", "option");
-            const icon = renderIcon(result.location.startsWith("http") ? "globe" : "file-text");
+            const icon = renderIcon(item.location.startsWith("http") ? "globe" : "file-text");
             const art = document.createElement("span");
             art.className = "qp-search-icon";
             art.append(icon);
-            if (result.iconPath) {
+            if (item.iconPath) {
                 const img = new Image();
                 img.alt = "";
                 img.loading = "lazy";
                 img.onload = () => icon.remove();
                 img.onerror = () => img.remove();
-                img.src = iconUrl(result.iconPath);
+                img.src = iconUrl(item.iconPath);
                 art.append(img);
             }
             const content = document.createElement("span");
             const title = document.createElement("strong");
             const location = document.createElement("small");
-            title.textContent = result.title;
-            location.textContent = result.location;
-            location.title = result.location;
+            title.textContent = item.title;
+            location.textContent = item.location;
+            location.title = item.location;
             content.append(title, location);
             row.append(art, content);
+            // How sure a suggested candidate is says why it is listed first.
+            const level = item.confidence === "exact" ? "matchExact" : item.confidence === "likely" ? "matchLikely" : "";
+            if (level) {
+                const badge = document.createElement("span");
+                badge.className = "qp-candidate-level";
+                badge.dataset.level = item.confidence;
+                badge.textContent = tr(level);
+                row.append(badge);
+            }
             row.addEventListener("mousedown", event => event.preventDefault());
             row.addEventListener("click", () => {
                 selected = index;
@@ -87,11 +106,27 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
         selection();
     }
 
+    /** List `arrived`, ahead of what is listed or after it, each target once. */
+    function merge(arrived, ahead) {
+        // Suggestions take the place of results; results leave suggestions be.
+        const seen = new Set(ahead ? [] : items.map(item => item.location));
+        const fresh = arrived.filter(item => !seen.has(item.location) && seen.add(item.location));
+        const lead = new Set(fresh.map(item => item.location));
+        items = ahead ? [...fresh, ...items.filter(item => !lead.has(item.location))] : [...items, ...fresh];
+        // What leads is the nearest match, so it is where the keyboard starts.
+        if (ahead && fresh.length) {
+            selected = 0;
+            if (hint.textContent === tr("noResults")) hint.textContent = "";
+        }
+        render();
+    }
+
     async function accept(choosePlace, useDirect = direct()) {
         if (pending) return;
-        const result = results[selected];
+        const item = items[selected];
         const choice = useDirect ? {kind: "text", value: field.value}
-            : result && {kind: "result", seq, index: result.index};
+            : item?.selection != null ? {kind: "selection", selection: item.selection, title: item.title}
+            : item && {kind: "result", seq, index: item.index};
         if (!choice) return;
         pending = true;
         field.readOnly = true;
@@ -107,7 +142,8 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
 
     function search() {
         cancel();
-        results = [];
+        // A candidate was suggested for the card, not for what is typed: it stays listed.
+        items = items.filter(item => item.selection != null);
         selected = 0;
         render();
         const query = field.value.trim();
@@ -117,14 +153,8 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
         timer = setTimeout(() => {
             searchQuickPanel(epoch, request, query, batch => {
                 if (request !== seq || batch.seq !== seq || !field.isConnected) return;
-                const seen = new Set(results.map(item => item.location));
-                batch.results.forEach((item, index) => {
-                    if (seen.has(item.location)) return;
-                    seen.add(item.location);
-                    results.push({...item, index: batch.offset + index});
-                });
-                render();
-                hint.textContent = batch.files ? (results.length ? "" : tr("noResults")) : tr("searchingFiles");
+                merge(batch.results.map((item, index) => ({...item, index: batch.offset + index})), false);
+                hint.textContent = batch.files ? (items.length ? "" : tr("noResults")) : tr("searchingFiles");
             }).catch(() => {
                 if (request === seq && field.isConnected) hint.textContent = tr("searchFailed");
             });
@@ -138,9 +168,9 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
         if (event.key === "Enter") {
             event.preventDefault();
             void accept(false);
-        } else if (results.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        } else if (items.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
             event.preventDefault();
-            selected = (selected + (event.key === "ArrowDown" ? 1 : results.length - 1)) % results.length;
+            selected = (selected + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
             selection(true);
         }
     });
@@ -149,5 +179,7 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
     field.focus();
     if (initial) field.select();
     render();
+    if (initial && !direct()) search();
+    lead?.then(suggestions => { if (field.isConnected && suggestions.length) merge(suggestions, true); });
     return cancel;
 }

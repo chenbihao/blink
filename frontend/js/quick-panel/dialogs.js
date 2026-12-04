@@ -1,6 +1,6 @@
 import * as view from "./view.js";
 import {editInline} from "./inline-edit.js";
-import {action, control, number, text} from "./controls.js";
+import {action, control, number, option, text} from "./controls.js";
 import {
     dissolvePlan, dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, modeCandidate,
     previewCard, SINGLE,
@@ -8,14 +8,20 @@ import {
 import {placeLabel} from "./labels.js";
 import {groupForm, placeForm} from "./place-form.js";
 import {closePopover, keepClear, openPopover} from "./popover.js";
+import {eachLimit, needsMatch, suggestedChoice} from "./match.js";
 import {tr} from "./strings.js";
 import {sameTarget, targetLocation} from "./targets.js";
 import {mountSearch} from "./search-picker.js";
-import {chooseQuickPanelTarget} from "../shared/api.js";
+import {chooseQuickPanelTarget, suggestQuickPanelTarget} from "../shared/api.js";
 
 // The center modal is reserved for tasks that do not depend on the grid
-// behind them: the search adder, trust reviews, reading a target and picking
-// a note. Anything that previews a placement is an anchor popover instead.
+// behind them: the search adder, trust reviews, reading a target, picking a
+// note and matching what cards without a binding here could open. Anything
+// that previews a placement is an anchor popover instead.
+
+// What a card shares, as the review of what it could be bound to names it.
+const KIND = {file: "sharedFile", directory: "sharedFolder", application: "sharedApplication",
+    shell_application: "sharedApplication", web: "sharedWebsite"};
 
 const dialog = view.byId("dialog");
 const form = view.byId("form");
@@ -69,11 +75,12 @@ function confirm(run, label = tr("confirm")) {
     return element;
 }
 
-function setup(label) {
+function setup(label, {wide = false} = {}) {
     clearDialogContent();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     closePopover();
     view.byId("dialog-title").textContent = label;
+    dialog.classList.toggle("qp-dialog-wide", wide);
     body.replaceChildren();
     actions.replaceChildren();
     message.textContent = "";
@@ -142,7 +149,7 @@ export function chooseSidebarNote(notes, run) {
     list.firstElementChild?.focus();
 }
 
-export function createDialogs({state, commit, pick, isCurrent, busy}) {
+export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy, failed}) {
     const forms = {state, busy};
     // A card can be on show twice, in a folder and in its flyout: the one asked is the one with focus.
     const nodeOf = id => String(document.activeElement?.dataset?.object) === String(id)
@@ -223,9 +230,16 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
         for (const kind of ["application", "file", "directory"]) {
             action(tr(kind), () => select(epoch => pick(epoch, kind)), row);
         }
+        // A card this device has nothing to open opens on what it could be
+        // bound to, its own name already in the field to search for.
+        const lead = card && needsMatch(start.layout, failed(), card)
+            ? suggestQuickPanelTarget(start.epoch, start.layout.revision, card.id).then(result => result.suggestions, () => [])
+            : null;
         cleanup = mountSearch({
-            container: search, epoch: start.epoch, initial, allowPlace: !card,
-            choose: (choice, choosePosition) => select(epoch => chooseQuickPanelTarget(epoch, choice), choosePosition),
+            container: search, epoch: start.epoch, initial: card && !initial ? card.title : initial, allowPlace: !card, lead,
+            choose: (choice, choosePosition) => select(choice.kind === "selection"
+                ? async () => ({id: choice.selection, title: choice.title})
+                : epoch => chooseQuickPanelTarget(epoch, choice), choosePosition),
         });
     }
 
@@ -434,6 +448,188 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
         return Promise.resolve(false);
     }
 
+    /**
+     * One card of the review and what it is to be bound to: chosen from a list
+     * of candidates, or looked up in a search of the row's own. Reports each
+     * change through `onChange`; `takeManual` is told how to close the row's
+     * search, so that only one is live at a time.
+     */
+    function matchRow(card, start, list, onChange, takeManual) {
+        const entry = document.createElement("li");
+        entry.className = "qp-match-row";
+        const head = document.createElement("div");
+        head.className = "qp-match-card";
+        const title = document.createElement("strong");
+        title.textContent = card.title;
+        const where = document.createElement("small");
+        const kind = start.layout.bindings[card.id]?.kind ?? start.layout.sync?.targets?.[card.id]?.shared.kind;
+        where.textContent = [tr(KIND[kind] ?? "sharedFile"), placeLabel(start.layout, card.place)].join(" · ");
+        head.append(title, where);
+        const choice = document.createElement("div");
+        choice.className = "qp-match-choice";
+        const extra = document.createElement("div");
+        extra.className = "qp-match-manual";
+        extra.hidden = true;
+        entry.append(head, choice, extra);
+        list.append(entry);
+
+        const status = document.createElement("span");
+        status.className = "qp-match-status";
+        status.setAttribute("role", "status");
+        const path = document.createElement("small");
+        path.className = "qp-match-path";
+        let suggestions = null;
+        let selected = -1;
+        // What the row's own search or a file dialog chose, ahead of the list.
+        let picked = null;
+        let manual = null;
+        let choosing = false;
+
+        async function choose(resolve) {
+            if (choosing || busy()) return;
+            const epoch = state().epoch;
+            choosing = true;
+            error("");
+            try {
+                const selection = await resolve(epoch);
+                if (!selection || !isCurrent(epoch) || !dialog.open || !entry.isConnected) return;
+                picked = {
+                    selection: selection.id,
+                    title: selection.title,
+                    location: targetLocation(selection.target),
+                };
+                closeManual();
+                draw();
+                onChange();
+            } catch {
+                if (isCurrent(epoch) && entry.isConnected) error(tr("invalidTarget"));
+            } finally { choosing = false; }
+        }
+
+        function closeManual() {
+            if (!manual) return;
+            manual.cancel();
+            manual = null;
+        }
+
+        function openManual() {
+            takeManual(closeManual);
+            const search = document.createElement("div");
+            search.className = "qp-search-picker";
+            const pickers = document.createElement("div");
+            pickers.className = "qp-picker-options";
+            pickers.setAttribute("aria-label", tr("choose"));
+            extra.replaceChildren(search, pickers);
+            extra.hidden = false;
+            for (const kind of ["application", "file", "directory"]) {
+                action(tr(kind), () => choose(epoch => pick(epoch, kind)), pickers);
+            }
+            const cancel = mountSearch({
+                container: search, epoch: start.epoch, allowPlace: false,
+                choose: (suggestion, choosePosition) =>
+                    choose(epoch => chooseQuickPanelTarget(epoch, suggestion), choosePosition),
+            });
+            manual = {
+                cancel: () => {
+                    cancel();
+                    extra.replaceChildren();
+                    extra.hidden = true;
+                },
+            };
+        }
+
+        function draw() {
+            choice.replaceChildren();
+            const byHand = action(tr("matchManual"), () => (manual ? closeManual() : openManual()), choice);
+            if (suggestions == null) {
+                status.textContent = tr("matching");
+                byHand.disabled = true;
+                choice.append(status, byHand);
+            } else if (picked) {
+                const name = document.createElement("span");
+                name.className = "qp-match-chosen";
+                name.textContent = picked.title;
+                path.textContent = path.title = picked.location;
+                const again = action(tr("matchAgain"), () => { picked = null; draw(); onChange(); }, choice);
+                choice.append(name, path, again, byHand);
+            } else if (!suggestions.length) {
+                status.textContent = tr("noMatch");
+                choice.append(status, byHand);
+            } else {
+                // Every candidate is listed with where it is: candidates with one
+                // name tell each other apart only by that. One with the card's
+                // own name says so, since it is the one chosen for the user.
+                const select = document.createElement("select");
+                select.setAttribute("aria-label", card.title);
+                select.append(option("", tr("matchSkip")));
+                suggestions.forEach((suggestion, index) => {
+                    const same = suggestion.confidence === "exact" ? ` · ${tr("matchExact")}` : "";
+                    select.append(option(index, `${suggestion.title} — ${suggestion.location}${same}`));
+                });
+                select.value = selected < 0 ? "" : String(selected);
+                const show = () => {
+                    const chosen = suggestions[Number(select.value)];
+                    path.textContent = path.title = chosen?.location ?? "";
+                };
+                select.addEventListener("change", () => { selected = Number(select.value); show(); onChange(); });
+                show();
+                choice.append(select, path, byHand);
+            }
+        }
+
+        draw();
+        return {
+            card,
+            chosen: () => picked ?? suggestions?.[selected] ?? null,
+            offer(list) {
+                suggestions = list;
+                selected = suggestedChoice(list);
+                draw();
+                onChange();
+            },
+            close: closeManual,
+        };
+    }
+
+    /**
+     * Review what each of these cards is to be bound to. Nothing is bound
+     * until the list is confirmed, and then all of it in one commit.
+     */
+    function matchAll(cards) {
+        const start = state();
+        if (!cards.length || busy()) return;
+        setup(tr("matchAllTitle", {count: cards.length}), {wide: true});
+        paragraph(tr("matchAllHint"));
+        const list = document.createElement("ul");
+        list.className = "qp-match-list";
+        body.append(list);
+        const rows = new Map();
+        const bindings = () => [...rows.values()].flatMap(row => {
+            const chosen = row.chosen();
+            return chosen ? [{id: row.card.id, selection: chosen.selection}] : [];
+        });
+        const save = confirm(() => {
+            const chosen = bindings();
+            return chosen.length ? commitBatch(chosen) : Promise.resolve(false);
+        });
+        function update() {
+            save.textContent = tr("matchApply", {count: bindings().length});
+            save.disabled = !bindings().length;
+        }
+        let open = null;
+        for (const card of cards) {
+            rows.set(card.id, matchRow(card, start, list, update, close => { open?.(); open = close; }));
+        }
+        // A row's search ends with the list.
+        cleanup = () => open?.();
+        update();
+        void eachLimit(cards, 4, async card => {
+            const suggestions = await suggestQuickPanelTarget(start.epoch, start.layout.revision, card.id)
+                .then(result => result.suggestions, () => []);
+            rows.get(card.id)?.offer(suggestions);
+        });
+    }
+
     function showSource(target) {
         setup(tr("source"));
         paragraph(targetLocation(target));
@@ -441,5 +637,5 @@ export function createDialogs({state, commit, pick, isCurrent, busy}) {
     }
 
     return {pickTarget, offerSelection, settleDrop, choosePlace, rename, resizeCard, groupRect, fold, changeMode,
-        dissolve, showSource};
+        dissolve, matchAll, showSource};
 }

@@ -231,23 +231,31 @@ impl FileEngine {
         port: u16,
         query: &str,
         max_results: u32,
+        scope: Option<bool>,
     ) -> Option<Vec<FileSearchHit>> {
         if self.runtime.port_if_running().await == Some(port) {
             return None;
         }
         // 此引擎在 Async 通道，不占首批结果。查询使用 HTTP 客户端的有界预算，
         // 不把一个正常但超过 80ms 的复杂查询误判成来源失效。
-        self.user_source.query(port, self.everything_http_query(port, query, max_results)).await
+        self.user_source
+            .query(
+                port,
+                self.everything_http_query(port, query, max_results, scope),
+            )
+            .await
     }
 
     /// 直接查询指定端口的 Everything HTTP JSON（托管实例与用户实例共用）。
     ///
     /// 用户来源的连接状态由调用侧更新；托管实例就绪态归 runtime 治理。
+    /// `scope` 让 Everything 只回文件或只回文件夹。
     async fn everything_http_query(
         &self,
         port: u16,
         query: &str,
         max_results: u32,
+        scope: Option<bool>,
     ) -> Option<Vec<FileSearchHit>> {
         let started = Instant::now();
         // Everything HTTP API 参数:
@@ -257,9 +265,15 @@ impl FileEngine {
         // - path_column=1: 包含完整路径列 (不是 path=1)
         // - size_column=1: 包含文件大小
         // - date_modified_column=1: 包含修改时间（Windows FILETIME）
+        // 前缀 `folder:` / `file:` 时只回文件夹 / 文件。
+        let search = match scope {
+            None => query.to_owned(),
+            Some(true) => format!("folder: {query}"),
+            Some(false) => format!("file: {query}"),
+        };
         let url = format!(
             "http://127.0.0.1:{port}/?search={}&json=1&count={max_results}&path_column=1&size_column=1&date_modified_column=1",
-            urlencoding::encode(query)
+            urlencoding::encode(&search)
         );
 
         let resp = match self.client.get(&url).send().await {
@@ -428,8 +442,18 @@ impl FileEngine {
         items
     }
 
-    /// 仅本地目录搜索（触发后台扫描 + 从缓存搜索）。
-    async fn search_local_only(&self, cfg: &FileSearchConfig, query: &str) -> Vec<FileSearchHit> {
+    /// 仅本地目录搜索（触发后台扫描 + 从缓存搜索）。兜底只索引文件，
+    /// 所以找文件夹时没有可查的。
+    async fn search_local_only(
+        &self,
+        cfg: &FileSearchConfig,
+        query: &str,
+        scope: Option<bool>,
+    ) -> Vec<FileSearchHit> {
+        if scope == Some(true) {
+            tracing::debug!("FileEngine: 本地兜底不索引文件夹，跳过 {query}");
+            return Vec::new();
+        }
         // 触发后台扫描（如果缓存无效）
         let dirs = cfg.local_dirs.clone();
         let depth = cfg.local_max_depth;
@@ -545,6 +569,33 @@ impl FileEngine {
 
     /// 给 Capability 使用的带元数据搜索；与通用 SearchEngine 共用同一分流和缓存。
     pub async fn search_with_metadata(&self, query: &str) -> Vec<FileSearchHit> {
+        let max_results = self.config.read().await.max_results;
+        self.search_hits(query, max_results, None).await
+    }
+
+    /// 名字像 `query` 的文件，或只要文件夹。快捷面板的卡片按它共享的类型
+    /// 找可绑定的目标：Everything 用自己的 `file:` / `folder:` 过滤，兜底
+    /// 来源只有文件。
+    pub async fn search_typed(
+        &self,
+        query: &str,
+        directory: bool,
+        max_results: u32,
+    ) -> Vec<SearchItem> {
+        self.search_hits(query, max_results, Some(directory))
+            .await
+            .into_iter()
+            .map(|hit| hit.item)
+            .collect()
+    }
+
+    /// `scope` 为 `None` 时文件与文件夹都查。
+    async fn search_hits(
+        &self,
+        query: &str,
+        max_results: u32,
+        scope: Option<bool>,
+    ) -> Vec<FileSearchHit> {
         let q = query.trim();
         if q.is_empty() || q.len() < 2 {
             tracing::trace!(query = %q, "FileEngine: 查询太短，跳过");
@@ -562,12 +613,12 @@ impl FileEngine {
         match resolve_source_order(&cfg.data_source) {
             SourceOrder::LocalOnly => {
                 tracing::debug!(query = %q, "FileEngine: 本地模式");
-                self.search_local_only(&cfg, q).await
+                self.search_local_only(&cfg, q, scope).await
             }
             SourceOrder::UserOnly => {
                 tracing::debug!(query = %q, port = cfg.everything_port, "FileEngine: 仅用户 Everything");
                 {
-                    self.search_everything(cfg.everything_port, q, cfg.max_results)
+                    self.search_everything(cfg.everything_port, q, max_results, scope)
                         .await.unwrap_or_default()
                 }
             }
@@ -576,28 +627,28 @@ impl FileEngine {
                     tracing::trace!("FileEngine: 托管实例已禁用");
                     return Vec::new();
                 }
-                self.search_managed(&cfg, q).await.unwrap_or_default()
+                self.search_managed(q, max_results, scope).await.unwrap_or_default()
             }
             SourceOrder::Auto => {
                 if let Some(results) = self
-                    .search_everything(cfg.everything_port, q, cfg.max_results)
+                    .search_everything(cfg.everything_port, q, max_results, scope)
                     .await
                 {
                     return results; // 有效的 0 匹配也是完整回答，不把它当故障。
                 }
                 if cfg.managed_everything_enabled {
-                    if let Some(managed) = self.search_managed(&cfg, q).await {
+                    if let Some(managed) = self.search_managed(q, max_results, scope).await {
                         return managed;
                     }
                 }
                 tracing::debug!("文件搜索使用本地目录兜底");
-                self.search_local_only(&cfg, q).await
+                self.search_local_only(&cfg, q, scope).await
             }
         }
     }
 
     /// 托管实例查询：懒启动（短预算）→ 命中即查；未就绪本轮静默降级。
-    async fn search_managed(&self, cfg: &FileSearchConfig, q: &str) -> Option<Vec<FileSearchHit>> {
+    async fn search_managed(&self, q: &str, max_results: u32, scope: Option<bool>) -> Option<Vec<FileSearchHit>> {
         match self
             .runtime
             .ensure_started(
@@ -611,7 +662,7 @@ impl FileEngine {
                 if !self.runtime.index_ready() {
                     return None;
                 }
-                self.everything_http_query(port, q, cfg.max_results).await
+                self.everything_http_query(port, q, max_results, scope).await
             }
             Err(error) => {
                 // 未安装是正常态（用户没点下载）；其余为启动期状态，下一轮重试。

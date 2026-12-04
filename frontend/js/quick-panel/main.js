@@ -2,7 +2,7 @@ import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
     pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, setQuickPanelActiveWorkspace,
     setQuickPanelDensity, setQuickPanelSortMode, undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget,
-    commitQuickPanelDrop, receiveQuickPanelDrop,
+    commitQuickPanelDrop, receiveQuickPanelDrop, rebindQuickPanelBatch,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
@@ -22,6 +22,7 @@ import {
     activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members, workspaceView,
 } from "./layout.js";
 import {attachMenu} from "./menu.js";
+import {matchable, needsMatch} from "./match.js";
 import {followAnchor, closePopover, error as popoverError, isPopoverOpen} from "./popover.js";
 import {createSidebar} from "./sidebar.js";
 import {tr} from "./strings.js";
@@ -59,7 +60,12 @@ const current = value => value !== 0 && value === epoch;
 const editable = () => !!layout && !layout.locked && !recovery;
 // The dialog, a popover and an inline edit each own input while open.
 const layerOpen = () => isOpen() || isPopoverOpen() || isEditing();
-const dialogs = createDialogs({state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy});
+const dialogs = createDialogs({
+    state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy, failed: () => failed,
+    // A review binds its cards in one commit, so one step takes all of it back.
+    commitBatch: bindings => commitLayout(
+        (epoch, revision) => rebindQuickPanelBatch(epoch, revision, bindings), {kind: "rebind_batch", bindings}),
+});
 const cancelDrag = attachDrag({
     state, commit, busy: () => busy, feedback: view.feedback,
     switchWorkspace: id => switchWorkspace(id, {persist: true}),
@@ -192,6 +198,9 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
             view.feedback(tr(message), actions, true);
         } else if (restore) view.feedback("");
         render();
+        // A sync can bring cards this device has nothing to open. Offer to go
+        // through them while the user is looking at what it did.
+        if (synchronized) offerMatch();
     } catch (error) {
         if (showEpoch !== epoch) return;
         view.feedback(tr(restore ? "saveFailed" : "loadFailed"),
@@ -199,6 +208,13 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
     } finally {
         if (restore && showEpoch === epoch) busy = false;
     }
+}
+
+/** Offer a review of the cards this device has nothing to open, once there is a list of them. */
+function offerMatch() {
+    const cards = layout && !recovery ? matchable(layout, failed) : [];
+    if (cards.length < 2) return;
+    view.feedback(tr("matchOffer", {count: cards.length}), [[tr("smartMatch"), () => dialogs.matchAll(cards)]]);
 }
 
 function withWorkspace(edit) {
@@ -234,6 +250,7 @@ function notice(edit, result, added) {
     const actions = history && editable() ? [[tr("undo"), undo]] : [];
     if (edit.kind === "remove") return [tr("removed"), actions];
     if (edit.kind === "dissolve") return [tr("dissolved"), actions];
+    if (edit.kind === "rebind_batch") return [tr("matched", {count: edit.bindings.length}), actions];
     if (edit.kind === "drop") return [tr("dropAdded", {count: added.length}), actions];
     if (edit.kind === "create_folder") return [tr("folderCreated", {title: edit.title}), actions];
     if (edit.kind === "set_group_mode") return [tr("groupModeSet", {mode: tr("mode_" + edit.mode)}), actions];
@@ -263,6 +280,7 @@ async function applyCommit(apply, edit, {focus = null, onCollision} = {}) {
             if (epoch) void setQuickPanelActiveWorkspace(epoch, result.focus).catch(() => {});
         }
         if (["rebind", "remove", "approve_target", "restore_binding"].includes(edit.kind)) failed.delete(edit.id);
+        if (edit.kind === "rebind_batch") edit.bindings.forEach(({id}) => failed.delete(id));
         close();
         // A form is done with once it commits. A folder's flyout shows the
         // folder, so it stays and is rebuilt over the new layout.
@@ -270,6 +288,9 @@ async function applyCommit(apply, edit, {focus = null, onCollision} = {}) {
         render();
         const object = result.focus ?? focus;
         if (folders.isOpen()) folders.restore(object);
+        // Cards reviewed together, or put back together, may be in another
+        // workspace or inside a folder.
+        else if (object && (edit.kind === "rebind_batch" || result.reverted?.kind === "rebind")) focusCard(object);
         else if (object) view.focusObject(object);
         else if (edit.kind === "lock") view.optionsButton.focus({preventScroll: true});
         else if (edit.kind === "remove" || edit.kind === "dissolve") view.focusObject(null);
@@ -390,12 +411,14 @@ function menuItems(id, event) {
         // A folder shows every member the same size, so its cards have no size to change there.
         const owner = card.place.kind === "grid" ? groupOf(layout, card.place.group) : null;
         const filed = isFolder(owner);
+        // A card with nothing to open opens on what it could be bound to.
+        const locate = needsMatch(layout, failed, card) ? "smartMatch" : "rebind";
         const launchItems = !target ? [
             ...(shared?.pending ? [item("reviewShared", () => reviewSharedTarget(card))] : []),
-            item("rebind", () => dialogs.pickTarget({card})),
+            item(locate, () => dialogs.pickTarget({card})),
         ] : [
             item(failed.has(id) ? "retry" : "open", () => activate(card)),
-            ...(failed.has(id) ? [item("rebind", () => dialogs.pickTarget({card})),
+            ...(failed.has(id) ? [item(locate, () => dialogs.pickTarget({card})),
                 item("viewSource", () => dialogs.showSource(target))]
                 : [...(target.path ? [item("reveal", () => activate(card, true))] : []),
                     item(target.kind === "web" ? "editUrl" : "rebind",
@@ -549,6 +572,11 @@ window.showQuickPanel = async (session, intent) => {
     } else if (intent?.kind === "place") {
         if (editable()) dialogs.offerSelection(intent.selection, {duplicate: intent.duplicate});
         else if (layout?.locked) view.feedback(tr("locked"), [], true);
+    } else if (intent?.kind === "match") {
+        // Asked for from the settings page after a sync.
+        const cards = layout && !recovery ? matchable(layout, failed) : [];
+        if (cards.length) dialogs.matchAll(cards);
+        else if (layout) view.focusObject();
     } else if (!document.activeElement || document.activeElement === document.body) {
         view.focusObject();
     }
@@ -688,6 +716,7 @@ view.options.addEventListener("click", event => {
     if (action === "group") dialogs.groupRect(null, "create");
     else if (action === "lock") void lock();
     else if (action === "keep-on-top") void toggleOnTop();
+    else if (action === "match") dialogs.matchAll(matchable(layout, failed));
 });
 view.byId("close").addEventListener("click", () => hideQuickPanel(epoch).catch(error => showError(error)));
 view.byId("dismiss-status").addEventListener("click", () => view.feedback(""));

@@ -199,7 +199,9 @@ impl LocalSync {
 }
 
 impl Layout {
-    fn shared_target(&self, id: u32) -> Option<SharedTarget> {
+    /// What a card shares with other devices, whether or not this device has
+    /// synced: the shared target it was last given, or what its own binding is.
+    pub fn shared_target(&self, id: u32) -> Option<SharedTarget> {
         self.sync
             .targets
             .get(&id)
@@ -307,6 +309,17 @@ fn valid_stable_id(value: &str) -> bool {
     })
 }
 
+/// What a card is called when its own title is a path or a URL, which do not
+/// travel between devices.
+const LOCAL_TITLE: &str = "Local shortcut";
+const WEB_TITLE: &str = "Website";
+
+/// Whether a title is one of the two that stand in for a path or a URL. Such
+/// a title says nothing a search could use.
+pub fn is_placeholder_title(title: &str) -> bool {
+    title == LOCAL_TITLE || title == WEB_TITLE
+}
+
 // Titles can be user-defined, but a picker or browser may use a raw path or URL as
 // the default title. Keep those defaults on this device, including truncated URLs.
 fn portable_title(title: &str) -> String {
@@ -317,11 +330,11 @@ fn portable_title(title: &str) -> String {
             .first()
             .is_some_and(u8::is_ascii_alphabetic);
     if drive || value.starts_with(['/', '\\']) {
-        "Local shortcut".into()
+        LOCAL_TITLE.into()
     } else if value.to_ascii_lowercase().starts_with("http://")
         || value.to_ascii_lowercase().starts_with("https://")
     {
-        "Website".into()
+        WEB_TITLE.into()
     } else {
         title.to_owned()
     }

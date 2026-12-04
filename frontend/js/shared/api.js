@@ -958,6 +958,15 @@ export const setQuickPanelDensity = (epoch, density) =>
     invoke("quick_panel_set_density", {epoch, density});
 export const approveQuickPanelTarget = (epoch, revision, id) =>
     invoke("quick_panel_approve_target", {epoch, revision, id});
+// What this device could bind a card to. Each candidate comes with a selection
+// a commit names it by.
+export const suggestQuickPanelTarget = (epoch, revision, id) =>
+    invoke("quick_panel_suggest", {epoch, revision, id});
+// Bind cards in one commit: all of them or none.
+export const rebindQuickPanelBatch = (epoch, revision, bindings) =>
+    invoke("quick_panel_rebind_batch", {epoch, revision, bindings});
+// From the settings page: open the panel on a review of its unbound cards.
+export const matchQuickPanelTargets = () => invoke("quick_panel_match");
 export const syncQuickPanel = request => invoke("quick_panel_sync", {request});
 export const showQuickPanelMenu = (width, height, items, panelEpoch, anchor) =>
     invoke("show_context_menu", {width, height, items: JSON.stringify(items), panelEpoch, anchor});

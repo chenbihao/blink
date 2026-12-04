@@ -223,6 +223,12 @@ pub(super) struct Session {
     pub store: Arc<Store>,
 }
 
+/// The revision a device last synced with a connection, or `None` before the
+/// first sync and when the record cannot be read.
+pub(super) fn synced_revision(path: &Path) -> Option<u64> {
+    Journal::load(path).ok()?.baseline.map(|link| link.revision)
+}
+
 pub(super) struct Context {
     pub revision: u64,
     pub local: PortableLayout,
