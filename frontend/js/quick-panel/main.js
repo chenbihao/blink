@@ -395,8 +395,10 @@ function moveWithin(card, owner, front) {
 }
 
 function menuItems(id, event) {
+    // A stashed image is asked about from its card or from the preview it is shown in.
     if (event.target.closest("#sidebar, #image-preview")) {
-        return sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem);
+        return sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem,
+            {preview: !!event.target.closest("#image-preview")});
     }
     if (!layout || recovery) return [];
     // A popover opens where the menu was, or under the focused object when

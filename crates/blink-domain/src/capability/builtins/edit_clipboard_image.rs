@@ -1,12 +1,15 @@
 //! `edit_clipboard_image` Capability（0.21.1）——从 Action 迁移为 Safe GUI Capability。
 //!
-//! 读取当前剪贴板图片并打开图片编辑器。返回"已启动、等待用户"。
+//! 打开图片编辑器。无参读取当前剪贴板图片（行为自 0.21.1 不变）；0.31.0 起
+//! 接受可选 `image_ref`，按句柄编辑已存储的图片（剪贴板历史 / 快捷面板），
+//! 图片字节不经前端周转。返回“已启动、等待用户”；已有活跃会话时激活现有窗口。
 //! 需要 GUI_SURFACE 运行时。AI 推荐 allowlist 默认开启；MCP 代码级禁止。
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::image_input::resolve_image_ref;
 use crate::capability::{
     AiDefault, Capability, CapabilityError, CapabilityPolicy, CapabilityResult, CapabilitySchema,
     ConfirmationPolicy, DangerClass, EditorSourceRef, InvokeContext, McpDefault, OriginSet,
@@ -24,8 +27,16 @@ impl Capability for EditClipboardImage {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: "edit_clipboard_image".into(),
-            description: "Open the current clipboard image in the local annotation editor".into(),
-            parameters: json!({ "type": "object", "properties": {} }),
+            description: "Open an image in the local annotation editor. Without arguments it opens the current clipboard image; with image_ref it opens that stored image (from content actions)".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "image_ref": {
+                        "type": "string",
+                        "description": "已存储图片的引用（image_ref）；省略时读取当前剪贴板图片"
+                    }
+                }
+            }),
             ..Default::default()
         }
     }
@@ -44,7 +55,7 @@ impl Capability for EditClipboardImage {
 
     async fn invoke(
         &self,
-        _args: Value,
+        args: Value,
         ctx: &InvokeContext<'_>,
     ) -> Result<CapabilityResult, CapabilityError> {
         let surface = ctx
@@ -55,28 +66,43 @@ impl Capability for EditClipboardImage {
                 actual: ctx.runtime.as_requirement().to_string(),
             })?;
 
-        // 读取当前剪贴板内容
-        let content = crate::clipboard::read_current()
-            .await
-            .map_err(|e| CapabilityError::Internal {
-                detail: format!("读取剪贴板失败: {e}"),
-            })?;
+        // 按句柄取已存储的图片；无 image_ref 时保持原行为：读取当前剪贴板。
+        let source = if args.get("image_ref").is_some() {
+            let png = resolve_image_ref(
+                &args,
+                ctx.env.resource_store().map(|store| store.as_ref()),
+                crate::resource::ResourceUse::DecodeImage,
+            )?;
+            EditorSourceRef::StoredImage(png.to_vec())
+        } else {
+            let content = crate::clipboard::read_current()
+                .await
+                .map_err(|e| CapabilityError::Internal {
+                    detail: format!("读取剪贴板失败: {e}"),
+                })?;
 
-        let crate::clipboard::ClipboardContent::ImagePng(png_data) = content else {
-            return Err(CapabilityError::InvalidState {
-                detail: "当前剪贴板中没有图片".into(),
-            });
+            let crate::clipboard::ClipboardContent::ImagePng(png_data) = content else {
+                return Err(CapabilityError::InvalidState {
+                    detail: "当前剪贴板中没有图片".into(),
+                });
+            };
+            EditorSourceRef::ClipboardImage(png_data)
         };
 
         surface.hide_main_window("edit_clipboard_image");
-        surface
-            .start_image_editor(EditorSourceRef::ClipboardImage(png_data))
+        let started_new = surface
+            .start_image_editor(source)
             .map_err(|e| CapabilityError::Internal {
                 detail: e.to_string(),
             })?;
 
         Ok(CapabilityResult::Done {
-            summary: "已启动图片编辑器，等待用户编辑".into(),
+            summary: if started_new {
+                "已启动图片编辑器，等待用户编辑"
+            } else {
+                "编辑会话已活跃，已激活现有窗口"
+            }
+            .into(),
         })
     }
 }
@@ -88,6 +114,8 @@ inventory::submit!(crate::capability::CapabilityEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource::{DefaultResourceStore, ResourceGrantSpec, ResourceUse, ReusePolicy};
+    use bytes::Bytes;
 
     #[test]
     fn id_is_edit_clipboard_image() {
@@ -101,5 +129,35 @@ mod tests {
         assert_eq!(p.runtime_requirement, RuntimeRequirement::GUI_SURFACE);
         assert_eq!(p.ai_default, AiDefault::On);
         assert_eq!(p.mcp_default, McpDefault::Forbidden);
+    }
+
+    #[test]
+    fn schema_keeps_image_ref_optional() {
+        let schema = EditClipboardImage.schema();
+        assert_eq!(schema.parameters["properties"]["image_ref"]["type"], "string");
+        assert!(
+            schema.parameters.get("required").is_none(),
+            "无参调用（读取当前剪贴板）必须保持可用"
+        );
+    }
+
+    /// 0.31.0：image_ref 只需 DecodeImage 授权——编辑器入口不抬高签发方的授权面。
+    #[test]
+    fn stored_image_opens_with_a_decode_only_grant() {
+        let store = DefaultResourceStore::default();
+        let token = store
+            .issue_memory(
+                Bytes::from(vec![0x89, 0x50, 0x4E, 0x47]),
+                "image/png",
+                ResourceGrantSpec::new(ResourceUse::DecodeImage, ReusePolicy::Reusable, "test"),
+            )
+            .unwrap();
+        let png = resolve_image_ref(
+            &json!({ "image_ref": token.as_str() }),
+            Some(&store),
+            ResourceUse::DecodeImage,
+        )
+        .unwrap();
+        assert_eq!(png.as_ref(), &[0x89, 0x50, 0x4E, 0x47]);
     }
 }

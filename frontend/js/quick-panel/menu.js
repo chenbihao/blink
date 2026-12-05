@@ -3,6 +3,12 @@ import {EVENTS} from "../shared/event-names.js";
 import {listen} from "../shared/tauri.js";
 import * as view from "./view.js";
 
+/**
+ * A row is `{label, run, danger, disabled, icon}` or `{separator: true}`. A row
+ * that carries `pending` — a promise of the rows that take its place — is shown
+ * at once with its own label and swapped in when they arrive, so the rest of the
+ * menu never waits on it (the content-action catalog is read from the backend).
+ */
 export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, idle}) {
     let menu;
     let serial = 0;
@@ -14,6 +20,50 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         menu = null;
         void hideQuickPanelMenu(id).catch(() => {});
         return true;
+    }
+
+    /** The rows to draw: no separator at either end, and never two in a row. */
+    function tidy(items) {
+        const kept = [];
+        for (const item of items) {
+            if (item.separator && (!kept.length || kept.at(-1).separator)) continue;
+            kept.push(item);
+        }
+        if (kept.at(-1)?.separator) kept.pop();
+        return kept;
+    }
+
+    function show(token, anchor) {
+        const stamp = {menuId: token.id, generation: token.generation, keyboard: token.keyboard};
+        const payload = token.items.map(item => item.separator
+            ? {separator: true, ...stamp}
+            : {label: item.label, danger: item.danger, disabled: item.disabled, icon: item.icon, ...stamp});
+        const rows = token.items.filter(item => !item.separator);
+        const width = Math.min(330, Math.max(174,
+            ...rows.map(({label, icon}) => label.length * 13 + 48 + (icon ? 27 : 0))));
+        const height = rows.length * 31 + (token.items.length - rows.length) * 9 + 14;
+        void showQuickPanelMenu(width, height, payload, token.epoch,
+            anchor ? [anchor.left, anchor.bottom] : null).catch(error => {
+            // A later showing of the same menu owns its errors.
+            if (menu !== token || token.generation !== stamp.generation) return;
+            close();
+            onError(error);
+        });
+    }
+
+    /** Put the rows a pending item was waiting for in its place and show the menu again. */
+    async function fill(token, at, anchor) {
+        let rows = [];
+        try {
+            rows = await token.items[at].pending;
+            if (!Array.isArray(rows)) rows = [];
+        } catch {
+            rows = [];
+        }
+        if (menu !== token) return;
+        token.items = tidy([...token.items.slice(0, at), ...rows, ...token.items.slice(at + 1)]);
+        token.generation = ++serial;
+        show(token, anchor);
     }
 
     async function open(event, keyboard) {
@@ -28,7 +78,7 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         // A card can be on show twice, in a folder and in its flyout: act on the one asked.
         const scope = object?.closest("#popover") ?? document;
         const current = state();
-        const items = itemsFor(id, event);
+        const items = tidy(itemsFor(id, event));
         if (!items.length) return;
         event.preventDefault();
         close();
@@ -37,20 +87,16 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         const token = {
             id: `quick-panel:${current.epoch}:${++serial}`,
             epoch: current.epoch, revision: current.layout?.revision,
-            generation: serial, object: id, scope, shelf, shelfRevision: object?.dataset.sidebarRevision, items,
+            generation: serial, object: id, scope, shelf, shelfRevision: object?.dataset.sidebarRevision,
+            // The stashed image a menu is about is either a card in the list or the preview.
+            shelfRoot: shelf ? object.closest("#sidebar-scroll, #image-preview") : null,
+            keyboard, items,
         };
         menu = token;
         const anchor = keyboard && object ? object.getBoundingClientRect() : null;
-        const payload = items.map(({label, danger}) => ({
-            label, danger, menuId: token.id, generation: token.generation, keyboard,
-        }));
-        const width = Math.min(330, Math.max(174, ...payload.map(({label}) => label.length * 13 + 48)));
-        void showQuickPanelMenu(width, items.length * 31 + 14, payload, current.epoch,
-            anchor ? [anchor.left, anchor.bottom] : null).catch(error => {
-            if (menu !== token) return;
-            close();
-            onError(error);
-        });
+        show(token, anchor);
+        const loading = items.findIndex(item => item.pending);
+        if (loading !== -1) void fill(token, loading, anchor);
     }
 
     await Promise.all([
@@ -60,12 +106,15 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
             menu = null;
             if (!isCurrent(token.epoch)) return;
             if (token.shelf) {
-                const current = document.querySelector(`[data-sidebar-item="${CSS.escape(token.shelf)}"]`);
+                // The item is a card in the list, or the preview showing a stashed image.
+                const selector = `[data-sidebar-item="${CSS.escape(token.shelf)}"]`;
+                const {shelfRoot} = token;
+                const current = shelfRoot?.matches(selector) ? shelfRoot : shelfRoot?.querySelector(selector);
                 if (!current || current.dataset.sidebarRevision !== token.shelfRevision) return;
                 current.focus({preventScroll: true});
             } else if (token.revision !== state().layout?.revision) return;
             const item = token.items[payload.actionId];
-            if (!item) return;
+            if (!item?.run || item.disabled) return;
             if (token.object) view.focusObject(token.object, token.scope);
             void item.run();
         }, target),

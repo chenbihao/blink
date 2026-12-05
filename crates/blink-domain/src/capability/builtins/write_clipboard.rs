@@ -3,7 +3,9 @@
 //! 写入剪贴板 → `Done`。图/文双模式。
 //!
 //! - `text` 模式：写 CF_UNICODETEXT（新写函数 `write_text_to_clipboard`）
-//! - `image` 模式：写 CF_DIB（复用 `write_bgra_to_clipboard`，需 width/height）
+//! - `image_ref` 模式：写 PNG（0.31.0 起走 `write_png_repost_or_new` 回贴分流，
+//!   与本地菜单“保存到剪贴板”同一语义：在库顶置原条目、不在库才入库）
+//! - `image_bytes` 模式：写 CF_DIB（复用 `write_bgra_to_clipboard`，需 width/height）
 //!
 //! 这是截图链路的编排终点（screenshot → write_clipboard），
 //! 也是 AI "把结果写到剪贴板" 的通用出口。
@@ -104,7 +106,9 @@ impl Capability for WriteClipboard {
             });
         }
 
-        // image_ref 模式（0.19.4）：从 stash 解析 PNG，用 write_png_to_clipboard
+        // image_ref 模式（0.19.4；0.31.0 起走回贴分流）：从 ResourceStore 解析 PNG，
+        // 按“保存到剪贴板”的统一语义写回——已在库则顶置原条目（保留真实来源），
+        // 不在库才作为新内容入库。AI 经本能力写图与本地菜单同一套语义。
         if args.get("image_ref").is_some() {
             // image_ref 与 image_bytes 互斥
             if args.get("image_bytes").is_some() {
@@ -112,20 +116,17 @@ impl Capability for WriteClipboard {
                     detail: "image_ref 与 image_bytes 不能同时提供".into(),
                 });
             }
-            // resolve_image_ref 返回 Bytes（零拷贝），write_png 需要 Vec
+            // resolve_image_ref 返回 Bytes（零拷贝），写回需要 Vec
             let png_bytes = resolve_image_ref(
                 &args,
                 ctx.env.resource_store().map(|store| store.as_ref()),
                 crate::resource::ResourceUse::DecodeImage,
             )?;
-            crate::clipboard::write_png(
-                png_bytes.to_vec(),
-                ClipboardWriteSource::Capability,
-            )
-            .await
-            .map_err(|e| CapabilityError::Internal {
-                detail: e.to_string(),
-            })?;
+            crate::clipboard::write_png_repost_or_new(&ctx.env.db_pools().cache, png_bytes.to_vec())
+                .await
+                .map_err(|e| CapabilityError::Internal {
+                    detail: e.to_string(),
+                })?;
 
             return Ok(CapabilityResult::Done {
                 summary: "已写入图片".into(),

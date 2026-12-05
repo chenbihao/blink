@@ -60,6 +60,8 @@ impl FeatureGroup {
             | "analyze_image_palette"
             | "start_region_capture"
             | "edit_clipboard_image"
+            | "save_image_as"
+            | "stage_quick_panel_image"
             | "pin_image"
             | "open_gif_editor" => Self::ImageColor,
 

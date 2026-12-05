@@ -57,12 +57,6 @@ export function launchApp(lnkPath) {
  * @returns {Promise<Array<{display: string, ok: object|null, reason: string|null}>>}
  */
 /**
- * 0.27.10：剪贴板图片历史条目签发 VisionImage 引用（跨窗口流转——
- * chat 前端采纳草稿时经 adopt_chat_attachments 转移归属）。
- * @param {string} imageId
- * @returns {Promise<{kind: string, ref: string, display: string}>}
- */
-/**
  * 0.27.10：截图 overlay「问 AI」——选区 PNG 字节直接签发（跨窗口流转）。
  * @param {number[]|Uint8Array} pngBytes
  * @param {string|null} [display]
@@ -71,10 +65,6 @@ export function launchApp(lnkPath) {
 export function signPngBytesAttachment(pngBytes, display = null) {
     const bytes = pngBytes instanceof Uint8Array ? Array.from(pngBytes) : pngBytes;
     return invoke("attachment_sign_png_bytes", {bytes, display});
-}
-
-export function signClipboardHistoryImage(imageId) {
-    return invoke("attachment_sign_clipboard_history_image", {imageId, conversationId: null});
 }
 
 export function signSelectionFiles(paths) {
@@ -473,14 +463,6 @@ export function imageEditorCancel() {
 
 // ── 0.20.4：多来源图片编辑入口 ──
 
-/** 0.20.4：从当前系统剪贴板图片打开编辑器。
- *  剪贴板无图片时 reject { code: "invalid_state", detail: { reason: "clipboard_no_image" } }。
- *  编辑会话已活跃时 reject { code: "invalid_state", detail: { reason: "already_active" } }
- *  （同时后端激活现有编辑器窗口）。用 normalizeError 归一化。 */
-export function openImageEditorFromClipboard() {
-    return invoke('open_image_editor_from_clipboard');
-}
-
 /** 0.20.4：从剪贴板历史图片打开编辑器。
  *  @param {string} imageId clipboard_images 表 id
  *  不先覆盖系统剪贴板。 */
@@ -811,6 +793,19 @@ export function archiveEditorDraft(request) {
 export function copyClipboardImage(imageId) {
     return invoke("copy_clipboard_image", {imageId});
 }
+
+// ── 0.31.0 内容动作集 ──
+// 目录（标题 / 图标 / 分组 / 可用性）由后端按内容种类下发；source 是内容句柄
+// （只带身份，不带字节），surface 由后端按调用窗口派生。
+
+/** 列出某内容在调用窗口上可用的动作：[{id, title, icon, group}]，已按分组排序。 */
+export const getContentActions = source => invoke("content_actions", {source});
+
+/**
+ * 执行一条内容动作，返回结果投影：{kind:"handoff"} | {kind:"done", message} |
+ * {kind:"text", text, message, hint?, edit_source}。
+ */
+export const runContentAction = (source, actionId) => invoke("run_content_action", {source, actionId});
 
 /** 0.16.5：将剪贴板图片钉到桌面（pin 窗口）。imageId 为 clipboard_images 表 id。 */
 export function pinClipboardImage(imageId) {

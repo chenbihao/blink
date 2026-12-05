@@ -325,8 +325,25 @@ pub trait SurfacePort: Send + Sync {
     /// 底图不含主窗；AI 等其他来源为 false——选区截图一律不动 Blink 窗口
     /// （所见即所得）。全量 cloak 净化只属于 headless `screenshot` capability。
     async fn start_region_capture(&self, hide_blink_main: bool) -> Result<(), SurfaceError>;
-    fn start_image_editor(&self, source: EditorSourceRef) -> Result<(), SurfaceError>;
+    /// 打开图片编辑器。返回 `true` 表示新建并显示了会话；`false` 表示已有
+    /// 活跃会话——端口已激活现有窗口、未新建，调用方按“已交给用户”处理而非报错。
+    fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError>;
     fn start_content_editor(&self, request: OpenEditorRequest) -> Result<(), SurfaceError>;
+
+    /// 0.31.0：弹出“另存为”对话框，返回用户选定的绝对路径；取消返回 `Ok(None)`。
+    ///
+    /// 只负责选路径，不写文件——写入由 Capability 完成（同一份写盘语义覆盖
+    /// “对话框选路径”与“调用方给 path”两条分支）。对话框的父窗口由宿主按
+    /// 发起调用的 surface 决定，Capability 不接触窗口标签。
+    async fn save_image_as_dialog(&self, default_name: &str) -> Result<Option<String>, SurfaceError>;
+
+    /// 0.31.0：把 PNG 按内容暂存到快捷面板右栏，返回暂存条目 id。
+    ///
+    /// 不依赖贴图窗口（区别于 pin 窗口发起的暂存命令）。无面板宿主的运行时
+    /// 返回 `Unavailable`。
+    async fn stage_panel_image(&self, _png: Vec<u8>) -> Result<u64, SurfaceError> {
+        Err(SurfaceError::Unavailable { detail: "Quick Panel requires the desktop host".into() })
+    }
 
     /// 隐藏主窗口（GUI starter Capability 打开新窗口前调用）。
     fn hide_main_window(&self, reason: &str);
@@ -468,8 +485,11 @@ pub enum SurfaceError {
 /// 图片编辑器从未接入；将来需要时按 ResourceRef 投影重新立项，不留双轨。
 #[derive(Debug, Clone)]
 pub enum EditorSourceRef {
-    /// 剪贴板图片字节。
+    /// 当前剪贴板里的图片字节（来源种类 `clipboard`）。
     ClipboardImage(Vec<u8>),
+    /// 已存储的图片字节（0.31.0：剪贴板历史 / 快捷面板等按句柄取到的图，
+    /// 来源种类 `history`——与历史图片入口同一套编辑器工具可见性）。
+    StoredImage(Vec<u8>),
 }
 
 // 0.23.1：内容编辑器请求类型收敛到 `crate::editor::OpenEditorRequest`
@@ -812,8 +832,11 @@ mod tests {
             async fn start_region_capture(&self, _: bool) -> Result<(), SurfaceError> {
                 Ok(())
             }
-            fn start_image_editor(&self, _: EditorSourceRef) -> Result<(), SurfaceError> {
-                Ok(())
+            fn start_image_editor(&self, _: EditorSourceRef) -> Result<bool, SurfaceError> {
+                Ok(true)
+            }
+            async fn save_image_as_dialog(&self, _: &str) -> Result<Option<String>, SurfaceError> {
+                Ok(None)
             }
             fn start_content_editor(&self, _: OpenEditorRequest) -> Result<(), SurfaceError> {
                 Ok(())

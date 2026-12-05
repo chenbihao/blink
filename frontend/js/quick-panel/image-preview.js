@@ -57,6 +57,9 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
         clearTimeout(opening);
         clearTimeout(closing);
         preview.hidden = true;
+        // Without an image on show the preview is no longer the menu's object.
+        delete preview.dataset.sidebarItem;
+        delete preview.dataset.sidebarRevision;
         clearFrame();
         if (restoreFocus && id != null) focus(`image:${id}`);
         return wasOpen;
@@ -120,6 +123,10 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
         }
         const token = current = {image, epoch: epoch(), locked, mode: "fit", loading: false};
         preview.hidden = false;
+        // The context menu reads the preview as the image it shows, the same
+        // identity and revision a card in the list carries.
+        preview.dataset.sidebarItem = `image:${image.id}`;
+        preview.dataset.sidebarRevision = image.version;
         clearFrame();
         label();
         if (locked) closeButton.focus({preventScroll: true});
@@ -129,6 +136,12 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
         } catch {
             if (current === token && epoch() === token.epoch && token.mode === "fit") frame.textContent = tr("imageUnreadable");
         }
+    }
+
+    /** Keep the image on show whatever the pointer does next: a menu opened on the preview outlives the hover. */
+    function lock() {
+        clearTimeout(closing);
+        if (current) current.locked = true;
     }
 
     function enter(image) {
@@ -150,7 +163,7 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
     closeButton.addEventListener("click", () => close(true));
 
     return {
-        enter, leave, open, close, thumbnail, label,
+        enter, leave, open, close, thumbnail, label, lock,
         reconcile(images) {
             if (current && !images.some(image => imageKey(image) === imageKey(current.image))) close(false);
         },

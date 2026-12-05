@@ -51,14 +51,16 @@ impl std::fmt::Display for ResourceRef {
 /// - `TranscribeAudio` — `transcribe_audio` Capability / VAD 调试回放分析 /
 ///   CLI `blink transcribe`
 /// - `PreviewAudio` — `read_audio_for_playback`（设置页回放）
-/// - `DecodeImage` — `write_clipboard` 图片模式 / `analyze_image_palette`（0.23.12）
+/// - `DecodeImage` — `write_clipboard` 图片模式 / `analyze_image_palette`（0.23.12）；
+///   `edit_clipboard_image`（image_ref）/ `save_image_as` / `stage_quick_panel_image`
+///   （0.31.0 内容动作集：拿到原图字节的出口，不另设变体）
 /// - `OcrImage` — `ocr_image`（0.23.12）
 /// - `PinImage` — `pin_image`（0.23.12）
 /// - `AttachmentText` — 聊天文本附件注入 + `read_attachment_text` 续读（0.27.9）
 /// - `VisionImage` — 聊天图片附件（Vision 输入，0.27.10）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceUse {
-    /// 解码图片（写剪贴板 / 配色分析）。
+    /// 取原图字节（写剪贴板 / 配色分析 / 编辑 / 另存 / 暂存）。
     DecodeImage,
     /// OCR 文字识别。
     OcrImage,

@@ -632,7 +632,9 @@ pub fn report_clipboard_item_action(
 /// 0.16.4：将剪贴板图片写回系统剪贴板。
 ///
 /// 前端图片 item 的 action.runId = "copy_clipboard_image" 时调此命令。
-/// 从 cache 库 clipboard_images 表加载完整 PNG，通过 `write_png_to_clipboard` 写回。
+/// 从 cache 库 clipboard_images 表加载完整 PNG 写回。0.31.0：并入“保存到剪贴板”
+/// 的统一语义 [`write_png_repost_or_new`]——按内容指纹分流，在库顶置原条目
+/// （保留真实来源）、不在库才入库，与内容动作、面板“复制”同一套。
 #[tauri::command]
 pub async fn copy_clipboard_image(app: tauri::AppHandle, image_id: String) -> Result<(), String> {
     let pools = app.state::<crate::infra::data::DbPools>();
@@ -642,17 +644,11 @@ pub async fn copy_clipboard_image(app: tauri::AppHandle, image_id: String) -> Re
 
     tracing::debug!(id = %image_id, bytes = png_data.len(), "copy_clipboard_image: 开始写入");
 
-    let bytes_len = png_data.len();
-    crate::domain::clipboard::write_png(png_data, ClipboardWriteSource::HistoryRepost)
+    crate::domain::clipboard::write_png_repost_or_new(&pools.cache, png_data)
         .await
         .map_err(|e| e.to_string())?;
 
-    // HistoryRepost 跳过监听器重新采集以保留原始来源；成功后显式更新历史顺序。
-    let promoted = crate::infra::data::clipboard_images::promote_image(&pools.cache, &image_id)
-        .await
-        .map_err(|e| format!("图片已复制，但历史置顶失败: {e}"))?;
-
-    tracing::info!(id = %image_id, bytes = bytes_len, promoted, "剪贴板图片已写回系统剪贴板");
+    tracing::info!(id = %image_id, "剪贴板图片已写回系统剪贴板");
     Ok(())
 }
 

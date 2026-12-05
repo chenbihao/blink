@@ -465,6 +465,7 @@ fn source_rank(source: &FeatureSource) -> u8 {
 /// `humanize_capability_id` 兜底，新增能力时在此补一行即可。
 const CAPABILITY_TITLES: &[(&str, &str, &str)] = &[
     ("analyze_image_palette", "图片取色", "Analyze Image Palette"),
+    ("edit_clipboard_image", "编辑图片", "Edit Image"),
     ("get_settings", "读取设置", "Read Settings"),
     (
         "list_clipboard_images",
@@ -483,6 +484,7 @@ const CAPABILITY_TITLES: &[(&str, &str, &str)] = &[
     ),
     ("read_sticky", "读取便签", "Read Sticky Note"),
     ("read_text_file", "读取文本文件", "Read Text File"),
+    ("save_image_as", "图片另存为", "Save Image As"),
     ("screenshot", "截图", "Screenshot"),
     ("search_apps", "搜索应用", "Search Apps"),
     ("open_system_entry", "打开系统入口", "Open System Entry"),
@@ -497,6 +499,11 @@ const CAPABILITY_TITLES: &[(&str, &str, &str)] = &[
         "set_sticky_visibility",
         "设置便签可见性",
         "Set Sticky Visibility",
+    ),
+    (
+        "stage_quick_panel_image",
+        "暂存到快捷面板",
+        "Stage to Quick Panel",
     ),
     ("trash_sticky", "回收便签", "Trash Sticky Note"),
     ("transcribe_audio", "音频转文字", "Transcribe Audio"),

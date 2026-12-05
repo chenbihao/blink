@@ -512,44 +512,83 @@ pub fn image_editor_cancel(app: tauri::AppHandle) {
 /// IPC 错误类型别名（0.20.7：哨兵字符串 → 结构化 CommandError）。
 type MediaError = crate::app::command_error::CommandError;
 
-/// 0.20.4：检查单会话约束——已有活跃编辑会话时激活现有窗口并返回结构化错误。
+/// 0.31.0：打开图片编辑器的错误分类。`open_image_editor_from_*` command 与
+/// `SurfacePort::start_image_editor`（Capability 路径）共用同一份单会话约束与
+/// 建会话时序，各自投影成自己的错误协议——不存在绕过“已有会话则激活”的入口。
+pub(crate) enum OpenImageEditorError {
+    /// 已有活跃会话：现有窗口已激活，未新建会话。
+    AlreadyActive,
+    /// 恢复录制覆盖层失败的原始错误。
+    Overlay(String),
+    /// 正在录制：已返回录制控制栏。
+    Recording,
+    /// 建立会话失败（载荷 / 尺寸 / 解码）。
+    Begin(String),
+    /// 显示编辑窗口失败（会话已回滚）。
+    Show(String),
+}
+
+impl OpenImageEditorError {
+    /// IPC 出口投影——错误码、文案与 0.20.4 起保持一致。
+    pub(crate) fn into_command_error(self) -> MediaError {
+        match self {
+            Self::AlreadyActive => MediaError::with_detail(
+                "invalid_state",
+                "图片编辑会话已活跃，已激活现有窗口",
+                false,
+                serde_json::json!({ "reason": "already_active" }),
+            ),
+            Self::Overlay(detail) => MediaError::new("recording_overlay", detail, true),
+            Self::Recording => {
+                MediaError::new("recording_overlay", "当前正在录制，已返回录制控制栏", true)
+            }
+            Self::Begin(detail) => {
+                MediaError::new("internal_error", format!("建立编辑会话失败: {detail}"), false)
+            }
+            Self::Show(detail) => {
+                MediaError::new("internal_error", format!("显示编辑窗口失败: {detail}"), false)
+            }
+        }
+    }
+}
+
+/// 0.20.4：检查单会话约束——已有活跃编辑会话时激活现有窗口，不新建。
 ///
-/// 三个 `open_image_editor_from_*` 入口共用的前置检查。返回 `Err` 表示应
-/// 提前返回（已活跃，code=invalid_state + reason=already_active），`Ok(())`
-/// 表示可以继续建立新会话。
-fn check_already_active(app: &tauri::AppHandle, log_ctx: &str) -> Result<(), MediaError> {
+/// `open_image_editor_from_*` 入口与 Capability 路径共用的前置检查。
+/// `Err(AlreadyActive)` 表示应提前返回（已激活现有窗口），`Ok(())` 表示可以
+/// 继续建立新会话。
+pub(crate) fn check_already_active(
+    app: &tauri::AppHandle,
+    log_ctx: &str,
+) -> Result<(), OpenImageEditorError> {
     if crate::infra::platform::image_editor::is_active() {
         if let Some(win) = app.get_webview_window("chord-screenshot") {
             let _ = win.set_focus();
         }
         tracing::info!(log_ctx, "编辑会话已活跃，激活现有窗口");
-        return Err(MediaError::with_detail(
-            "invalid_state",
-            "图片编辑会话已活跃，已激活现有窗口",
-            false,
-            serde_json::json!({ "reason": "already_active" }),
-        ));
+        return Err(OpenImageEditorError::AlreadyActive);
     }
     Ok(())
 }
 
-/// 0.20.4：建立编辑会话并显示窗口——三个入口共用的后半段逻辑。
+/// 0.20.4：建立编辑会话并显示窗口——各入口共用的后半段逻辑。
 ///
 /// `begin_session` → `show_image_editor_window`；若 `show` 失败则回滚 `end_session`。
 /// `source_kind` 传递给前端 `window.__blinkEditorSource.kind`。
 /// 贴图来源携带原窗口与图片版本，供编辑完成后原位替换。
-fn begin_and_show(
+pub(crate) fn begin_and_show(
     app: &tauri::AppHandle,
     png_data: Vec<u8>,
     source_kind: &str,
     source_pin: Option<(&str, u64)>,
     log_ctx: &str,
-) -> Result<(), MediaError> {
+) -> Result<(), OpenImageEditorError> {
     let service = app.state::<std::sync::Arc<crate::app::gif_service::GifService>>();
     let _session = service.lock_overlay_session();
     if crate::app::gif_service::restore_active_overlay(app)
-        .map_err(|e| MediaError::new("recording_overlay", e, true))? {
-        return Err(MediaError::new("recording_overlay", "当前正在录制，已返回录制控制栏", true));
+        .map_err(OpenImageEditorError::Overlay)?
+    {
+        return Err(OpenImageEditorError::Recording);
     }
     let png_len = png_data.len();
     let meta = crate::infra::platform::image_editor::begin_session_with_pin(
@@ -558,7 +597,7 @@ fn begin_and_show(
     )
     .map_err(|e| {
         tracing::warn!(log_ctx, error = %e, "begin_session 失败");
-        MediaError::new("internal_error", format!("建立编辑会话失败: {e}"), false)
+        OpenImageEditorError::Begin(e)
     })?;
 
     if let Err(error) = crate::infra::platform::window::show_image_editor_window(
@@ -569,51 +608,11 @@ fn begin_and_show(
     ) {
         crate::infra::platform::image_editor::end_session();
         tracing::error!(log_ctx, error = %error, "显示编辑窗口失败");
-        return Err(MediaError::new(
-            "internal_error",
-            format!("显示编辑窗口失败: {error}"),
-            false,
-        ));
+        return Err(OpenImageEditorError::Show(error));
     }
 
     tracing::info!(log_ctx, png_bytes = png_len, "图片编辑器已打开");
     Ok(())
-}
-
-/// 0.20.4：从当前系统剪贴板图片打开编辑器。
-///
-/// 读取当前剪贴板 PNG → `begin_session` → `show_image_editor_window`。
-/// 剪贴板无图片时返回结构化错误。
-#[tauri::command]
-pub async fn open_image_editor_from_clipboard(app: tauri::AppHandle) -> Result<(), MediaError> {
-    use crate::domain::clipboard::{ClipboardContent, read_current};
-
-    check_already_active(&app, "open_image_editor_from_clipboard")?;
-
-    let content = read_current()
-        .await
-        .map_err(|e| MediaError::new("internal_error", format!("读取剪贴板失败: {e}"), false))?;
-
-    let png_data = match content {
-        ClipboardContent::ImagePng(data) => data,
-        ClipboardContent::Text(_) => {
-            tracing::info!("open_image_editor_from_clipboard: 剪贴板无图片");
-            return Err(MediaError::with_detail(
-                "invalid_state",
-                "剪贴板中没有图片",
-                false,
-                serde_json::json!({ "reason": "clipboard_no_image" }),
-            ));
-        }
-    };
-
-    begin_and_show(
-        &app,
-        png_data,
-        "clipboard",
-        None,
-        "open_image_editor_from_clipboard",
-    )
 }
 
 /// 0.20.4：从剪贴板历史图片打开编辑器。
@@ -627,7 +626,8 @@ pub async fn open_image_editor_from_history(
 ) -> Result<(), MediaError> {
     use crate::domain::clipboard::load_history_png;
 
-    check_already_active(&app, "open_image_editor_from_history")?;
+    check_already_active(&app, "open_image_editor_from_history")
+        .map_err(OpenImageEditorError::into_command_error)?;
 
     let pools = app.state::<crate::infra::data::DbPools>();
     let png_data = load_history_png(&pools.cache, &image_id)
@@ -649,6 +649,7 @@ pub async fn open_image_editor_from_history(
         None,
         "open_image_editor_from_history",
     )
+    .map_err(OpenImageEditorError::into_command_error)
 }
 
 /// 0.20.4：从仍显示的 pin 窗口打开编辑器。
@@ -663,7 +664,8 @@ pub async fn open_image_editor_from_pin(
 ) -> Result<(), MediaError> {
     use crate::infra::platform::window::{PinImage, get_pin_snapshot};
 
-    check_already_active(&app, "open_image_editor_from_pin")?;
+    check_already_active(&app, "open_image_editor_from_pin")
+        .map_err(OpenImageEditorError::into_command_error)?;
 
     // 从 pin registry 获取图片
     let pin = get_pin_snapshot(&window_label).ok_or_else(|| {
@@ -714,6 +716,7 @@ pub async fn open_image_editor_from_pin(
         Some((&window_label, pin.version)),
         "open_image_editor_from_pin",
     )
+    .map_err(OpenImageEditorError::into_command_error)
 }
 
 fn save_editor_png(

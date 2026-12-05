@@ -13,9 +13,10 @@ import {
     invoke,
     listChordActions,
     openContainingFolder,
+    openContentEditor,
     openImageEditorFromHistory,
     openLnkTarget,
-    getClipboardText, pinClipboardImage, signClipboardHistoryImage,
+    getClipboardText, pinClipboardImage,
     resetItemHistory,
     runBuiltinAction,
     saveClipboardFileAsImage,
@@ -26,7 +27,11 @@ import {
     showStickyWindow,
     triggerChord,
     pinClipboardEntries,
+    getContentActions,
 } from "../shared/api.js";
+import {
+    clipboardContent, contentFailedLabel, contentLoadingLabel, contentMenuRows, runContentActionOn,
+} from "../shared/content-menu.js";
 import {retrigger} from "./search.js";
 import * as ghost from "./ghost.js";
 import {getLang, t} from "../i18n/index.js";
@@ -167,24 +172,6 @@ const menuOwner = Date.now().toString(36) + '-' + Math.random().toString(36).sli
 /** Chord 动作缓存（shown 时预拉取，右键时同步读）。只含 semantic=tap 的动作。 */
 let cachedChordActions = [];
 
-/**
- * 「问 AI」提示入口门禁缓存（0.28.9）：ai.enabled=false 时隐藏图片右键
- * 「问 AI（图片）」——与 chord chat 动作后端门禁同语义（search.rs ai_enabled
- * 过滤）。主窗常驻：shown 时预读 + ai_config 保存后刷新，右键构建菜单时
- * 同步读；读取失败保持显示（门禁失败不吞入口）。
- */
-let aiHintsEnabled = true;
-
-/** 拉取 ai.enabled 门禁并缓存（失败保持当前值）。 */
-async function refreshAiHintsEnabled() {
-    try {
-        const cfg = await invoke("get_config_section", {key: "app.ai"});
-        aiHintsEnabled = cfg?.enabled !== false;
-    } catch {
-        // 保持现状：读失败不改变入口可见性
-    }
-}
-
 /** 绑定全局右键事件（main.js 装配时调用一次）。 */
 export function init() {
     // 左键点击任何地方 → 关闭菜单
@@ -228,15 +215,15 @@ export function init() {
         currentMenuId = menuOwner + ":" + (++menuSerial);
         currentGeneration = null;
 
-        // 0.26.10：单项文本/文件条目先冻结智能操作会话，菜单顶部插入不可点击的
-        // 「正在识别操作」；结果回流按 menuId/条目身份/锚点连接校验后更新同一菜单。
-        const smartSession = smartSessionFor(li, previewError, preview);
-        if (smartSession) {
-            smartSession.menuId = currentMenuId;
+        // 0.26.10：单项文本/文件/图片条目先冻结派生会话，菜单顶部插入不可点击的
+        // 加载占位；结果回流按 menuId/条目身份/锚点连接校验后更新同一菜单。
+        const session = derivedSessionFor(li, previewError, preview);
+        if (session) {
+            session.menuId = currentMenuId;
             currentGeneration = 0;
-            smartSession.baseItems = items.map(item => ({...item,
+            session.baseItems = items.map(item => ({...item,
                 run: preview && item.run ? () => { if (preview.isCurrent()) return item.run(); } : item.run}));
-            items = [smartLoadingItem(), {separator: true}, ...items];
+            items = [derivedLoadingItem(session.content), {separator: true}, ...items];
         }
 
         items = items.map(item => ({...item, menuId: currentMenuId, generation: currentGeneration,
@@ -244,13 +231,13 @@ export function init() {
         currentItems = items;
         if (preview) releasePreview = holdClipboardPreview(preview);
 
-        if (smartSession) {
-            // 快速 DB 派生只展示最终内容；慢查询最多等一小帧预算，基础操作随后可用。
+        if (session) {
+            // 快速派生只展示最终内容；慢查询最多等一小帧预算，基础操作随后可用。
             initialMenuTimer = setTimeout(() => {
                 initialMenuTimer = undefined;
-                if (isSmartSessionCurrent(smartSession)) showItemsPopup(currentItems);
+                if (isDerivedSessionCurrent(session)) showItemsPopup(currentItems);
             }, SMART_FIRST_PAINT_DELAY);
-            updateSmartActions(smartSession);
+            updateDerivedActions(session);
         } else {
             showItemsPopup(items);
         }
@@ -288,13 +275,6 @@ export function init() {
 
         // 主窗 shown 时预拉取 chord 动作，右键时同步读缓存（无延迟）
         listen(EVENTS.SHOWN, refreshChordActions);
-        // 「问 AI」门禁同策略预取；ai_config 保存后即时刷新（设置页改开关 →
-        // 主窗菜单同步）。注意 payload.key 是保存命令键 "ai_config"，
-        // 不是读取分片用的 "app.ai"
-        listen(EVENTS.SHOWN, refreshAiHintsEnabled);
-        listen(EVENTS.CONFIG_CHANGED, (event) => {
-            if (event.payload?.key === "ai_config") void refreshAiHintsEnabled();
-        });
         listen(EVENTS.HIDDEN, () => { ++pinFeedbackGeneration; close(); });
         listen(EVENTS.QUICK_PANEL_OPEN_FAILED, () => showActionError("quick_panel", t("menu.quickPanelFailed")), target);
     });
@@ -354,74 +334,58 @@ function showItemsPopup(items) {
     showPopupWindow(estimatedWidth, estimatedHeight, items);
 }
 
-// ── 0.26.10 右键智能操作（打开类条目派生）─────────────────────────────
+// ── 0.26.10 右键智能操作（打开类条目派生）；0.31.0 图片条目取内容动作目录 ──
 
 /** 智能组目标摘要截断（与 SuggestionBar OPEN_TARGET_PREVIEW_MAX 对齐）。 */
 const SMART_TARGET_PREVIEW = 40;
+/** 识别文本在轻提示里的单行预览长度。 */
+const CONTENT_PREVIEW = 60;
 
 /**
- * 多选接管/错误项/非剪贴板模式不注入智能组；只有单项文本/文件条目参与打开类派生。
- * 预览右键按所属单项处理（不改变已有选择集），不受列表多选影响；
+ * 异步派生会话：文本/文件条目派生智能操作（0.26.10），图片条目取内容动作目录
+ * （0.31.0）。两者共用同一套回流校验与原地更新。
+ * 多选接管/错误项不注入派生组；智能操作只在剪贴板模式，内容动作目录在剪贴板
+ * 模式内外都提供。预览右键按所属单项处理（不改变已有选择集），不受列表多选影响；
  * 列表右键在多选时由批量菜单接管。
  */
-function smartSessionFor(li, previewError, preview) {
+function derivedSessionFor(li, previewError, preview) {
     if (previewError || li?.dataset.isError === "true") return null;
-    if (!clipboardMode.isActive()) return null;
-    if (!preview && clipboardMode.getSelectionSnapshot().refs.length > 1) return null;
     const ref = refFromLi(li);
-    if (!ref || (ref.kind !== "text" && ref.kind !== "file")) return null;
+    if (!ref) return null;
+    const content = ref.kind === "image";
+    if (!content && (!clipboardMode.isActive() || (ref.kind !== "text" && ref.kind !== "file"))) return null;
+    if (!preview && clipboardMode.getSelectionSnapshot().refs.length > 1) return null;
     const snapshot = clipboardMode.getSelectionSnapshot();
-    return {li, ref, snapshot, preview};
+    return {li, ref, snapshot, preview, content, inClipboard: clipboardMode.isActive()};
 }
 
-function smartLoadingItem() {
-    return {label: t("menu.smart_loading"), disabled: true};
+function derivedLoadingItem(content) {
+    return {label: content ? contentLoadingLabel() : t("menu.smart_loading"), disabled: true};
 }
 
 /**
  * 异步派生回流：校验菜单会话 / 条目身份 / 锚点连接后更新同一 Popup。
  *
- * 空组移除 loading 分组；识别失败显示不可点击失败态；基础菜单始终可用，
- * 不能把基础操作推迟到识别完成。更新推进内容代次（menuGeneration），
+ * 空组移除 loading 分组；派生失败显示不可点击失败态；基础菜单始终可用，
+ * 不能把基础操作推迟到派生完成。更新推进内容代次（menuGeneration），
  * 旧内容上的点击由后端代次校验拒绝，前端 currentGeneration 同步比对。
  * 关闭/切换条目/过滤重排/删除/退出模式/主窗隐藏都会使 currentMenuId 变化，
  * 迟到结果不重开已关闭菜单。
  */
-async function updateSmartActions(session) {
-    const {menuId, ref, baseItems} = session;
-    let actions = null;
-    let failed = false;
+async function updateDerivedActions(session) {
+    const {menuId, ref, baseItems, content} = session;
+    let group;
     try {
-        actions = await invoke("get_clipboard_item_actions", {entry: ref});
+        // 图片取内容动作目录（标题 / 图标 / 分组由后端下发）；文本/文件派生打开类智能操作。
+        group = content
+            ? contentMenuItems(await getContentActions(clipboardContent(ref)), session)
+            : await smartMenuItems(ref, session);
     } catch {
-        failed = true;
+        group = [{label: content ? contentFailedLabel() : t("menu.smart_failed"), disabled: true}];
     }
-    if (!isSmartSessionCurrent(session)) return;
+    if (!isDerivedSessionCurrent(session)) return;
     clearTimeout(initialMenuTimer);
     initialMenuTimer = undefined;
-
-    let group;
-    if (failed) {
-        group = [{label: t("menu.smart_failed"), disabled: true}];
-    } else if (!Array.isArray(actions) || actions.length === 0) {
-        group = [];                                       // 空组：移除 loading 分组
-    } else {
-        group = actions.map(action => ({
-            label: t(`suggestionbar.${action.kind}_with`, {
-                text: truncateTarget(action.target || ""),
-            }),
-            run: () => {
-                // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
-                if (!isSmartSessionCurrent(session, false)) return;
-                runBuiltinAction(action.capabilityId, action.args)
-                    .then(() => reportSmartAction(action, "ok"))
-                    .catch(e => {
-                        showActionError("run_builtin_action", e);
-                        reportSmartAction(action, "error");
-                    });
-            },
-        }));
-    }
 
     menuGeneration += 1;
     currentGeneration = menuGeneration;
@@ -433,9 +397,92 @@ async function updateSmartActions(session) {
     showItemsPopup(items);
 }
 
-function isSmartSessionCurrent({menuId, li, ref, snapshot, preview}, checkMenu = true) {
+/** 智能操作组：按 Kind/目标摘要出项，执行复用 `run_builtin_action`（点击时 Registry 门禁重检）。 */
+async function smartMenuItems(ref, session) {
+    let actions;
+    try {
+        actions = await invoke("get_clipboard_item_actions", {entry: ref});
+    } catch {
+        return [{label: t("menu.smart_failed"), disabled: true}];
+    }
+    if (!Array.isArray(actions) || actions.length === 0) return [];   // 空组：移除 loading 分组
+    return actions.map(action => ({
+        label: t(`suggestionbar.${action.kind}_with`, {
+            text: truncateTarget(action.target || ""),
+        }),
+        run: () => {
+            // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
+            if (!isDerivedSessionCurrent(session, false)) return;
+            runBuiltinAction(action.capabilityId, action.args)
+                .then(() => reportSmartAction(action, "ok"))
+                .catch(e => {
+                    showActionError("run_builtin_action", e);
+                    reportSmartAction(action, "error");
+                });
+        },
+    }));
+}
+
+/**
+ * 内容动作组（图片）：目录行 → 主窗菜单项。主窗菜单保持纯文本不带图标；
+ * “保存到剪贴板”在剪贴板模式标注 Ctrl+C（与键盘行为同一语义）。
+ * 执行与结果承接走 shared/content-menu.js，这里只提供主窗的承接方式。
+ */
+function contentMenuItems(actions, session) {
+    const {ref, inClipboard} = session;
+    return contentMenuRows(actions).flatMap(row => {
+        if (row.separator) return [{separator: true}];
+        const {id, title} = row.action;
+        const saveToClipboard = id === "image.save_to_clipboard";
+        return [{
+            label: title,
+            ...(saveToClipboard && inClipboard ? {shortcut: "Ctrl+C"} : {}),
+            run: () => {
+                // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
+                if (!isDerivedSessionCurrent(session, false)) return;
+                runContentActionOn(clipboardContent(ref), id, {
+                    // 结果在别的窗口或桌面：主窗让位；执行期间选择已变则不隐藏后来的内容。
+                    handoff: () => { if (isDerivedSessionCurrent(session, false)) hideWindow(); },
+                    done: message => {
+                        if (message) showFeedback(message, {type: "success"});
+                        // 保存到剪贴板会把该图顶到最前；其余动作不改列表。
+                        if (saveToClipboard && inClipboard) clipboardMode.reloadList({force: true});
+                    },
+                    text: result => recognizedFeedback(result, inClipboard),
+                    failed: (error, fallback) => {
+                        if (fallback) showFeedback(fallback, {type: "error"});
+                        else showActionError(id, error);
+                    },
+                });
+            },
+        }];
+    });
+}
+
+/** 识别出的文本已进剪贴板：带单行预览的成功提示，附“编辑”入口（带来源打开编辑器）。 */
+function recognizedFeedback({message, text, hint, editSource, copied}, inClipboard) {
+    if (!copied) return showFeedback(message, {type: "info"});
+    // 识别文本作为新条目进入历史，刷新列表让它可见。
+    if (inClipboard) clipboardMode.reloadList({force: true});
+    const preview = String(text).replace(/\s+/g, " ").trim();
+    const shown = preview.length > CONTENT_PREVIEW ? preview.slice(0, CONTENT_PREVIEW) + "…" : preview;
+    const headline = hint ? `${message}（${hint}）` : message;
+    showFeedback(`${headline}：${shown}`, {
+        type: "success",
+        durationMs: 6000,
+        actions: editSource ? [{label: t("menu.edit"), run: () => editRecognized(text, editSource)}] : [],
+    });
+}
+
+function editRecognized(text, editSource) {
+    openContentEditor({body: text, source: editSource})
+        .then(hideWindow)
+        .catch((e) => showActionError("open_content_editor", e));
+}
+
+function isDerivedSessionCurrent({menuId, li, ref, snapshot, preview, inClipboard}, checkMenu = true) {
     if (checkMenu && menuId !== currentMenuId) return false;
-    if (!li.isConnected || !clipboardMode.isActive() || (preview && !preview.isCurrent())) return false;
+    if (!li.isConnected || clipboardMode.isActive() !== inClipboard || (preview && !preview.isCurrent())) return false;
     const current = refFromLi(li), selection = clipboardMode.getSelectionSnapshot();
     return !!current && refKey(current) === refKey(ref)
         && selection.epoch === snapshot.epoch && selection.revision === snapshot.revision;
@@ -679,14 +726,14 @@ function itemMenu(li, {selectedText = ""} = {}) {
     // 0.20.3：颜色项不再跳过 (a) 段——当做文本处理，默认 Copy 动作正常显示。
     // 0.25.27：编辑/钉便签标注快捷键（与剪贴板模式键盘行为一致，菜单即契约）
     for (const action of actions) {
+        // 0.31.0：图片的“保存到剪贴板”由内容动作目录提供（与条目复制同一语义），
+        // 回车/点击仍走条目动作；这里不重复出项。
+        if (clipboardRef?.kind === "image" && action.kind === "run" && action.runId === "copy_clipboard_image") continue;
         const copySelection = !!selectedText && clipboardRef?.kind === 'text' && action.kind === 'copy';
         const label = copySelection ? t('menu.copySelection')
             : action.hint ? t(action.hint) : (KIND_LABELS[action.kind]?.() ?? null);
         if (!label) continue; // 无标签的动作（如无 hint 的 run）跳过
-        const isClipboardCopy = inClipboard && (
-            (clipboardRef?.kind === 'text' && action.kind === 'copy')
-            || (clipboardRef?.kind === 'image' && action.kind === 'run' && action.runId === 'copy_clipboard_image')
-        );
+        const isClipboardCopy = inClipboard && clipboardRef?.kind === 'text' && action.kind === 'copy';
         const shortcut = copySelection || isClipboardCopy ? "Ctrl+C"
             : action.runId === "edit_text_item" ? "Alt+E"
             : action.runId === "pin_text_item" ? "Alt+S" : undefined;
@@ -725,52 +772,9 @@ function itemMenu(li, {selectedText = ""} = {}) {
         }
     }
 
-    // 图片操作使用显式类型引用；剪贴板模式复用批量管线及选择快照。
-    if (clipboardRef?.kind === "image") {
-        items.push({separator: true});
-        items.push({
-            label: t("menu.pin"),
-            run: () => {
-                if (inClipboard) clipboardMode.batchPin(task);
-                else pinClipboardImage(clipboardRef.id).then(closeAfterOpen).catch(e => showActionError('pin_clipboard_image', e));
-            },
-        });
-        // 0.27.10：历史图片右键「问 AI」——签发本会话新 VisionImage 引用后经
-        // open_chat 草稿事务预填（不自动发送，不延长截图 SESSION，§8.5）；
-        // 0.28.9：ai.enabled=false 时隐藏（提示性入口门禁，与 chord chat 动作一致）
-        if (aiHintsEnabled) {
-            items.push({
-                label: t("menu.askAiImage"),
-                run: () => {
-                    signClipboardHistoryImage(clipboardRef.id).then((signed) => {
-                        if (!signed?.ref) return;
-                        return runBuiltinAction("open_chat", {
-                            prefill: "",
-                            attachments: [{kind: "image", ref: signed.ref, display: signed.display}],
-                        });
-                    }).catch((e) => showActionError("attachment_sign_clipboard_history_image", e));
-                },
-            });
-        }
-        // 0.20.4：历史图片右键"编辑"——直接进入图片编辑器，不先覆盖剪贴板
-        items.push({
-            label: t("menu.editImage"),
-            run: () => {
-                openImageEditorFromHistory(clipboardRef.id)
-                    .then(closeAfterOpen)
-                    .catch((e) => {
-                        const err = normalizeError(e);
-                        // 0.20.7：同时判断 code 与 detail.reason，未来新增其他 invalid_state 不会被误当作成功
-                        if (err.code === "invalid_state" && err.detail?.reason === "already_active") {
-                            // 后端已激活现有编辑器窗口，只需关闭主窗
-                            closeAfterOpen();
-                        } else {
-                            showActionError('open_image_editor_from_history', err);
-                        }
-                    });
-            },
-        });
-    }
+    // 0.31.0：图片的内容动作（编辑 / 识别 / 钉图 / 问 AI / 保存到剪贴板 / 另存为）
+    // 由后端目录下发，经派生会话异步插入菜单顶部（见 contentMenuItems）；
+    // 置顶与删除仍由下方的基础菜单提供。
 
     // 0.27.10：文本条目「发送到 AI 聊天」——正文预填（追加草稿语义，
     // 不自动发送；与图片「问 AI」共用 open_chat 草稿事务，§5.10.6）

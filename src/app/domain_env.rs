@@ -660,29 +660,68 @@ impl SurfacePort for TauriDomainEnv {
         Ok(())
     }
 
-    fn start_image_editor(&self, source: EditorSourceRef) -> Result<(), SurfaceError> {
-        let service = self.app.state::<std::sync::Arc<crate::app::gif_service::GifService>>();
-        let _session = service.lock_overlay_session();
-        if crate::app::gif_service::restore_active_overlay(&self.app)
-            .map_err(|detail| SurfaceError::CreateFailed { detail })? {
-            return Err(SurfaceError::Unavailable { detail: "当前正在录制，已返回录制控制栏".into() });
+    fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError> {
+        use crate::app::commands::{
+            OpenImageEditorError, begin_and_show, check_already_active,
+        };
+        const LOG_CTX: &str = "start_image_editor";
+        let (png_data, source_kind) = match source {
+            EditorSourceRef::ClipboardImage(png_data) => (png_data, "clipboard"),
+            EditorSourceRef::StoredImage(png_data) => (png_data, "history"),
+        };
+        // 与 command 入口走同一份单会话约束和建会话时序：已有会话则激活现有
+        // 窗口并如实返回“未新建”，不绕过约束、也不把它报成错误。
+        if let Err(OpenImageEditorError::AlreadyActive) = check_already_active(&self.app, LOG_CTX) {
+            return Ok(false);
         }
-        match source {
-            EditorSourceRef::ClipboardImage(png_data) => {
-                let meta = crate::infra::platform::image_editor::begin_session(png_data)
-                    .map_err(|e| SurfaceError::CreateFailed { detail: e })?;
-                crate::infra::platform::window::show_image_editor_window(
-                    &self.app,
-                    meta,
-                    "clipboard",
-                    None,
-                )
-                .map_err(|e| {
-                    crate::infra::platform::image_editor::end_session();
-                    SurfaceError::CreateFailed { detail: e }
-                })
+        match begin_and_show(&self.app, png_data, source_kind, None, LOG_CTX) {
+            Ok(()) => Ok(true),
+            Err(OpenImageEditorError::AlreadyActive) => Ok(false),
+            // 录制中属于“此刻不可用”，载荷 / 开窗失败才是创建失败。
+            Err(OpenImageEditorError::Recording) => Err(SurfaceError::Unavailable {
+                detail: "当前正在录制，已返回录制控制栏".into(),
+            }),
+            Err(OpenImageEditorError::Overlay(detail)) => Err(SurfaceError::Unavailable {
+                detail: format!("恢复录制控制栏失败: {detail}"),
+            }),
+            Err(OpenImageEditorError::Begin(detail) | OpenImageEditorError::Show(detail)) => {
+                Err(SurfaceError::CreateFailed { detail })
             }
         }
+    }
+
+    async fn save_image_as_dialog(&self, default_name: &str) -> Result<Option<String>, SurfaceError> {
+        use tauri_plugin_dialog::DialogExt;
+
+        // 父窗口取发起内容动作的窗口（对话框模态于它，焦点随之归还）；
+        // 不在内容动作上下文里的调用方没有父窗口。
+        let parent = crate::app::content_action::CALLER_WINDOW
+            .try_with(Clone::clone)
+            .ok()
+            .and_then(|label| self.app.get_webview_window(&label));
+        let app = self.app.clone();
+        let default_name = default_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut dialog = app
+                .dialog()
+                .file()
+                .add_filter("PNG 图片", &["png"])
+                .set_file_name(default_name);
+            if let Some(window) = parent {
+                dialog = dialog.set_parent(&window);
+            }
+            dialog.blocking_save_file().map(|path| path.to_string())
+        })
+        .await
+        .map_err(|e| SurfaceError::CreateFailed {
+            detail: format!("保存对话框任务失败: {e}"),
+        })
+    }
+
+    async fn stage_panel_image(&self, png: Vec<u8>) -> Result<u64, SurfaceError> {
+        crate::app::quick_panel::stage_image_by_content(&self.app, png)
+            .await
+            .map_err(|detail| SurfaceError::Unavailable { detail })
     }
 
     fn start_content_editor(&self, request: OpenEditorRequest) -> Result<(), SurfaceError> {
@@ -938,15 +977,36 @@ impl SurfacePort for TauriDomainEnv {
     }
 }
 
+/// 单测共用的最小运行时 fake（0.31.0 起供 content_action 等模块的测试复用）。
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    /// 最小运行时 fake env——不注入 CapabilityRegistry，
-    /// 验证 `cap_registry()` 返回 `None` 且不 panic。
-    struct FakeDomainEnv {
+    /// 最小运行时 fake env——不注入任何服务，可选挂一个 ResourceStore。
+    pub(crate) struct FakeDomainEnv {
         pools: DbPools,
+        store: Option<Arc<DefaultResourceStore>>,
+    }
+
+    impl FakeDomainEnv {
+        /// 四库共用一个内存连接池。
+        pub(crate) async fn in_memory(store: Option<Arc<DefaultResourceStore>>) -> Self {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("in-memory pool");
+            Self {
+                pools: DbPools {
+                    config: pool.clone(),
+                    history: pool.clone(),
+                    ai: pool.clone(),
+                    cache: pool,
+                },
+                store,
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -959,6 +1019,9 @@ mod tests {
         }
         fn search_service(&self) -> Option<&Arc<SearchService>> {
             None
+        }
+        fn resource_store(&self) -> Option<&Arc<DefaultResourceStore>> {
+            self.store.as_ref()
         }
         async fn list_managed_settings(
             &self,
@@ -1070,26 +1133,17 @@ mod tests {
             Ok(())
         }
     }
+}
 
-    async fn make_in_memory_pools() -> DbPools {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory pool");
-        DbPools {
-            config: pool.clone(),
-            history: pool.clone(),
-            ai: pool.clone(),
-            cache: pool,
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::test_support::FakeDomainEnv;
+    use super::*;
 
     /// 无 CapabilityRegistry 的最小运行时——所有 Option getter 返回 None，不 panic。
     #[tokio::test]
     async fn minimal_env_without_cap_registry() {
-        let pools = make_in_memory_pools().await;
-        let env = FakeDomainEnv { pools };
+        let env = FakeDomainEnv::in_memory(None).await;
         assert!(env.plugin_engine().is_none());
         assert!(env.search_service().is_none());
     }
@@ -1099,8 +1153,7 @@ mod tests {
     #[test]
     fn port_trait_object_coercion() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let pools = rt.block_on(make_in_memory_pools());
-        let env = FakeDomainEnv { pools };
+        let env = rt.block_on(FakeDomainEnv::in_memory(None));
         let _event_port: &dyn EventPort = &env;
         let _cap_env: &dyn CapabilityEnv = &env;
         // 若编译通过，说明 trait object 转换成功

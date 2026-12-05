@@ -159,6 +159,8 @@ const labels = {
     imageEmpty: ["在桌面钉图上右键，选择「暂存到快捷面板」。", "Right-click a desktop image and choose Stash in Quick Panel."],
     imageUnreadable: ["无法读取此图。", "Could not load this image."],
     previewImage: ["预览", "Preview"],
+    editRecognized: ["编辑", "Edit"],
+    actionFailed: ["操作未能完成", "Couldn't finish the action"],
     copyImage: ["复制图片", "Copy image"],
     imageCopied: ["已复制图片", "Image copied"],
     desktopVisible: ["仍在桌面", "On desktop"],

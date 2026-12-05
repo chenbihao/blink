@@ -206,6 +206,96 @@ pub async fn quick_panel_stage_image(
     result
 }
 
+// ── 0.31.0：内容动作集的宿主入口（按内容，不依赖贴图窗口）─────────────────
+
+/// 内容动作解析器读取右栏图片时的失败分类。
+pub(crate) enum PanelImageError {
+    /// 条目不存在（已移除，或同步后被替换）。
+    Missing,
+    /// 版本已变：动作不作用于新内容。
+    Changed,
+    Storage(String),
+}
+
+fn panel_image_error(error: SidebarError) -> PanelImageError {
+    match error {
+        SidebarError::Missing => PanelImageError::Missing,
+        SidebarError::Conflict => PanelImageError::Changed,
+        other => PanelImageError::Storage(store_error(other)),
+    }
+}
+
+/// 读取右栏图片的原始 PNG——按版本复核，供内容动作解析器签发引用。
+pub(crate) async fn panel_image_png(
+    app: &AppHandle,
+    id: u64,
+    version: u64,
+) -> Result<Vec<u8>, PanelImageError> {
+    let state = panel(app);
+    tauri::async_runtime::spawn_blocking(move || {
+        state
+            .sidebar
+            .image_bytes(id, version, false)
+            .map_err(panel_image_error)
+    })
+    .await
+    .map_err(|error| PanelImageError::Storage(error.to_string()))?
+    .map(|(_, png)| png)
+}
+
+/// 按内容暂存——内容动作 `stage_quick_panel_image` 的宿主实现。
+///
+/// 与贴图暂存命令不同：没有原贴图可关闭，也不弹暂存回执（调用方按内容动作的
+/// 结果策略给轻提示）。落点取光标所在显示器的工作区中心，按原始尺寸还原。
+pub(crate) async fn stage_image_by_content(app: &AppHandle, png: Vec<u8>) -> Result<u64, String> {
+    let state = panel(app);
+    let _gate = state.image_shelf.gate.lock().await;
+    let save_state = state.clone();
+    let saved = blocking(move || {
+        let (dimensions, thumbnail) = make_thumbnail(&png)?;
+        save_state
+            .sidebar
+            .save_image(
+                None,
+                content_placement(dimensions),
+                dimensions,
+                &png,
+                &thumbnail,
+            )
+            .map_err(store_error)
+    })
+    .await?;
+    let id = saved.id;
+    sidebar_changed(app);
+    tracing::debug!(id, version = saved.version, "quick panel image staged by content");
+    Ok(id)
+}
+
+/// 内容暂存的落点：光标所在显示器工作区中心，原始尺寸（zoom = 1）。
+fn content_placement(dimensions: (u32, u32)) -> ImagePlacement {
+    let fallback = ImagePlacement {
+        x: 0,
+        y: 0,
+        width_dip: f64::from(dimensions.0),
+    };
+    match window::resolve_target_monitor(window::TargetMonitorPolicy::CursorFirst, None) {
+        Ok(monitor) => {
+            let (x, y) = monitor
+                .work_area
+                .center_origin(dimensions.0 as i32, dimensions.1 as i32);
+            ImagePlacement {
+                x,
+                y,
+                width_dip: f64::from(dimensions.0) / monitor.scale_factor(),
+            }
+        }
+        Err(error) => {
+            tracing::debug!(%error, "content staging: 显示器解析失败，落点回退 (0, 0)");
+            fallback
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn quick_panel_image(
     window: WebviewWindow,

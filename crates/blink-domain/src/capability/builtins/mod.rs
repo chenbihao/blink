@@ -59,12 +59,14 @@ pub mod read_text_file;
 pub mod reveal_in_explorer;
 mod quick_panel;
 pub mod save_clipboard_file_as_image;
+pub mod save_image_as; // 0.31.0：内容动作“另存为…”
 pub mod screenshot;
 pub mod search_apps;
 pub mod search_clipboard_history;
 pub mod search_files;
 pub mod set_sticky_geometry;
 pub mod set_sticky_visibility;
+pub mod stage_quick_panel_image; // 0.31.0：内容动作“暂存到快捷面板”
 pub mod start_content_editor;
 pub mod start_region_capture;
 pub mod sticky_common;
@@ -188,6 +190,14 @@ mod tests {
             "copy_clipboard_file_paths",
             "save_clipboard_file_as_image",
         ] {
+            assert!(registry.get(id).is_some(), "{id} 应通过 inventory 注册");
+        }
+    }
+
+    #[test]
+    fn phase_0_31_0_content_action_capabilities_are_in_inventory() {
+        let registry = crate::capability::CapabilityRegistry::new();
+        for id in ["save_image_as", "stage_quick_panel_image"] {
             assert!(registry.get(id).is_some(), "{id} 应通过 inventory 注册");
         }
     }

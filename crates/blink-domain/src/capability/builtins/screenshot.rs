@@ -1045,7 +1045,13 @@ mod tests {
         fn start_image_editor(
             &self,
             _: crate::capability::EditorSourceRef,
-        ) -> Result<(), crate::capability::SurfaceError> {
+        ) -> Result<bool, crate::capability::SurfaceError> {
+            unreachable!()
+        }
+        async fn save_image_as_dialog(
+            &self,
+            _: &str,
+        ) -> Result<Option<String>, crate::capability::SurfaceError> {
             unreachable!()
         }
         fn start_content_editor(

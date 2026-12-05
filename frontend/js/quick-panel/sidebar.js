@@ -1,15 +1,21 @@
 import {
-    actOnQuickPanelImage, editQuickPanelSidebar, getQuickPanelNoteCandidates,
-    getQuickPanelSidebar, openContentEditor,
+    actOnQuickPanelImage, editQuickPanelSidebar, getContentActions, getQuickPanelNoteCandidates,
+    getQuickPanelSidebar, hideQuickPanel, openContentEditor,
 } from "../shared/api.js";
-import {listen, normalizeError} from "../shared/tauri.js";
+import {commandErrorText, listen, normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
 import {getLang} from "../i18n/index.js";
 import {STICKY_COLORS} from "../sticky/palette.js";
+import {
+    contentFailedLabel, contentLoadingLabel, contentMenuRows, panelImageContent, runContentActionOn,
+} from "../shared/content-menu.js";
 import {button, byId, feedback, narrow as windowIsNarrow} from "./view.js";
 import {chooseSidebarNote, confirmPanelAction, error as dialogError, isOpen} from "./dialogs.js";
 import {createImagePreview, imageTitle} from "./image-preview.js";
 import {tr} from "./strings.js";
+
+/** Recognized text shown in the one-line notice; the rest is on the clipboard. */
+const RECOGNIZED_PREVIEW = 40;
 
 const aside = byId("sidebar");
 const list = byId("sidebar-scroll");
@@ -220,6 +226,12 @@ export function createSidebar({epoch}) {
         }
     }
 
+    /** A failure goes where the user is looking: the dialog if one is open, else a notice. */
+    function complain(text) {
+        if (isOpen()) dialogError(text);
+        else feedback(text, [], true);
+    }
+
     function report(error, fallback) {
         const code = normalizeError(error);
         if (code.message === "old_session") return;
@@ -231,8 +243,51 @@ export function createSidebar({epoch}) {
             sidebar_conflict: "sidebarChanged", sidebar_missing: "sidebarChanged",
             note_hide_failed: "noteHideFailed", note_save_failed: "noteSaveFailed", note_hide_pending: "noteHideFailed",
         }[code.message] ?? fallback;
-        if (isOpen()) dialogError(tr(key));
-        else feedback(tr(key), [], true);
+        complain(tr(key));
+    }
+
+    /**
+     * A content action that did not run to a result. The image being gone or
+     * replaced has the panel's own wording; otherwise the backend says why.
+     */
+    function contentFailure(error, fallback) {
+        const code = normalizeError(error);
+        if (code.message === "old_session") return;
+        const changed = code.detail?.reason === "content_missing" || code.detail?.reason === "content_changed";
+        complain(changed ? tr("sidebarChanged") : fallback ?? commandErrorText(error, tr("actionFailed")));
+    }
+
+    /** Recognized text is on the clipboard: say so with a one-line preview and a way into the editor. */
+    function recognized({message, text, hint, editSource, copied}) {
+        if (!copied) return feedback(message);
+        const preview = String(text).replace(/\s+/g, " ").trim();
+        const shown = preview.length > RECOGNIZED_PREVIEW ? preview.slice(0, RECOGNIZED_PREVIEW) + "…" : preview;
+        const edit = editSource
+            ? [[tr("editRecognized"), () => void openContentEditor({body: text, source: editSource})
+                .catch(error => report(error, "openFailed"))]]
+            : [];
+        feedback(`${hint ? `${message}（${hint}）` : message}：${shown}`, edit);
+    }
+
+    /** The catalog's rows for a stashed image, each run as a content action on the panel's behalf. */
+    async function contentItems(image) {
+        let actions;
+        try {
+            actions = await getContentActions(panelImageContent(image));
+        } catch {
+            return [{label: contentFailedLabel(), disabled: true}];
+        }
+        return contentMenuRows(actions).flatMap(row => {
+            if (row.separator) return [{separator: true}];
+            const {id, title, icon} = row.action;
+            return [{label: title, icon, run: () => runContentActionOn(panelImageContent(image), id, {
+                // The editor or the chat window takes over from here: the panel steps aside.
+                handoff: () => void hideQuickPanel(epoch()).catch(error => console.warn("quick panel handoff:", error)),
+                done: message => { if (message) feedback(message); },
+                text: recognized,
+                failed: contentFailure,
+            })}];
+        });
     }
 
     async function perform(key, run, fallback, success = "") {
@@ -301,20 +356,32 @@ export function createSidebar({epoch}) {
         }
     }
 
-    function menuItems(key) {
-        const item = (label, run, danger = false) => ({label: tr(label), run, danger});
+    /**
+     * The menu for a card in the list or for the preview: what the panel does
+     * with the item itself, then what can be done with its content, then the
+     * one that takes it out of the panel.
+     */
+    function menuItems(key, {preview: inside = false} = {}) {
+        const item = (label, run, options) => ({label: tr(label), run, ...options});
         if (!data || !key) return [];
         if (tab === "images") {
             const image = data.images.find(image => `image:${image.id}` === key);
             if (!image) return [];
+            const visible = data.visible_images.includes(image.id);
+            // The menu window takes the pointer off the preview: what it shows has to stay until the menu is done.
+            if (inside) preview.lock();
             return [
-                item("previewImage", () => preview.open(image, true)),
-                item("copyImage", () => imageAction(image, "copy")),
-                item(data.visible_images.includes(image.id) ? "focusDesktopImage" : "showDesktopImage", () => imageAction(image, "restore")),
+                // The preview is already on screen when its own menu is asked for.
+                ...(inside ? [] : [item("previewImage", () => preview.open(image, true), {icon: "eye"})]),
+                item(visible ? "focusDesktopImage" : "showDesktopImage", () => imageAction(image, "restore"), {icon: "pin"}),
+                {separator: true},
+                // What can be done with the image is the backend's to say (phase 0.31).
+                {label: contentLoadingLabel(), disabled: true, pending: contentItems(image)},
+                {separator: true},
                 ...(!data.blocked ? [item("removeImage", () => {
                     preview.close(false);
                     confirmPanelAction(tr("removeImage"), tr("removeImageDetail"), tr("removeImage"), () => imageAction(image, "remove"));
-                }, true)] : []),
+                }, {danger: true, icon: "trash-2"})] : []),
             ];
         }
         const note = data.notes.find(note => `note:${note.id}` === key);
@@ -328,7 +395,7 @@ export function createSidebar({epoch}) {
         }
         if (!data.blocked) {
             const revision = data.revision;
-            items.push(item("unfixNote", () => edit({kind: "unfix_note", id: note.id, revision}, key), true));
+            items.push(item("unfixNote", () => edit({kind: "unfix_note", id: note.id, revision}, key), {danger: true}));
         }
         return items;
     }
