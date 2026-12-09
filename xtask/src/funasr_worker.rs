@@ -186,32 +186,42 @@ fn find_vs_install() -> Option<PathBuf> {
     .join("Installer")
     .join("vswhere.exe");
     if vswhere.exists() {
-        if let Ok(out) = Command::new(&vswhere)
-            .args([
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(PathBuf::from(path));
+        // 先查稳定版，再查预览版（Insiders 同样带完整 VC 工具链；默认查询排除预览版实例）
+        for extra_args in [&[] as &[&str], &["-prerelease"]] {
+            if let Ok(out) = Command::new(&vswhere)
+                .args(["-latest", "-products", "*"])
+                .args(extra_args)
+                .args([
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !path.is_empty() {
+                        return Some(PathBuf::from(path));
+                    }
                 }
             }
         }
     }
-    // 回退：常见固定路径
+    // 回退：常见固定路径（2022 系列根目录为 \2022\<版>，2026 起为 \18\<版>）
     for base in [
         "C:\\Program Files\\Microsoft Visual Studio\\2022",
         "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022",
+        "C:\\Program Files\\Microsoft Visual Studio\\18",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\18",
     ] {
-        for edition in ["BuildTools", "Community", "Professional", "Enterprise"] {
+        for edition in [
+            "BuildTools",
+            "Community",
+            "Professional",
+            "Enterprise",
+            "Insiders",
+        ] {
             let p = PathBuf::from(base).join(edition);
             if p.join("VC")
                 .join("Auxiliary")
@@ -426,7 +436,7 @@ pub fn build_workers() {
         .filter(|p| p.exists());
     if vcvars.is_none() {
         panic!(
-            "找不到 vcvars64.bat——请安装 Visual Studio 2022 BuildTools（含 C++ 桌面开发工作负载）"
+            "找不到 vcvars64.bat——请安装 Visual Studio BuildTools/Community（含“使用 C++ 的桌面开发”工作负载，2022 及以上版本均可）"
         );
     }
     let vcvars = vcvars.unwrap();
