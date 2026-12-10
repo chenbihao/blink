@@ -1,0 +1,458 @@
+//! 句柄解析（0.31.0 图片；0.31.1 文本与文件）：内容句柄 → 内容种类与取料材料。
+//!
+//! 只传身份不传字节。解析器按句柄从所属存储取料：剪贴板条目读四库，面板图片
+//! 读右栏，文件按路径读磁盘——与文件预览同一套受限路径防御、有界 I/O 通道与
+//! magic 白名单，不另开裸读文件的口子。列菜单只取判定种类所需的轻量内容
+//! （条目原文、路径、文件头）；图片字节在执行具体动作时才读取，签成只授予
+//! 该动作所需 `ResourceUse` 的 ResourceStore 引用，能力返回即撤销（问 AI 的
+//! 附件除外，见 [`prepare`]）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use blink_domain::clipboard::history::ClipboardEntryKind;
+use blink_domain::content_action::{
+    BoundContent, BoundFile, BoundImage, ContentActionDef, ContentInput, ContentKind,
+    ContentSource, FileType, HeaderSniff, TextForm, file_type_of, refine_file_type, text_form_of,
+};
+use blink_infra::data::DbPools;
+use blink_infra::data::clipboard_files::{self as clipboard_files, FilePreviewError, ImageHeader};
+
+use crate::app::command_error::CommandError;
+use crate::domain::resource::{DefaultResourceStore, ResourceGrantSpec, ResourceRef, ReusePolicy};
+
+/// “问 AI”附件引用的临时 owner——与 `attachments.rs` 的预填草稿同一 owner，
+/// 由对话窗 `adopt_chat_attachments` 转移到会话名下。
+const CHAT_PREFILL_OWNER: &str = "chat_prefill";
+/// 其余内容动作引用的 owner（能力返回即撤销，正常情况下不残留）。
+const TRANSIENT_OWNER: &str = "content_action";
+/// 附件引用 TTL：对齐 `attachments.rs`（一轮对话 + 重试窗口）。
+const CHAT_ATTACHMENT_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// 句柄解析失败（结构化：前端按 code / reason 区分“内容没了”“内容变了”
+/// “文件读不了”）。
+#[derive(Debug)]
+pub(crate) enum ResolveError {
+    /// 尚未接入解析器的来源（贴图；见 phase 0.31 §5.3）。
+    Unsupported,
+    /// 条目已被删除。
+    Missing,
+    /// 会话型来源（面板图片）版本已变：不作用于新内容。
+    Changed,
+    /// 内容所在存储读不出来（数据库 / 面板 `images/`）。
+    Storage(String),
+    /// 文件内容读取失败（受限路径、超限、解码失败等）。
+    File(FilePreviewError),
+}
+
+impl ResolveError {
+    pub(crate) fn into_command_error(self) -> CommandError {
+        match self {
+            Self::Unsupported => {
+                CommandError::new("invalid_args", "该内容来源暂不支持内容动作", false)
+            }
+            Self::Missing => CommandError::with_detail(
+                "not_found",
+                "内容不存在或已删除",
+                false,
+                serde_json::json!({ "reason": "content_missing" }),
+            ),
+            Self::Changed => CommandError::with_detail(
+                "conflict",
+                "内容已变化，未执行",
+                true,
+                serde_json::json!({ "reason": "content_changed" }),
+            ),
+            Self::Storage(detail) => {
+                CommandError::new("internal_error", format!("读取内容失败: {detail}"), true)
+            }
+            Self::File(error) => file_command_error(&error),
+        }
+    }
+}
+
+/// 文件读取失败的 IPC 投影：`reason` 与文件预览同一套稳定原因码（不含路径
+/// 原文），忙 / 超时标记可重试。
+fn file_command_error(error: &FilePreviewError) -> CommandError {
+    use FilePreviewError as E;
+    let structured = |message: String, retryable| {
+        CommandError::with_detail(
+            "invalid_state",
+            message,
+            retryable,
+            serde_json::json!({ "reason": error.reason() }),
+        )
+    };
+    match error {
+        E::Busy => structured("文件读取繁忙，请稍后再试".into(), true),
+        E::Timeout => structured("文件读取超时，请稍后再试".into(), true),
+        E::Denied(_) => structured(
+            format!("受限来源（{}），未读取文件内容", error.reason()),
+            false,
+        ),
+        E::NotImage => structured("不是受支持的图片文件（PNG、JPEG、WebP）".into(), false),
+        E::PreviewOnly => structured("动图仅支持预览，不能按静态图片处理".into(), false),
+        E::PixelBudget => structured("图片展开后超过 256MiB 处理上限".into(), false),
+        E::AnimationBudget => structured("动画帧数超过预览上限".into(), false),
+        E::TooLarge => structured("文件超过 32MiB 上限".into(), false),
+        // 按路径读取不会产出 `EntryMissing`（条目存在性由解析器先行判定）；
+        // 分支只为穷尽匹配。
+        E::EntryMissing => ResolveError::Missing.into_command_error(),
+        E::Decode(_) => structured("图片解码失败".into(), false),
+    }
+}
+
+/// 解析句柄所需的存储访问：四库 + 快捷面板右栏。命令传 Tauri 实现，单测传
+/// 内存库。
+#[async_trait::async_trait]
+pub(crate) trait ContentStore: Send + Sync {
+    fn pools(&self) -> &DbPools;
+
+    /// 嗅探文件头——与文件预览同一套受限路径防御、有界 I/O 通道与 magic 白名单。
+    async fn sniff(&self, path: &str) -> HeaderSniff {
+        sniff_path(path).await
+    }
+
+    /// 快捷面板右栏图片（会话型来源，按版本复核）。
+    async fn panel_png(&self, id: u64, version: u64) -> Result<Vec<u8>, ResolveError>;
+}
+
+/// 真实嗅探的结论归类：I/O 通道忙 / 等待超时是“此刻没读到”，归 `Unknown`
+/// 由调用方回退扩展名判定；其余失败（受限路径、文件已删、非图片）归
+/// `NotReadable`。
+pub(super) async fn sniff_path(path: &str) -> HeaderSniff {
+    match clipboard_files::sniff_image_header(path).await {
+        Ok(ImageHeader::Static) => HeaderSniff::Static,
+        Ok(ImageHeader::Animated) => HeaderSniff::Animated,
+        Err(FilePreviewError::Busy | FilePreviewError::Timeout) => HeaderSniff::Unknown,
+        Err(_) => HeaderSniff::NotReadable,
+    }
+}
+
+/// 已签发引用并完成绑参的待执行输入；析构时撤销不留给别处的引用。
+pub(crate) struct PreparedAction {
+    pub(crate) bound: BoundContent,
+    /// 能力返回后要撤销的引用；交给别的窗口接管的引用（问 AI）为 `None`。
+    revoke_after_run: Option<(Arc<DefaultResourceStore>, ResourceRef)>,
+}
+
+impl Drop for PreparedAction {
+    fn drop(&mut self) {
+        if let Some((store, reference)) = self.revoke_after_run.take() {
+            store.revoke(&reference);
+        }
+    }
+}
+
+/// 解析结果：种类、菜单摘要与执行时取料的材料——由解析器一次产出、保持
+/// 自洽（种类与材料形态一一对应，绑参不再判形态）。
+pub(crate) struct Resolved {
+    kind: ContentKind,
+    /// 打开类动作行附带的目标原文（链接 / 路径）；菜单协议里只出现有界摘要。
+    target: Option<String>,
+    material: Material,
+    /// 剪贴板条目 id——编辑器的来源描述符用它记录这段文本的出处。
+    item_ref: Option<String>,
+}
+
+/// 执行时取料的材料：图片按需读取，文本与路径在解析时已取到。
+#[derive(Debug)]
+pub(super) enum Material {
+    ClipboardImage { id: String },
+    PanelImage { id: u64, version: u64 },
+    FilePath { path: String, display: String },
+    Text(String),
+    Paths(Vec<String>),
+}
+
+impl Resolved {
+    fn build(
+        kind: ContentKind,
+        target: Option<String>,
+        material: Material,
+        item_ref: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            target,
+            material,
+            item_ref,
+        }
+    }
+
+    fn image(material: Material, item_ref: Option<String>) -> Self {
+        Self::build(ContentKind::Image, None, material, item_ref)
+    }
+
+    /// 构造一份已解析内容（单测用）：种类与材料形态须匹配。
+    #[cfg(test)]
+    pub(super) fn synthetic(kind: ContentKind, material: Material) -> Self {
+        Self::build(kind, None, material, None)
+    }
+
+    pub(super) fn kind(&self) -> ContentKind {
+        self.kind
+    }
+
+    /// 打开类动作行附带的摘要原文。
+    pub(super) fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    /// 剪贴板条目 id——编辑器的来源描述符用它记录这段文本的出处。
+    pub(super) fn item_ref(&self) -> Option<&str> {
+        self.item_ref.as_deref()
+    }
+
+    /// 条目原文（完整、不 trim）。
+    pub(super) fn text(&self) -> &str {
+        match &self.material {
+            Material::Text(text) => text,
+            other => panic!("解析结果形态不符：期待文本，得到 {other:?}"),
+        }
+    }
+
+    fn single_file(&self) -> (&str, &str) {
+        match &self.material {
+            Material::FilePath { path, display } => (path, display),
+            other => panic!("解析结果形态不符：期待单文件，得到 {other:?}"),
+        }
+    }
+
+    fn paths(&self) -> &[String] {
+        match &self.material {
+            Material::Paths(paths) => paths,
+            other => panic!("解析结果形态不符：期待路径列表，得到 {other:?}"),
+        }
+    }
+}
+
+/// 把内容句柄解析成种类与取料材料。
+pub(crate) async fn resolve(
+    store: &dyn ContentStore,
+    source: &ContentSource,
+) -> Result<Resolved, ResolveError> {
+    match source {
+        ContentSource::Clipboard { entry } => {
+            let item_ref = Some(entry.id.clone());
+            match entry.kind {
+                ClipboardEntryKind::Image => Ok(Resolved::image(
+                    Material::ClipboardImage {
+                        id: entry.id.clone(),
+                    },
+                    item_ref,
+                )),
+                ClipboardEntryKind::Text => {
+                    let text = blink_infra::data::clipboard::get_text_by_id(
+                        &store.pools().history,
+                        &entry.id,
+                    )
+                    .await
+                    .ok_or(ResolveError::Missing)?;
+                    let form = text_form_of(&text);
+                    Ok(Resolved::build(
+                        ContentKind::Text(form),
+                        // 只有打开类动作附摘要；普通文本不是要打开的目标。
+                        matches!(form, TextForm::Url | TextForm::FilePath)
+                            .then(|| text.trim().to_string()),
+                        Material::Text(text),
+                        item_ref,
+                    ))
+                }
+                ClipboardEntryKind::File => {
+                    let item = clipboard_files::get_paths_by_id(&store.pools().history, &entry.id)
+                        .await
+                        .ok_or(ResolveError::Missing)?;
+                    resolve_paths(store, item.paths, item_ref).await
+                }
+            }
+        }
+        ContentSource::PanelImage { id, version } => Ok(Resolved::image(
+            Material::PanelImage {
+                id: *id,
+                version: *version,
+            },
+            None,
+        )),
+        ContentSource::Pin { .. } => Err(ResolveError::Unsupported),
+        ContentSource::Path { path } => resolve_paths(store, vec![path.clone()], None).await,
+        ContentSource::Paths { paths } => resolve_paths(store, paths.clone(), None).await,
+    }
+}
+
+/// 路径列表 → 文件种类：单路径按类型细化并继承对应动作集，多路径只有整体动作。
+async fn resolve_paths(
+    store: &dyn ContentStore,
+    paths: Vec<String>,
+    item_ref: Option<String>,
+) -> Result<Resolved, ResolveError> {
+    match paths.as_slice() {
+        // 空路径列表不成条目：按内容不存在处理。
+        [] => Err(ResolveError::Missing),
+        [path] => {
+            let by_extension = file_type_of(path);
+            // 扩展名像图片才读文件头：确认内容此刻可读，并识别扩展名看不出的动图。
+            let file_type = match by_extension {
+                FileType::Image | FileType::AnimatedImage => {
+                    refine_file_type(by_extension, store.sniff(path).await)
+                }
+                _ => by_extension,
+            };
+            Ok(Resolved::build(
+                ContentKind::File(file_type),
+                Some(path.trim().to_string()),
+                Material::FilePath {
+                    path: path.clone(),
+                    display: file_display_name(path),
+                },
+                item_ref,
+            ))
+        }
+        _ => Ok(Resolved::build(
+            ContentKind::Files,
+            None,
+            Material::Paths(paths),
+            item_ref,
+        )),
+    }
+}
+
+/// 附件 / 菜单用的文件名；取不到文件名（路径以分隔符结尾等）时用原路径。
+fn file_display_name(path: &str) -> String {
+    blink_infra::platform::clipboard::dropfiles::first_file_name(path)
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// 读出图片句柄指向的原始 PNG 与展示名——字节直接进 ResourceStore，不回到前端。
+async fn load_image(
+    store: &dyn ContentStore,
+    material: &Material,
+) -> Result<(Vec<u8>, String), ResolveError> {
+    match material {
+        Material::ClipboardImage { id } => {
+            let png = blink_infra::data::clipboard_images::get_png_by_id(&store.pools().cache, id)
+                .await
+                .ok_or(ResolveError::Missing)?;
+            let short_id: String = id.chars().take(8).collect();
+            Ok((png, format!("截图-{short_id}.png")))
+        }
+        Material::PanelImage { id, version } => store
+            .panel_png(*id, *version)
+            .await
+            .map(|png| (png, format!("面板图片-{id}.png"))),
+        // 文件条目：转存语义读取（受限路径防御 + 有界 I/O + 解码为 PNG）。
+        Material::FilePath { path, display } => {
+            let decoded = clipboard_files::read_file_image_path(path)
+                .await
+                .map_err(|error| {
+                    tracing::debug!(reason = error.reason(), "内容动作读取文件图片失败");
+                    ResolveError::File(error)
+                })?;
+            Ok((decoded.png, display.clone()))
+        }
+        // 种类与材料形态由解析器保证一致；文本 / 路径不是图片输入。
+        Material::Text(_) | Material::Paths(_) => Err(ResolveError::Unsupported),
+    }
+}
+
+/// 把图片字节签成为该动作定制的引用：只授予条目声明的唯一用途；问 AI 的
+/// 附件引用额外带展示名与 TTL，签给 `chat_prefill`。
+fn issue_image_ref(
+    store: &Arc<DefaultResourceStore>,
+    action: &'static ContentActionDef,
+    png: Vec<u8>,
+    display: &str,
+) -> Result<(String, Option<(Arc<DefaultResourceStore>, ResourceRef)>), CommandError> {
+    if png.is_empty() {
+        return Err(CommandError::new("invalid_state", "图片数据为空", false));
+    }
+    let use_ = action
+        .resource_use
+        .expect("内容动作目录条目必须声明所需用途");
+    let mut spec = ResourceGrantSpec::new(use_, ReusePolicy::Reusable, TRANSIENT_OWNER);
+    if action.keeps_ref {
+        // 与聊天图片附件同一上限：发送侧归一化前只拦明显超限。
+        if png.len() as u64 > crate::domain::ai::vision::MAX_ENCODED_BYTES_PER_IMAGE {
+            return Err(CommandError::new(
+                "image_too_large",
+                format!(
+                    "图片 {:.1} MiB 超过单图 8 MiB 上限",
+                    png.len() as f64 / (1024.0 * 1024.0)
+                ),
+                false,
+            ));
+        }
+        spec = ResourceGrantSpec::new(use_, ReusePolicy::Reusable, CHAT_PREFILL_OWNER)
+            .with_ttl(CHAT_ATTACHMENT_TTL)
+            .with_label(display.to_string());
+    }
+    let reference = store
+        .issue_memory(bytes::Bytes::from(png), "image/png", spec)
+        .map_err(|error| {
+            tracing::warn!(action = action.id, %error, "内容动作引用签发失败");
+            CommandError::new("image_too_large", "图片过大或为空，无法执行该动作", false)
+        })?;
+
+    Ok((
+        reference.as_str().to_string(),
+        (!action.keeps_ref).then(|| (store.clone(), reference)),
+    ))
+}
+
+/// 按条目声明的输入形态取料并绑参。
+///
+/// 图片此时才读取字节并签发引用；文本文件的“问 AI”走聊天附件的签发路径
+/// （预检 ≤256 KiB、UTF-8、非目录），引用签给 `chat_prefill` 并保留给对话窗。
+pub(crate) async fn prepare(
+    store: &dyn ContentStore,
+    resources: &Arc<DefaultResourceStore>,
+    action: &'static ContentActionDef,
+    resolved: &Resolved,
+) -> Result<PreparedAction, CommandError> {
+    let (bound, revoke_after_run) = match action.input {
+        ContentInput::Image => {
+            let (png, display) = load_image(store, &resolved.material)
+                .await
+                .map_err(ResolveError::into_command_error)?;
+            let (image_ref, revoke_after_run) = issue_image_ref(resources, action, png, &display)?;
+            (
+                BoundContent::Image(BoundImage { image_ref, display }),
+                revoke_after_run,
+            )
+        }
+        ContentInput::Text => (BoundContent::Text(resolved.text().to_string()), None),
+        ContentInput::File => {
+            let (path, display) = resolved.single_file();
+            let attachment_ref = if action.keeps_ref {
+                Some(sign_text_attachment(resources, path).await?)
+            } else {
+                None
+            };
+            (
+                BoundContent::File(BoundFile {
+                    path: path.to_string(),
+                    display: display.to_string(),
+                    attachment_ref,
+                }),
+                None,
+            )
+        }
+        ContentInput::Paths => (BoundContent::Paths(resolved.paths().to_vec()), None),
+    };
+    Ok(PreparedAction {
+        bound,
+        revoke_after_run,
+    })
+}
+
+/// 文本文件的“问 AI”：复用聊天附件的可信入口签发路径，引用随草稿流进对话窗。
+async fn sign_text_attachment(
+    resources: &Arc<DefaultResourceStore>,
+    path: &str,
+) -> Result<String, CommandError> {
+    crate::app::commands::sign_text_file(resources, std::path::Path::new(path), CHAT_PREFILL_OWNER)
+        .await
+        .map(|signed| signed.attachment.r#ref)
+        .map_err(|reason| CommandError::new("invalid_state", reason, false))
+}

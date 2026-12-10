@@ -615,43 +615,6 @@ pub(crate) fn begin_and_show(
     Ok(())
 }
 
-/// 0.20.4：从剪贴板历史图片打开编辑器。
-///
-/// 按 `image_id` 从数据库读取完整 PNG → `begin_session` → `show_image_editor_window`。
-/// 不先覆盖系统剪贴板（§5.5 第 7 条）。
-#[tauri::command]
-pub async fn open_image_editor_from_history(
-    app: tauri::AppHandle,
-    image_id: String,
-) -> Result<(), MediaError> {
-    use crate::domain::clipboard::load_history_png;
-
-    check_already_active(&app, "open_image_editor_from_history")
-        .map_err(OpenImageEditorError::into_command_error)?;
-
-    let pools = app.state::<crate::infra::data::DbPools>();
-    let png_data = load_history_png(&pools.cache, &image_id)
-        .await
-        .map_err(|e| {
-            tracing::warn!(image_id = %image_id, error = %e, "open_image_editor_from_history: 加载历史图片失败");
-            MediaError::with_detail(
-                "not_found",
-                format!("历史图片不存在或加载失败: {e}"),
-                false,
-                serde_json::json!({ "reason": "history_image", "image_id": image_id }),
-            )
-        })?;
-
-    begin_and_show(
-        &app,
-        png_data,
-        "history",
-        None,
-        "open_image_editor_from_history",
-    )
-    .map_err(OpenImageEditorError::into_command_error)
-}
-
 /// 0.20.4：从仍显示的 pin 窗口打开编辑器。
 ///
 /// 前端传 pin 窗口 label，后端取得图片及其版本快照。

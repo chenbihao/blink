@@ -12,14 +12,19 @@ const source = readFileSync(new URL('./contextmenu.js', import.meta.url), 'utf8'
 const contentMenu = readFileSync(new URL('../shared/content-menu.js', import.meta.url), 'utf8')
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*/gm, '')
     .replace(/^export /gm, '');
-// 该 fixture 同时由 Rust 测试比对真实序列化 wire：目录行（标题 / 图标 / 分组）的单一来源。
+// 这两份 fixture 同时由 Rust 测试比对真实序列化 wire：目录行（标题 / 图标 / 分组 / 目标摘要）的单一来源。
 const contentActions = JSON.parse(readFileSync(new URL('../shared/fixtures/content-actions-image.json', import.meta.url), 'utf8'));
+const textFileCatalog = JSON.parse(readFileSync(new URL('../shared/fixtures/content-actions-text-file.json', import.meta.url), 'utf8'));
+/** 未指定目录时按条目类型取共享 fixture（普通文本 / 普通文件）。 */
+const catalogByKind = {
+    image: contentActions.zh, text: textFileCatalog.text_plain.zh, file: textFileCatalog.file_other.zh,
+};
 
 async function setup(initialRefs, overrides = {}) {
     let refs = initialRefs, revision = 1;
     const events = new Map(), ipc = [], calls = [], prepared = [], holds = [], releases = [];
-    // 内容动作目录与执行结果：默认按共享 fixture 下发、handoff 收尾，测试可覆盖。
-    const content = {actions: contentActions.zh, outcome: {kind: 'handoff'}};
+    // 内容动作目录与执行结果：缺省按条目类型取共享 fixture、handoff 收尾，测试可覆盖。
+    const content = {outcome: {kind: 'handoff'}};
     const clipboardMode = {
         isActive: () => true, hasSelection: () => refs.length > 0, prepareContextMenu(li) {prepared.push(li);},
         getSelectionSnapshot: () => ({refs: refs.map(ref => ({...ref})), keys: refs.map(entryModel.refKey), epoch: 1, revision}),
@@ -38,11 +43,13 @@ async function setup(initialRefs, overrides = {}) {
         // api.js 的两个封装：走同一份 invoke 记录（含测试覆盖的 invoke）。
         getContentActions: source => context.invoke('content_actions', {source}),
         runContentAction: (source, actionId) => context.invoke('run_content_action', {source, actionId}),
+        recordClipboardHit: () => Promise.resolve(),
         invoke: async (command, args) => {
             ipc.push({command, args});
             if (command === 'content_actions') {
-                if (content.actions instanceof Error) throw content.actions;
-                return structuredClone(content.actions);
+                const catalog = content.actions ?? catalogByKind[args.source.entry.kind];
+                if (catalog instanceof Error) throw catalog;
+                return structuredClone(catalog);
             }
             if (command === 'run_content_action') {
                 if (content.outcome instanceof Error) throw content.outcome;
@@ -90,15 +97,16 @@ async function setup(initialRefs, overrides = {}) {
     };
 }
 
-test('文件图片入库菜单支持静态格式，GIF 与多文件不提供入口', async () => {
+test('文件条目不再按文件名猜测图片动作：是否继承由后端目录决定', async () => {
     const h = await setup([{kind: 'file', id: 'image-file'}]);
-    for (const [name, allowed] of [['picture.png', true], ['photo.JPG', true], ['photo.jpeg', true],
-        ['picture.webp', true], ['animation.gif', false], ['animation.GIF', false],
-        ['photo.png +1', false], ['document.pdf', false]]) {
-        const menu = h.open([], name);
-        for (const label of ['menu.saveAsImage', 'menu.saveAsImageAndPin', 'menu.saveAsImageAndEdit']) {
-            assert.equal(menu.some(item => item.label === label), allowed, name);
-        }
+    // 后端读文件头后下发的目录（GIF / 多文件不会给出图片动作）。
+    h.content.actions = textFileCatalog.file_image.zh;
+    for (const name of ['picture.png', 'animation.gif', 'document.pdf', 'photo.png +1']) {
+        h.open([], name, true);
+        const menu = await h.settled();
+        assert.ok(menu.some(item => item.label === '编辑图片'), name);
+        assert.ok(!menu.some(item => ['menu.saveAsImage', 'menu.saveAsImageAndPin', 'menu.saveAsImageAndEdit',
+            'menu.copyFilePaths', '另存为…'].includes(item.label)), name, '两段式入口与手写的文件操作不再出现');
     }
 });
 
@@ -177,13 +185,14 @@ test('主窗隐藏后已展示的菜单回调失效', async () => {
     assert.equal(h.calls.length, 0);
 });
 
-test('文本复制标注 Ctrl+C 并保留类型引用；图片的“保存到剪贴板”由内容动作目录提供', async () => {
+test('文本的复制由目录下发并标注 Ctrl+C；图片的“保存到剪贴板”由内容动作目录提供', async () => {
     const text = await setup([{kind: 'text', id: 'a'}]);
-    const textMenu = text.open([{kind: 'copy', hint: 'menu.copy'}]);
-    const copyIndex = textMenu.findIndex(item => item.label === 'menu.copy');
-    assert.equal(textMenu[copyIndex].shortcut, 'Ctrl+C');
-    text.events.get('action')({payload: {actionId: copyIndex, menuId: textMenu[copyIndex].menuId, generation: textMenu[copyIndex].generation}});
-    assert.deepEqual(JSON.parse(JSON.stringify(text.calls[0].data.clipboardRef)), {kind: 'text', id: 'a'});
+    text.open([{kind: 'copy', hint: 'menu.copy'}], '', true);
+    const textMenu = await text.settled();
+    assert.ok(!textMenu.some(item => item.label === 'menu.copy'), '条目自带的复制不与目录项重复出项');
+    assert.equal(textMenu.find(item => item.label === '复制').shortcut, 'Ctrl+C');
+    assert.deepEqual(JSON.parse(JSON.stringify(text.ipc.find(call => call.command === 'content_actions').args)),
+        {source: {kind: 'clipboard', entry: {kind: 'text', id: 'a'}}});
 
     // 图片：条目自带的复制动作不再出项，改由目录下发的“保存到剪贴板”承担——
     // 剪贴板模式标注 Ctrl+C（与键盘同一语义），经 run_content_action 执行。
@@ -246,69 +255,14 @@ const choose = (h, menu, label) => {
     h.events.get('action')({payload: {actionId: index, menuId: menu[index].menuId, generation: menu[index].generation}});
 };
 
-test('文件图片先入库，钉图和编辑使用返回的图片 ID，迟到完成不隐藏新选择', async () => {
-    for (const action of ['Pin', 'Edit']) {
-        const calls = [];
-        let finishSave;
-        const h = await setup([{kind: 'file', id: 'source-file'}], {
-            saveClipboardFileAsImage: id => {calls.push(['save', id]); return new Promise(resolve => {finishSave = resolve;});},
-            pinClipboardImage: async id => calls.push(['Pin', id]),
-            openImageEditorFromHistory: async id => calls.push(['Edit', id]),
-        });
-        choose(h, h.open([], 'photo.JPG'), 'menu.saveAsImageAnd' + action);
-        assert.deepEqual(calls, [['save', 'source-file']]);
-        h.refs = [{kind:'text', id:'new-selection'}];
-        finishSave('committed-image');
-        await new Promise(resolve => setImmediate(resolve));
-        assert.deepEqual(calls, [['save', 'source-file'], [action, 'committed-image']]);
-        assert.equal(h.calls.length, 0, 'new selection stays visible');
-    }
-});
-
-test('文件图片入库失败不接续操作，后续失败明确保留已保存的图片', async () => {
-    for (const saveFails of [true, false]) {
-        const errors = [], opened = [];
-        const h = await setup([{kind:'file', id:'file'}], {
-            saveClipboardFileAsImage: async () => {if (saveFails) throw 'save failed'; return 'saved-image';},
-            pinClipboardImage: async id => {opened.push(id); throw 'pin failed';},
-            normalizeError: e => ({code:'invalid_state', message:e}),
-            showActionError: (action, error) => errors.push([action,error]),
-        });
-        choose(h, h.open([], 'photo.png'), 'menu.saveAsImageAndPin');
-        await new Promise(resolve => setImmediate(resolve));
-        assert.deepEqual(opened, saveFails ? [] : ['saved-image']);
-        assert.equal(errors.length, 1);
-        assert.equal(errors[0][0], saveFails ? 'save_clipboard_file_as_image' : 'pin_clipboard_image');
-        if (!saveFails) assert.equal(errors[0][1].message, 'clipboard.saved_image_action_failed');
-        assert.equal(h.calls.length,0);
-    }
-});
-
-test('文件图片接续成功关闭原主窗，已有编辑器仍沿用激活行为', async () => {
-    for (const action of ['Pin', 'Edit', 'EditBusy']) {
-        const opened = [];
-        const h = await setup([{kind:'file', id:'file'}], {
-            saveClipboardFileAsImage: async () => 'saved-image',
-            pinClipboardImage: async id => opened.push(id),
-            openImageEditorFromHistory: async id => {opened.push(id); if (action === 'EditBusy') throw 'busy';},
-            normalizeError: () => ({code:'invalid_state', detail:{reason:'already_active'}}),
-        });
-        choose(h, h.open([], 'photo.webp'), 'menu.saveAsImageAnd' + (action === 'Pin' ? 'Pin' : 'Edit'));
-        await new Promise(resolve => setImmediate(resolve));
-        assert.deepEqual(opened, ['saved-image']);
-        assert.deepEqual(h.calls.map(call => call.id), ['hide']);
-    }
-});
-
 test('文本预览复用单项菜单，选区只覆盖复制且不接管列表多选', async () => {
     const copied = [];
     const h = await setup([{kind: 'text', id: 'other'}, imageRef], {copyToClipboard: async text => copied.push(text)});
     const menu = h.openPreview(textRef, textActions, '所选片段\n');
-    // 0.26.10：预览右键按所属单项处理——顶部注入「正在识别操作」智能组占位
-    // 0.26.16：文本项平铺置顶 1/3/7 天
+    // 预览右键按所属单项处理：顶部是目录占位（编辑 / 翻译 / 便签 / 问 AI / 复制由目录
+    // 下发）；“复制选中文本”只涉及选中片段，留在随即可用的基础菜单里。
     assert.deepEqual(menu.filter(item => !item.separator).map(item => item.label),
-        ['menu.smart_loading', 'menu.copySelection', 'menu.edit', 'menu.sticky',
-            'menu.sendTextToChat',
+        ['content.loading', 'menu.copySelection',
             'menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.delete']);
     assert.equal(menu[0].disabled, true, 'loading 项不可点击');
     assert.equal(menu.find(item => item.label === 'menu.copySelection').shortcut, 'Ctrl+C');
@@ -318,24 +272,31 @@ test('文本预览复用单项菜单，选区只覆盖复制且不接管列表�
     await Promise.resolve();
     assert.deepEqual(copied, ['所选片段\n'], 'copy uses the original selection snapshot');
     assert.equal(h.calls.length, 0, 'does not activate or copy the whole entry');
-    for (const label of ['menu.edit', 'menu.sticky', 'menu.delete']) {
-        const next = h.openPreview(textRef, textActions, '所选片段');
-        choose(h, next, label);
+    h.openPreview(textRef, textActions, '所选片段');
+    const settled = await h.settled();
+    assert.deepEqual(settled.filter(item => !item.separator).map(item => item.label).slice(0, 6),
+        ['编辑', '翻译', '钉为便签', '问 AI', '复制', 'menu.copySelection']);
+    for (const label of ['编辑', '钉为便签', 'menu.delete']) {
+        // 每次点击都会消费当前菜单：逐项重新打开。
+        h.openPreview(textRef, textActions, '所选片段');
+        choose(h, await h.settled(), label);
         const call = h.calls.at(-1);
         if (label === 'menu.delete') {
             assert.equal(call.id, 'delete');
             assert.deepEqual(JSON.parse(JSON.stringify(call.task.refs)), [textRef]);
         } else {
-            assert.equal(call.id, 'activate');
-            assert.equal(call.data.actions[0].runArg.originRef, textRef.id, 'edit/sticky still target the complete entry');
+            // 编辑 / 便签作用于整条内容：经目录执行，句柄是所属条目而不是选中的片段。
+            const run = h.ipc.filter(call => call.command === 'run_content_action').at(-1).args;
+            assert.deepEqual(JSON.parse(JSON.stringify(run.source)), {kind: 'clipboard', entry: textRef});
+            assert.equal(run.actionId, label === '编辑' ? 'text.edit' : 'text.sticky');
         }
     }
-    const full = h.openPreview(textRef, textActions);
-    choose(h, full, 'menu.copy');
-    assert.equal(h.calls.at(-1).data.actions[0].hitId, textRef.id, 'no selection retains full-entry copy');
+    // 没有选区时不出“复制选中文本”，整条复制由目录的“复制”承担。
+    h.openPreview(textRef, textActions);
+    assert.ok(!(await h.settled()).some(item => item.label === 'menu.copySelection'));
     h.clipboardMode.isActive = () => false;
-    assert.equal(h.openPreview(textRef, textActions, 'selection')[0].shortcut, 'Ctrl+C',
-        'preview text selection retains native copy in ordinary search');
+    assert.equal(h.openPreview(textRef, textActions, 'selection').find(item => item.label === 'menu.copySelection').shortcut,
+        'Ctrl+C', 'preview text selection retains native copy in ordinary search');
 });
 
 test('图片预览的内容动作与删除均使用原图单项身份', async () => {

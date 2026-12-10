@@ -2,7 +2,8 @@
 //!
 //! 写入剪贴板 → `Done`。图/文双模式。
 //!
-//! - `text` 模式：写 CF_UNICODETEXT（新写函数 `write_text_to_clipboard`）
+//! - `text` 模式：写 CF_UNICODETEXT（新写函数 `write_text_to_clipboard`）；来源标签
+//!   按调用方定——本地界面发起 = 用户显式复制，AI / CLI / MCP = Capability 写入
 //! - `image_ref` 模式：写 PNG（0.31.0 起走 `write_png_repost_or_new` 回贴分流，
 //!   与本地菜单“保存到剪贴板”同一语义：在库顶置原条目、不在库才入库）
 //! - `image_bytes` 模式：写 CF_DIB（复用 `write_bgra_to_clipboard`，需 width/height）
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 use super::image_input::{parse_byte_array, resolve_image_ref};
 use crate::capability::{
     AiDefault, Capability, CapabilityError, CapabilityPolicy, CapabilityResult, CapabilitySchema,
-    ConfirmationPolicy, DangerClass, InvokeContext, McpDefault, OriginSet, RuntimeRequirement,
+    ConfirmationPolicy, DangerClass, InvocationOrigin, InvokeContext, McpDefault, OriginSet,
+    RuntimeRequirement,
 };
 use crate::clipboard::ClipboardWriteSource;
 
@@ -95,7 +97,16 @@ impl Capability for WriteClipboard {
                 });
             }
             let len = text.chars().count();
-            crate::clipboard::write_text(text, ClipboardWriteSource::Capability)
+            // 写入来源按调用方定：本地界面发起的是用户在 Blink 里的显式复制（内容动作
+            // “复制”、建议条“复制路径”），监听器记 `blink:app`（展示为 Blink）；
+            // AI / CLI / MCP 写入才记 `blink:ai`。一律记 Capability 会把用户自己复制的
+            // 历史条目在“删旧留新”后错标成 AI（0.31.1）。
+            let source = if matches!(ctx.origin, InvocationOrigin::LocalSurface) {
+                ClipboardWriteSource::User
+            } else {
+                ClipboardWriteSource::Capability
+            };
+            crate::clipboard::write_text(text, source)
                 .await
                 .map_err(|e| CapabilityError::Internal {
                     detail: e.to_string(),

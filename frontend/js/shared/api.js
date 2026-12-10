@@ -88,11 +88,6 @@ export function openSettingsTab(tab) {
     return invoke("open_settings_tab", {tab});
 }
 
-/** Save a file image and return its exact history ID for a following pin/edit operation. */
-export function saveClipboardFileAsImage(id) {
-    return invoke("save_clipboard_file_image", {id});
-}
-
 // 0.17.6: trigger_ai / confirm_ai_action 已删除，主窗口 AI 改走 ChatService。
 // 以下 chat_* 命令与对话窗口共用同一套 ChatService。
 
@@ -462,13 +457,6 @@ export function imageEditorCancel() {
 }
 
 // ── 0.20.4：多来源图片编辑入口 ──
-
-/** 0.20.4：从剪贴板历史图片打开编辑器。
- *  @param {string} imageId clipboard_images 表 id
- *  不先覆盖系统剪贴板。 */
-export function openImageEditorFromHistory(imageId) {
-    return invoke('open_image_editor_from_history', {imageId});
-}
 
 /** 0.20.4：从仍显示的 pin 窗口打开编辑器。
  *  @param {string} windowLabel pin 窗口 label

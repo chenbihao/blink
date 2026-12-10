@@ -1,5 +1,5 @@
-//! 内容动作集（0.31.0）：把图片、文本、音频、文件路径上可做的操作收敛为
-//! 一张按内容种类组织的动作目录。
+//! 内容动作集（0.31）：把图片、文本、音频、文件路径上可做的操作收敛为
+//! 一张按内容种类组织的动作目录（0.31.0 图片；0.31.1 文本与文件）。
 //!
 //! 三层分工（phase 0.31 §3.1）：
 //! - **名词**（对什么做）：[`ContentSource`] 内容句柄——前端只传身份，内容字节
@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use crate::clipboard::history::{ClipboardEntryKind, ClipboardEntryRef};
 
 pub use catalog::{
-    BoundContent, BoundImage, ChordGate, ContentActionDef, ContentActionGroup,
-    ContentActionInfo, ContentActionOutcome, Precondition, PreconditionSnapshot,
-    ResultPolicy, Unavailable, CONTENT_ACTIONS, actions_for, availability, find_action,
-    project_result,
+    BoundContent, BoundFile, BoundImage, ChordGate, ContentActionDef, ContentActionGroup,
+    ContentActionInfo, ContentActionOutcome, ContentInput, ContentTarget, Precondition,
+    PreconditionSnapshot, ResultPolicy, Unavailable, CONTENT_ACTIONS, actions_for,
+    availability, find_action, project_result,
 };
 
 // ── 内容句柄 ─────────────────────────────────────────────────────────────────
@@ -58,29 +58,70 @@ pub enum ContentSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentKind {
     Image,
-    Text,
-    /// 单个文件路径；按扩展名细化的类型供动作集继承（文件条目继承图片 / 音频动作）。
+    /// 文本；按形态细化，决定打开类动作是否适用。
+    Text(TextForm),
+    /// 单个文件路径；按类型细化，供动作集继承（文件条目继承图片 / 音频动作）。
     File(FileType),
     /// 多个路径：只提供整体动作，不派生单目标动作。
     Files,
 }
 
-/// 文件按扩展名判定的类型（只看扩展名，不读文件头）。
+/// 文本形态——URL 与文件路径互斥，由后端读条目原文判定（见 [`text_form_of`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextForm {
+    Plain,
+    Url,
+    FilePath,
+}
+
+/// 全部文本形态——不依赖形态的文本动作对三者都适用。
+pub const ANY_TEXT: &[ContentKind] = &[
+    ContentKind::Text(TextForm::Plain),
+    ContentKind::Text(TextForm::Url),
+    ContentKind::Text(TextForm::FilePath),
+];
+
+/// 全部单文件类型——单路径才有的动作（打开、定位，以及按类型继承的动作集）。
+pub const ANY_FILE: &[ContentKind] = &[
+    ContentKind::File(FileType::Image),
+    ContentKind::File(FileType::AnimatedImage),
+    ContentKind::File(FileType::Audio),
+    ContentKind::File(FileType::Text),
+    ContentKind::File(FileType::Other),
+];
+
+/// 单文件与多文件——作用于整组路径的动作（复制路径、复制文件）。
+pub const ANY_PATHS: &[ContentKind] = &[
+    ContentKind::File(FileType::Image),
+    ContentKind::File(FileType::AnimatedImage),
+    ContentKind::File(FileType::Audio),
+    ContentKind::File(FileType::Text),
+    ContentKind::File(FileType::Other),
+    ContentKind::Files,
+];
+
+/// 文件类型。先按扩展名判定（[`file_type_of`]），图片类再用有界文件头嗅探
+/// 复核（[`refine_file_type`]）——扩展名可能名不副实，动态 WebP 也只有读
+/// 文件头才能识别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
+    /// 静态图片（PNG / JPEG / WebP）：继承图片动作集。
     Image,
+    /// 动图（GIF / 动态 WebP）：仅预览，不提供需要静态解码的图片动作。
+    AnimatedImage,
     Audio,
     Text,
     Other,
 }
 
 impl ContentSource {
-    /// 不读库即可知的种类；`None` 表示要读存储才能判定
-    /// （剪贴板文件条目是单路径还是多路径存在库里）。
+    /// 不读存储即可知的种类；`None` 表示要读存储才能判定（文本的形态、
+    /// 剪贴板文件条目是单路径还是多路径）。`Path` 只按扩展名判定，是否为
+    /// 动图由调用方嗅探文件头后经 [`refine_file_type`] 复核。
     pub fn classify(&self) -> Option<ContentKind> {
         match self {
             Self::Clipboard { entry } => match entry.kind {
-                ClipboardEntryKind::Text => Some(ContentKind::Text),
+                ClipboardEntryKind::Text => None,
                 ClipboardEntryKind::Image => Some(ContentKind::Image),
                 ClipboardEntryKind::File => None,
             },
@@ -92,19 +133,64 @@ impl ContentSource {
 }
 
 /// 按扩展名判定文件类型（大小写不敏感；无扩展名或未知扩展名归 `Other`）。
+///
+/// 只认内容链路支持的格式：图片预览与转存的 magic 白名单是 PNG / JPEG /
+/// GIF / WebP，BMP 不在其中，按图片判定只会给出必然失败的动作。GIF 一律
+/// 归动图（GIF 仅预览，不转静态图入库）。
 pub fn file_type_of(path: &str) -> FileType {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
     let extension = name
         .rsplit_once('.')
         .map(|(_, extension)| extension.to_ascii_lowercase());
     match extension.as_deref() {
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") => FileType::Image,
+        Some("png" | "jpg" | "jpeg" | "webp") => FileType::Image,
+        Some("gif") => FileType::AnimatedImage,
         Some("mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma") => FileType::Audio,
         Some(
             "txt" | "md" | "json" | "toml" | "yaml" | "yml" | "csv" | "log" | "ini" | "xml"
             | "rs" | "py" | "js" | "ts" | "html" | "css",
         ) => FileType::Text,
         _ => FileType::Other,
+    }
+}
+
+/// 文件头嗅探结论——列表时有界读取文件头得到，不完整解码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderSniff {
+    /// 受支持的静态图片。
+    Static,
+    /// 动图（GIF / 动态 WebP）。
+    Animated,
+    /// 不是受支持的图片，或按策略不读取其内容（受限路径、超限）。
+    NotReadable,
+    /// 本次没能读到文件头（I/O 通道忙、等待超时）。
+    Unknown,
+}
+
+/// 用文件头嗅探结论复核扩展名判定的文件类型。
+///
+/// 明确读不到可用的图片内容时归 `Other`——菜单只提供此刻能执行的动作，而不是
+/// 先给出图片动作、点击后才报错。只有 `Unknown`（瞬时的忙 / 超时）回退扩展名，
+/// 真实性留给执行时的读取重检。
+pub fn refine_file_type(by_extension: FileType, sniff: HeaderSniff) -> FileType {
+    match sniff {
+        HeaderSniff::Static => FileType::Image,
+        HeaderSniff::Animated => FileType::AnimatedImage,
+        HeaderSniff::NotReadable => FileType::Other,
+        HeaderSniff::Unknown => by_extension,
+    }
+}
+
+/// 按条目原文判定文本形态：URL 优先，与文件路径互斥（沿用打开类候选的判定
+/// 次序）。判定器自带长度上限，超长文本不截断后把前缀误当完整 URL / 路径。
+pub fn text_form_of(text: &str) -> TextForm {
+    let trimmed = text.trim();
+    if crate::context::probe::is_url(trimmed) {
+        TextForm::Url
+    } else if crate::context::probe::is_file_path(trimmed) {
+        TextForm::FilePath
+    } else {
+        TextForm::Plain
     }
 }
 
@@ -195,13 +281,20 @@ mod tests {
             version: 2,
         };
         assert_eq!(pin.classify(), Some(ContentKind::Image));
-        let file = ContentSource::Clipboard {
-            entry: ClipboardEntryRef {
+        // 文本的形态、文件条目是单路径还是多路径，都要读存储才能判定。
+        for entry in [
+            ClipboardEntryRef {
+                kind: ClipboardEntryKind::Text,
+                id: "t1".into(),
+            },
+            ClipboardEntryRef {
                 kind: ClipboardEntryKind::File,
                 id: "f1".into(),
             },
-        };
-        assert_eq!(file.classify(), None, "单路径还是多路径要读库");
+        ] {
+            let source = ContentSource::Clipboard { entry };
+            assert_eq!(source.classify(), None);
+        }
         assert_eq!(
             ContentSource::Path {
                 path: r"C:\pics\a.PNG".into()
@@ -224,9 +317,12 @@ mod tests {
         for (path, expected) in [
             (r"C:\pics\photo.Jpeg", FileType::Image),
             ("relative/pic.webp", FileType::Image),
+            ("clip.GIF", FileType::AnimatedImage),
             ("song.MP3", FileType::Audio),
             ("notes/README.md", FileType::Text),
             ("config.toml", FileType::Text),
+            // 内容链路不支持 BMP：按图片判定只会给出必然失败的动作。
+            ("scan.bmp", FileType::Other),
             ("app.exe", FileType::Other),
             ("noextension", FileType::Other),
             (r"C:\dir.dotted\file", FileType::Other),
@@ -234,6 +330,48 @@ mod tests {
         ] {
             assert_eq!(file_type_of(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn header_sniff_overrides_the_extension_unless_unreadable_now() {
+        let by_extension = file_type_of("clip.webp");
+        assert_eq!(refine_file_type(by_extension, HeaderSniff::Static), FileType::Image);
+        assert_eq!(
+            refine_file_type(by_extension, HeaderSniff::Animated),
+            FileType::AnimatedImage,
+            "动态 WebP 只有读文件头才能识别"
+        );
+        assert_eq!(
+            refine_file_type(by_extension, HeaderSniff::NotReadable),
+            FileType::Other,
+            "读不出可用的图片内容时不提供图片动作"
+        );
+        assert_eq!(
+            refine_file_type(by_extension, HeaderSniff::Unknown),
+            FileType::Image,
+            "瞬时的忙 / 超时回退扩展名，真实性留给执行时重检"
+        );
+        assert_eq!(
+            refine_file_type(file_type_of("clip.gif"), HeaderSniff::Unknown),
+            FileType::AnimatedImage
+        );
+    }
+
+    /// 0.26.10 打开类派生的判定行为（原 `item_actions` 测试迁移保留）。
+    #[test]
+    fn text_form_is_url_first_then_file_path_and_mutually_exclusive() {
+        assert_eq!(text_form_of("  https://example.com/page  "), TextForm::Url);
+        assert_eq!(text_form_of(r"C:\Users\docs"), TextForm::FilePath);
+        assert_eq!(text_form_of(r"\\server\share\file.txt"), TextForm::FilePath);
+        assert_eq!(text_form_of("hello world"), TextForm::Plain);
+        assert_eq!(text_form_of(""), TextForm::Plain);
+        // 超过 is_url 2048 上限的长文本（前缀是 URL 形态）不得误判。
+        let long_url_prefix = format!("https://example.com/{}", "a".repeat(3000));
+        assert_eq!(text_form_of(&long_url_prefix), TextForm::Plain);
+        // 多行 / 带引号文本不按路径派生（沿用判定器）。
+        assert_eq!(text_form_of("C:\\a.txt\nC:\\b.txt"), TextForm::Plain);
+        assert_eq!(text_form_of("\"C:\\a.txt\""), TextForm::Plain);
+        assert_eq!(text_form_of(r".\relative\a.txt"), TextForm::Plain);
     }
 
     #[test]

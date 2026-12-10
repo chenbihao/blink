@@ -14,12 +14,10 @@ import {
     listChordActions,
     openContainingFolder,
     openContentEditor,
-    openImageEditorFromHistory,
     openLnkTarget,
-    getClipboardText, pinClipboardImage,
+    recordClipboardHit,
     resetItemHistory,
     runBuiltinAction,
-    saveClipboardFileAsImage,
     showStickyManager,
     showQuickPanel,
     pinQuickPanelResult,
@@ -163,7 +161,7 @@ let currentMenuId = '';
 let currentGeneration = null;
 let releasePreview;
 let initialMenuTimer;
-const SMART_FIRST_PAINT_DELAY = 32;
+const FIRST_PAINT_DELAY = 32;
 let menuSerial = 0;
 /** 菜单内容代次计数器——跨菜单会话单调递增，更新与点击竞争由此区分。 */
 let menuGeneration = 0;
@@ -189,10 +187,14 @@ export function init() {
         const li = preview?.anchor ?? closestLi(target);
         const previewError = target.closest?.(".clipboard-text-preview")?.dataset.errorText;
         if (!preview) clipboardMode.prepareContextMenu(li);
+        // 0.26.10：带条目身份的单项先冻结派生会话，菜单顶部插入不可点击的
+        // 加载占位；结果回流按 menuId/条目身份/锚点连接校验后更新同一菜单。
+        const session = derivedSessionFor(li, previewError, preview);
         if (previewError) {
             items = errorMenu(previewError);
         } else if (li) {
-            items = itemMenu(li, {selectedText: preview?.selectedText});
+            // 有派生会话时条目自带的内容动作由目录组提供；没有时（错误项等）保留条目动作。
+            items = itemMenu(li, {selectedText: preview?.selectedText, catalogDriven: !!session});
         } else {
             items = unifiedMenu();
         }
@@ -215,15 +217,12 @@ export function init() {
         currentMenuId = menuOwner + ":" + (++menuSerial);
         currentGeneration = null;
 
-        // 0.26.10：单项文本/文件/图片条目先冻结派生会话，菜单顶部插入不可点击的
-        // 加载占位；结果回流按 menuId/条目身份/锚点连接校验后更新同一菜单。
-        const session = derivedSessionFor(li, previewError, preview);
         if (session) {
             session.menuId = currentMenuId;
             currentGeneration = 0;
             session.baseItems = items.map(item => ({...item,
                 run: preview && item.run ? () => { if (preview.isCurrent()) return item.run(); } : item.run}));
-            items = [derivedLoadingItem(session.content), {separator: true}, ...items];
+            items = [derivedLoadingItem(), {separator: true}, ...items];
         }
 
         items = items.map(item => ({...item, menuId: currentMenuId, generation: currentGeneration,
@@ -236,7 +235,7 @@ export function init() {
             initialMenuTimer = setTimeout(() => {
                 initialMenuTimer = undefined;
                 if (isDerivedSessionCurrent(session)) showItemsPopup(currentItems);
-            }, SMART_FIRST_PAINT_DELAY);
+            }, FIRST_PAINT_DELAY);
             updateDerivedActions(session);
         } else {
             showItemsPopup(items);
@@ -334,33 +333,45 @@ function showItemsPopup(items) {
     showPopupWindow(estimatedWidth, estimatedHeight, items);
 }
 
-// ── 0.26.10 右键智能操作（打开类条目派生）；0.31.0 图片条目取内容动作目录 ──
+// ── 内容动作目录（0.31.0 图片；0.31.1 文本与文件）：目录组异步插入菜单顶部 ──
 
-/** 智能组目标摘要截断（与 SuggestionBar OPEN_TARGET_PREVIEW_MAX 对齐）。 */
-const SMART_TARGET_PREVIEW = 40;
-/** 识别文本在轻提示里的单行预览长度。 */
+/** 打开类目录行目标摘要的截断长度（与 SuggestionBar OPEN_TARGET_PREVIEW_MAX 对齐）。 */
+const TARGET_PREVIEW = 40;
+/** 识别 / 翻译出的文本在轻提示里的单行预览长度。 */
 const CONTENT_PREVIEW = 60;
+/** 目录协议已支持的条目类型；未来新类型（如 audio）等后端目录接入后再放开。 */
+const CATALOG_KINDS = new Set(["text", "file", "image"]);
 
 /**
- * 异步派生会话：文本/文件条目派生智能操作（0.26.10），图片条目取内容动作目录
- * （0.31.0）。两者共用同一套回流校验与原地更新。
- * 多选接管/错误项不注入派生组；智能操作只在剪贴板模式，内容动作目录在剪贴板
- * 模式内外都提供。预览右键按所属单项处理（不改变已有选择集），不受列表多选影响；
- * 列表右键在多选时由批量菜单接管。
+ * 标注快捷键的目录项——与主窗键盘行为一致（菜单即契约）。
+ * `{clipboard}` 只在剪贴板模式标注（普通搜索里 Ctrl+C 留给输入框的原生复制）；
+ * `{image}` 只对图片条目标注（文件条目的 Ctrl+C 是“复制文件”）。
+ */
+const SHORTCUTS = {
+    "text.edit": "Alt+E",
+    "text.sticky": "Alt+S",
+    "text.copy": {clipboard: "Ctrl+C"},
+    "file.copy": {clipboard: "Ctrl+C"},
+    "image.save_to_clipboard": {image: "Ctrl+C"},
+};
+
+/**
+ * 异步派生会话：带条目身份的结果（剪贴板历史的文本 / 文件 / 图片条目）取内容
+ * 动作目录——标题、分组与可用性由后端按内容种类下发，主窗不抄一份规则。
+ * 多选接管/错误项不注入目录组；目录在剪贴板模式内外都提供。预览右键按所属单项
+ * 处理（不改变已有选择集），不受列表多选影响；列表右键在多选时由批量菜单接管。
  */
 function derivedSessionFor(li, previewError, preview) {
     if (previewError || li?.dataset.isError === "true") return null;
     const ref = refFromLi(li);
-    if (!ref) return null;
-    const content = ref.kind === "image";
-    if (!content && (!clipboardMode.isActive() || (ref.kind !== "text" && ref.kind !== "file"))) return null;
+    if (!ref || !CATALOG_KINDS.has(ref.kind)) return null;
     if (!preview && clipboardMode.getSelectionSnapshot().refs.length > 1) return null;
     const snapshot = clipboardMode.getSelectionSnapshot();
-    return {li, ref, snapshot, preview, content, inClipboard: clipboardMode.isActive()};
+    return {li, ref, snapshot, preview, inClipboard: clipboardMode.isActive()};
 }
 
-function derivedLoadingItem(content) {
-    return {label: content ? contentLoadingLabel() : t("menu.smart_loading"), disabled: true};
+function derivedLoadingItem() {
+    return {label: contentLoadingLabel(), disabled: true};
 }
 
 /**
@@ -373,15 +384,12 @@ function derivedLoadingItem(content) {
  * 迟到结果不重开已关闭菜单。
  */
 async function updateDerivedActions(session) {
-    const {menuId, ref, baseItems, content} = session;
+    const {menuId, ref, baseItems} = session;
     let group;
     try {
-        // 图片取内容动作目录（标题 / 图标 / 分组由后端下发）；文本/文件派生打开类智能操作。
-        group = content
-            ? contentMenuItems(await getContentActions(clipboardContent(ref)), session)
-            : await smartMenuItems(ref, session);
+        group = contentMenuItems(await getContentActions(clipboardContent(ref)), session);
     } catch {
-        group = [{label: content ? contentFailedLabel() : t("menu.smart_failed"), disabled: true}];
+        group = [{label: contentFailedLabel(), disabled: true}];
     }
     if (!isDerivedSessionCurrent(session)) return;
     clearTimeout(initialMenuTimer);
@@ -397,56 +405,40 @@ async function updateDerivedActions(session) {
     showItemsPopup(items);
 }
 
-/** 智能操作组：按 Kind/目标摘要出项，执行复用 `run_builtin_action`（点击时 Registry 门禁重检）。 */
-async function smartMenuItems(ref, session) {
-    let actions;
-    try {
-        actions = await invoke("get_clipboard_item_actions", {entry: ref});
-    } catch {
-        return [{label: t("menu.smart_failed"), disabled: true}];
-    }
-    if (!Array.isArray(actions) || actions.length === 0) return [];   // 空组：移除 loading 分组
-    return actions.map(action => ({
-        label: t(`suggestionbar.${action.kind}_with`, {
-            text: truncateTarget(action.target || ""),
-        }),
-        run: () => {
-            // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
-            if (!isDerivedSessionCurrent(session, false)) return;
-            runBuiltinAction(action.capabilityId, action.args)
-                .then(() => reportSmartAction(action, "ok"))
-                .catch(e => {
-                    showActionError("run_builtin_action", e);
-                    reportSmartAction(action, "error");
-                });
-        },
-    }));
-}
-
 /**
- * 内容动作组（图片）：目录行 → 主窗菜单项。主窗菜单保持纯文本不带图标；
- * “保存到剪贴板”在剪贴板模式标注 Ctrl+C（与键盘行为同一语义）。
+ * 内容动作组：目录行 → 主窗菜单项（图片、文本、文件共用）。主窗菜单保持纯文本
+ * 不带图标；标注的快捷键与键盘实际行为一致（菜单即契约）；打开类动作行附作用
+ * 对象摘要（将要打开的链接 / 路径）。
  * 执行与结果承接走 shared/content-menu.js，这里只提供主窗的承接方式。
  */
 function contentMenuItems(actions, session) {
     const {ref, inClipboard} = session;
     return contentMenuRows(actions).flatMap(row => {
         if (row.separator) return [{separator: true}];
-        const {id, title} = row.action;
-        const saveToClipboard = id === "image.save_to_clipboard";
+        const {id, title, target} = row.action;
+        const hint = SHORTCUTS[id];
+        const shortcut = typeof hint === "string" ? hint
+            : hint?.clipboard && inClipboard ? hint.clipboard
+            : hint?.image && inClipboard && ref.kind === "image" ? hint.image : undefined;
         return [{
-            label: title,
-            ...(saveToClipboard && inClipboard ? {shortcut: "Ctrl+C"} : {}),
+            label: target ? t("menu.content_target", {action: title, text: truncateTarget(target)}) : title,
+            ...(shortcut ? {shortcut} : {}),
             run: () => {
                 // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
                 if (!isDerivedSessionCurrent(session, false)) return;
+                // 复制历史文本后回写频率加权（与条目自带的复制一致，失败不阻塞复制）。
+                if (id === "text.copy") {
+                    recordClipboardHit(ref.id).catch((e) => console.warn("record_clipboard_hit failed:", e));
+                }
                 runContentActionOn(clipboardContent(ref), id, {
                     // 结果在别的窗口或桌面：主窗让位；执行期间选择已变则不隐藏后来的内容。
                     handoff: () => { if (isDerivedSessionCurrent(session, false)) hideWindow(); },
                     done: message => {
                         if (message) showFeedback(message, {type: "success"});
-                        // 保存到剪贴板会把该图顶到最前；其余动作不改列表。
-                        if (saveToClipboard && inClipboard) clipboardMode.reloadList({force: true});
+                        // 这两个动作会把内容顶到列表最前；其余动作不改列表。
+                        if (inClipboard && (id === "image.save_to_clipboard" || id === "file.copy_paths")) {
+                            clipboardMode.reloadList({force: true});
+                        }
                     },
                     text: result => recognizedFeedback(result, inClipboard),
                     failed: (error, fallback) => {
@@ -459,10 +451,10 @@ function contentMenuItems(actions, session) {
     });
 }
 
-/** 识别出的文本已进剪贴板：带单行预览的成功提示，附“编辑”入口（带来源打开编辑器）。 */
+/** 识别 / 翻译出的文本已进剪贴板：带单行预览的成功提示，附“编辑”入口（带来源打开编辑器）。 */
 function recognizedFeedback({message, text, hint, editSource, copied}, inClipboard) {
     if (!copied) return showFeedback(message, {type: "info"});
-    // 识别文本作为新条目进入历史，刷新列表让它可见。
+    // 产出的文本作为新条目进入历史，刷新列表让它可见。
     if (inClipboard) clipboardMode.reloadList({force: true});
     const preview = String(text).replace(/\s+/g, " ").trim();
     const shown = preview.length > CONTENT_PREVIEW ? preview.slice(0, CONTENT_PREVIEW) + "…" : preview;
@@ -488,18 +480,9 @@ function isDerivedSessionCurrent({menuId, li, ref, snapshot, preview, inClipboar
         && selection.epoch === snapshot.epoch && selection.revision === snapshot.revision;
 }
 
+/** 目录行目标摘要的展示截断（后端已按 120 字符有界下发，这里只管菜单宽度）。 */
 function truncateTarget(text) {
-    return text.length > SMART_TARGET_PREVIEW
-        ? text.slice(0, SMART_TARGET_PREVIEW) + "…" : text;
-}
-
-/** 采纳遥测：只记 Kind/动作 id/结果，不记目标内容（fire-and-forget）。 */
-function reportSmartAction(action, outcome) {
-    invoke("report_clipboard_item_action", {
-        kind: action.kind,
-        capabilityId: action.capabilityId,
-        outcome,
-    }).catch(() => {});
+    return text.length > TARGET_PREVIEW ? text.slice(0, TARGET_PREVIEW) + "…" : text;
 }
 
 /** 关闭菜单（通知后端销毁 Popup 窗口）。 */
@@ -697,8 +680,10 @@ function pinEntry(ref, hours) {
  * (a) 先展开 actions 全部动作（label 由 kind 派生，有 hint 用 hint）
  * (b) 若 lnkPath 存在且为真实路径（首个 action 非 run），追加文件管理附加项
  * (c) 0.16.0 止血分支删除，由 actions 派生取代
+ *
+ * `catalogDriven`：本条目有内容动作目录会话（见 derivedSessionFor）。
  */
-function itemMenu(li, {selectedText = ""} = {}) {
+function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
     const data = readData(li);
     if (data.isError) return errorMenu(li.dataset.errorText || li.querySelector(".item-name")?.textContent || "");
     const inClipboard = clipboardMode.isActive();
@@ -707,10 +692,6 @@ function itemMenu(li, {selectedText = ""} = {}) {
     const clipboardRef = refFromLi(li);
     const task = {...clipboardMode.getSelectionSnapshot(), refs: clipboardRef ? [clipboardRef] : [],
         keys: clipboardRef ? [refKey(clipboardRef)] : []};
-    const closeAfterOpen = () => {
-        const current = clipboardMode.getSelectionSnapshot();
-        if (!inClipboard || (clipboardMode.isActive() && current.epoch === task.epoch && current.revision === task.revision)) hideWindow();
-    };
     let actions = [];
     try {
         actions = JSON.parse(li.dataset.actions || "[]");
@@ -725,11 +706,13 @@ function itemMenu(li, {selectedText = ""} = {}) {
     // (a) 展开 actions 全部动作（hint 存 i18n key，用 t() 渲染）
     // 0.20.3：颜色项不再跳过 (a) 段——当做文本处理，默认 Copy 动作正常显示。
     // 0.25.27：编辑/钉便签标注快捷键（与剪贴板模式键盘行为一致，菜单即契约）
+    // 0.31.1：条目自带的内容动作（复制 / 编辑 / 钉便签 / 复制文件 / 保存到剪贴板）
+    // 在目录驱动时由内容动作目录出项（见 contentMenuItems），这里不重复——回车
+    // 与点击仍走条目动作。唯一例外是预览选区的“复制选中文本”：它只涉及选中的
+    // 片段，不是条目内容动作。
     for (const action of actions) {
-        // 0.31.0：图片的“保存到剪贴板”由内容动作目录提供（与条目复制同一语义），
-        // 回车/点击仍走条目动作；这里不重复出项。
-        if (clipboardRef?.kind === "image" && action.kind === "run" && action.runId === "copy_clipboard_image") continue;
         const copySelection = !!selectedText && clipboardRef?.kind === 'text' && action.kind === 'copy';
+        if (catalogDriven && clipboardRef && !copySelection) continue;
         const label = copySelection ? t('menu.copySelection')
             : action.hint ? t(action.hint) : (KIND_LABELS[action.kind]?.() ?? null);
         if (!label) continue; // 无标签的动作（如无 hint 的 run）跳过
@@ -772,74 +755,9 @@ function itemMenu(li, {selectedText = ""} = {}) {
         }
     }
 
-    // 0.31.0：图片的内容动作（编辑 / 识别 / 钉图 / 问 AI / 保存到剪贴板 / 另存为）
-    // 由后端目录下发，经派生会话异步插入菜单顶部（见 contentMenuItems）；
+    // 0.31.0 / 0.31.1：条目的内容动作（打开 / 编辑 / 识别 / 钉图 / 问 AI / 翻译 /
+    // 复制等）由后端目录下发，经派生会话异步插入菜单顶部（见 contentMenuItems）；
     // 置顶与删除仍由下方的基础菜单提供。
-
-    // 0.27.10：文本条目「发送到 AI 聊天」——正文预填（追加草稿语义，
-    // 不自动发送；与图片「问 AI」共用 open_chat 草稿事务，§5.10.6）
-    if (clipboardRef?.kind === "text") {
-        items.push({separator: true});
-        items.push({
-            label: t("menu.sendTextToChat"),
-            run: () => {
-                getClipboardText(clipboardRef.id).then((text) => {
-                    const value = String(text ?? "").trim();
-                    if (!value) return;
-                    return runBuiltinAction("open_chat", {prefill: value});
-                }).catch((e) => showActionError("get_clipboard_text", e));
-            },
-        });
-    }
-
-    // 0.26.9：文件条目操作——复制路径列表（原始路径每行一个）与存为图片条目。
-    // 「存为图片」以用户点击触发后端校验（单路径 + 受限路径 + 解码），
-    // 菜单打开时不读取文件判断可用性。
-    if (clipboardRef?.kind === "file") {
-        items.push({separator: true});
-        items.push({
-            label: t("menu.copyFilePaths"),
-            shortcut: "Ctrl+C",
-            run: () => {
-                if (inClipboard) clipboardMode.batchCopyPaths(task);
-                else runBuiltinAction("copy_clipboard_file_paths", {ids: [clipboardRef.id]})
-                    .catch(e => showActionError("copy_clipboard_file_paths", e));
-            },
-        });
-        // 文件名只作菜单提示；点击后的后端按 magic 重检，伪装扩展名的 GIF 也拒绝入库。
-        // 多文件标题带 +N，不匹配；GIF 不提供转成静态图片历史的入口。
-        const fileName = li.querySelector(".item-name")?.textContent || "";
-        if (/\.(png|jpe?g|webp)$/i.test(fileName)) {
-            items.push({
-                label: t("menu.saveAsImage"),
-                run: () => {
-                    runBuiltinAction("save_clipboard_file_as_image", {id: clipboardRef.id})
-                        .catch(e => showActionError("save_clipboard_file_as_image", e));
-                },
-            });
-            for (const [label, action, open] of [
-                ["menu.saveAsImageAndPin", "pin_clipboard_image", id => pinClipboardImage(id)],
-                ["menu.saveAsImageAndEdit", "open_image_editor_from_history", id => openImageEditorFromHistory(id)],
-            ]) items.push({label: t(label), run: async () => {
-                let imageId;
-                try {
-                    imageId = await saveClipboardFileAsImage(clipboardRef.id);
-                } catch (e) {
-                    showActionError("save_clipboard_file_as_image", e);
-                    return;
-                }
-                try {
-                    await open(imageId);
-                    closeAfterOpen();
-                } catch (e) {
-                    const err = normalizeError(e);
-                    if (action === "open_image_editor_from_history" && err.code === "invalid_state"
-                        && err.detail?.reason === "already_active") closeAfterOpen();
-                    else showActionError(action, {...err, message: t("clipboard.saved_image_action_failed", {message: err.message})});
-                }
-            }});
-        }
-    }
 
     // 0.28.14：置顶——三类历史条目（文本/图片/文件）统一支持。档位文案恒为
     // 「置顶 N 天」：已置顶时再点同档位 = 从现在起重新计时（重置语义，

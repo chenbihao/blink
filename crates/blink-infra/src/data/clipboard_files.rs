@@ -2,7 +2,8 @@
 //! （`blink_history.db`，与 `clipboard_history` 同库——纯文本路径，无 BLOB）。
 //!
 //! **设计**（0.26.9 §5.10）：
-//! - 路径是历史条目，文件内容只在悬浮预览或显式入库时读取；本表不存内容
+//! - 路径是历史条目，文件内容只在悬浮预览或内容动作（钉图 / 编辑 / 识别等）
+//!   执行时读取，本表不存内容
 //! - 去重键 = 排序后路径列表的无歧义序列化哈希；哈希命中后核对列表本体，
 //!   同组合重复制删旧留新（更新时间/来源/顺序），不堆新行
 //! - 存储保留原始顺序；排序仅用于比较
@@ -15,9 +16,10 @@ use crate::platform::clipboard::dropfiles;
 
 mod preview;
 pub use preview::{
-    DecodedFileImage, FileImagePreview, FilePreviewError, encode_full_png, encode_thumbnail_png,
-    get_file_preview_by_id, get_file_size_by_id, make_thumbnail_from_png_bytes, probe_file_entry_status,
-    read_file_image_by_id,
+    DecodedFileImage, FileImagePreview, FilePreviewError, ImageHeader, encode_full_png,
+    encode_thumbnail_png, get_file_preview_by_id, get_file_size_by_id,
+    make_thumbnail_from_png_bytes, probe_file_entry_status, read_file_image_path,
+    sniff_image_header,
 };
 
 /// 默认文件条目上限。

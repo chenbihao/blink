@@ -507,8 +507,8 @@ enum ClipboardEntry {
 /// - `title`：单文件用文件名；多文件「首文件名 +N」（数量语义与语言无关）
 /// - `subtitle` 「N 分钟前 · M 个文件 · 悬浮查看」（zh/en）
 /// - `action` = `RunAction { id: "copy_clipboard_files", arg: 条目id }`
-///   前端识别后走 `run_builtin_action` 写回 CF_HDROP（Capability 绑定条目引用，
-///   不接受 UI 任意路径列表）
+///   回车走 `run_builtin_action` 写回 CF_HDROP（绑定条目引用；内容动作集的
+///   `Paths` 句柄另走 `paths`，写回前过同一道路径形态校验——0.31.1）
 /// - `source` = "clipboard"（前端白名单已含）
 fn to_file_search_item(meta: ClipboardFileMeta, index: usize, lang: &str) -> SearchItem {
     let title = if meta.file_count > 1 {

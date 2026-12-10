@@ -1,6 +1,7 @@
-//! 0.31.0 内容动作集的主窗接入回归：图片条目右键由后端目录驱动。
-//! 菜单内容与 Rust 序列化 wire fixture 共用同一份核对；IPC 只传身份不传字节；
-//! 结果策略（handoff / done / text）与竞态（旧代次点击、迟到结果）按约定承接。
+//! 内容动作集的主窗接入回归（0.31.0 图片；0.31.1 文本与文件）：带条目身份的结果
+//! 右键由后端目录驱动。菜单内容与 Rust 序列化 wire fixture 共用同一份核对；IPC 只传
+//! 身份不传字节；结果策略（handoff / done / text）与竞态（旧代次点击、迟到结果、
+//! 选择变化）按约定承接。
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -13,27 +14,50 @@ const strip = source => source
 const source = strip(readFileSync(new URL('./contextmenu.js', import.meta.url), 'utf8'))
     .replace('import("../shared/tauri.js")', 'Promise.resolve({listen})');
 const contentMenu = strip(readFileSync(new URL('../shared/content-menu.js', import.meta.url), 'utf8'));
-// 该 fixture 同时由 Rust 测试比对真实序列化 wire（cargo test -p blink-domain content_action）。
-const catalog = JSON.parse(readFileSync(new URL('../shared/fixtures/content-actions-image.json', import.meta.url), 'utf8'));
+// 两份 fixture 同时由 Rust 测试比对真实序列化 wire（cargo test -p blink-domain content_action）。
+const imageCatalog = JSON.parse(readFileSync(new URL('../shared/fixtures/content-actions-image.json', import.meta.url), 'utf8'));
+const textFileCatalog = JSON.parse(readFileSync(new URL('../shared/fixtures/content-actions-text-file.json', import.meta.url), 'utf8'));
+const catalogs = {image: imageCatalog.zh, text: textFileCatalog.text_plain.zh, file: textFileCatalog.file_other.zh};
+
 const imageRef = {kind: 'image', id: 'img-1'};
-const entryActions = [{kind: 'run', runId: 'copy_clipboard_image', hint: 'menu.copy', runArg: imageRef.id}];
+const textRef = {kind: 'text', id: 't1'};
+const fileRef = {kind: 'file', id: 'f1'};
+/** 条目自带的 `AppEntry.actions`：回车 / 点击走它们；右键菜单由目录驱动时不重复出项。 */
+const entryActions = {
+    image: ref => [{kind: 'run', runId: 'copy_clipboard_image', hint: 'menu.copy', runArg: ref.id}],
+    file: ref => [{kind: 'run', runId: 'copy_clipboard_files', runArg: {id: ref.id}}],
+    text: ref => [
+        {kind: 'copy', hint: 'menu.copy', hitId: ref.id},
+        {kind: 'run', runId: 'edit_text_item', hint: 'menu.edit', runArg: {originRef: ref.id}},
+        {kind: 'run', runId: 'pin_text_item', hint: 'menu.sticky', runArg: {originRef: ref.id}},
+    ],
+};
+const PIN_AND_DELETE = ['menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.delete'];
 
 /**
  * @param {object} [options]
+ * @param {object} [options.ref] 右键的条目（缺省为图片条目）
+ * @param {Array|undefined} [options.refs] 选择集（缺省为单项 `[ref]`；多项时批量菜单接管）
  * @param {boolean} [options.inClipboard]
- * @param {Array|Function|Error|undefined} [options.actions] `content_actions` 的返回；缺省为共享 fixture
+ * @param {Array} [options.entry] 条目自带的 actions（缺省按条目类型给出）
+ * @param {Array|Function|Error|undefined} [options.actions] `content_actions` 的返回；缺省按条目类型取共享 fixture
  * @param {object|Function} [options.outcome] `run_content_action` 的返回（handoff / done / text）
  * @param {object} [options.failure] `run_content_action` 抛出的结构化错误
  * @param {object} [options.overrides] 覆盖注入 contextmenu.js 的依赖
  */
 async function setup(options = {}) {
-    const {inClipboard = true, failure, overrides = {}} = options;
+    const {ref = imageRef, refs, inClipboard = true, failure, overrides = {}} = options;
     const outcome = options.outcome ?? {kind: 'handoff'};
-    const actions = 'actions' in options ? options.actions : catalog.zh;
+    const entry = 'entry' in options ? options.entry : entryActions[ref.kind](ref);
+    const actions = 'actions' in options ? options.actions : catalogs[ref.kind];
+    let selection = (refs ?? [ref]).map(item => ({...item}));
+    // 选择集变化推进 revision：派生会话按 epoch + revision 判定快照是否仍有效。
+    let revision = 7;
     const events = new Map(), ipc = [], calls = [];
     const clipboardMode = {
-        isActive: () => inClipboard, hasSelection: () => true, prepareContextMenu() {},
-        getSelectionSnapshot: () => ({refs: [imageRef], keys: [entryModel.refKey(imageRef)], epoch: 3, revision: 7}),
+        isActive: () => inClipboard, hasSelection: () => selection.length > 0, prepareContextMenu() {},
+        getSelectionSnapshot: () => ({refs: selection.map(item => ({...item})), keys: selection.map(entryModel.refKey),
+            epoch: 3, revision}),
         clearSelection() {}, reloadList: options => calls.push({id: 'reload', options}),
     };
     const context = vm.createContext({
@@ -44,13 +68,14 @@ async function setup(options = {}) {
         listen: (name, callback) => events.set(name, callback),
         getContentActions: source => context.invoke('content_actions', {source}),
         runContentAction: (source, actionId) => context.invoke('run_content_action', {source, actionId}),
+        recordClipboardHit: id => {calls.push({id: 'hit', ref: id}); return Promise.resolve();},
         copyToClipboard: async text => context.invoke('copy_to_clipboard', {text}),
         openContentEditor: async request => {calls.push({id: 'editor', request});},
         invoke: async (command, args) => {
             ipc.push({command, args});
             if (command === 'content_actions') {
                 if (actions instanceof Error) throw actions;
-                return typeof actions === 'function' ? actions() : actions === undefined ? undefined : structuredClone(actions);
+                return typeof actions === 'function' ? actions(args) : actions === undefined ? undefined : structuredClone(actions);
             }
             if (command === 'run_content_action') {
                 if (failure) throw failure;
@@ -59,8 +84,10 @@ async function setup(options = {}) {
         },
         normalizeError: error => error?.code ? error : {code: 'unknown_error', message: String(error), retryable: false},
         runBuiltinAction: async () => calls.push({id: 'run_builtin_action'}),
-        t: (key, values) => key + (values?.count ? ':' + values.count : ''), getLang: () => 'zh',
-        parseColor: () => null, resultsEl: {contains: () => true}, queryEl: {},
+        // `count` 用于批量菜单；`{action, text}` 是打开类目录行的“动作 + 目标摘要”模板。
+        t: (key, values) => key + (values?.count ? ':' + values.count
+            : values?.action ? ':' + values.action + ':' + values.text : ''),
+        getLang: () => 'zh', parseColor: () => null, resultsEl: {contains: () => true}, queryEl: {},
         activateItem: () => calls.push({id: 'activate'}),
         hideWindow: () => calls.push({id: 'hide'}),
         showFeedback: (message, options) => calls.push({id: 'feedback', message, options}),
@@ -74,17 +101,20 @@ async function setup(options = {}) {
     await Promise.resolve();
     return {
         events, ipc, calls, context,
-        open() {
+        set refs(value) {selection = value.map(item => ({...item})); revision += 1;},
+        /** 右键指定条目（缺省为本会话的条目）。 */
+        open(target = ref) {
             const li = {isConnected: true,
-                dataset: {source: 'clipboard', clipboardKind: imageRef.kind, clipboardId: imageRef.id,
-                    actions: JSON.stringify(entryActions)},
+                dataset: {source: 'clipboard', clipboardKind: target.kind, clipboardId: target.id,
+                    actions: JSON.stringify(entryActions[target.kind](target))},
                 closest() {return this;}, querySelector: () => null};
             events.get('contextmenu')({target: li, preventDefault() {}});
+            return li;
         },
         items: () => JSON.parse(vm.runInContext('JSON.stringify(currentItems)', context)),
         menus: () => ipc.filter(call => call.command === 'show_context_menu').map(call => JSON.parse(call.args.items)),
         settle: () => new Promise(resolve => setImmediate(resolve)),
-        /** 打开图片条目菜单，等目录回流后点击指定标题的目录项。 */
+        /** 打开条目菜单，等目录回流后点击指定标题的目录项。 */
         async choose(label) {
             this.open();
             await this.settle();
@@ -99,14 +129,16 @@ async function setup(options = {}) {
 
 const plain = value => JSON.parse(JSON.stringify(value));
 const labels = items => items.filter(item => !item.separator).map(item => item.label);
+const runArgs = h => plain(h.ipc.find(call => call.command === 'run_content_action')?.args);
+
+// ── 图片（0.31.0）────────────────────────────────────────────────────────────
 
 test('目录行按组分隔、保持目录先后，主窗菜单保持纯文本', async () => {
     const h = await setup();
     h.open();
     await h.settle();
     const menu = h.items();
-    assert.deepEqual(labels(menu), [...catalog.zh.map(action => action.title),
-        'menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.delete'],
+    assert.deepEqual(labels(menu), [...catalogs.image.map(action => action.title), ...PIN_AND_DELETE],
         '内容动作在前，其后是置顶档位与删除');
     const index = label => menu.findIndex(item => item.label === label);
     // 四个内容组之间各有分隔线；内容组与基础菜单之间也有。
@@ -124,7 +156,7 @@ test('IPC 只传条目身份；不再签发附件引用或预读 AI 开关', asy
     h.open();
     await h.settle();
     assert.deepEqual(plain(h.ipc.find(call => call.command === 'content_actions').args),
-        {source: {kind: 'clipboard', entry: {kind: 'image', id: 'img-1'}}});
+        {source: {kind: 'clipboard', entry: imageRef}});
     assert.deepEqual([...new Set(h.ipc.map(call => call.command))].sort(),
         ['content_actions', 'show_context_menu']);
     h.events.get('shown')();
@@ -133,10 +165,10 @@ test('IPC 只传条目身份；不再签发附件引用或预读 AI 开关', asy
 });
 
 test('英文目录原样下发：标题不在前端翻译', async () => {
-    const h = await setup({actions: catalog.en});
+    const h = await setup({actions: imageCatalog.en});
     h.open();
     await h.settle();
-    assert.deepEqual(labels(h.items()).slice(0, catalog.en.length), catalog.en.map(action => action.title));
+    assert.deepEqual(labels(h.items()).slice(0, imageCatalog.en.length), imageCatalog.en.map(action => action.title));
 });
 
 test('慢目录先给加载占位与基础菜单，结果回流更新同一菜单并推进代次', async t => {
@@ -149,7 +181,7 @@ test('慢目录先给加载占位与基础菜单，结果回流更新同一菜�
     assert.equal(initial[0].label, 'content.loading');
     assert.equal(initial[0].disabled, true);
     assert.ok(initial.some(item => item.label === 'menu.delete'), '基础操作随后可用');
-    finish(catalog.zh);
+    finish(catalogs.image);
     await h.settle();
     assert.equal(h.menus().length, 2);
     const updated = h.menus()[1];
@@ -167,7 +199,7 @@ test('加载占位期间的点击不执行任何动作；旧代次点击被拒�
     const initial = h.menus()[0];
     h.events.get('action')({payload: {actionId: 1, menuId: initial[0].menuId, generation: initial[0].generation}});
     assert.equal(h.ipc.filter(call => call.command === 'run_content_action').length, 0);
-    finish(catalog.zh);
+    finish(catalogs.image);
     await h.settle();
     h.events.get('action')({payload: {actionId: 0, menuId: initial[0].menuId, generation: initial[0].generation}});
     assert.equal(h.ipc.filter(call => call.command === 'run_content_action').length, 0, '旧代次点击不执行新位置的动作');
@@ -175,14 +207,8 @@ test('加载占位期间的点击不执行任何动作；旧代次点击被拒�
 
 test('点击目录项经 run_content_action 执行；handoff 时主窗让位', async () => {
     const h = await setup();
-    h.open();
-    await h.settle();
-    const menu = h.items();
-    const index = menu.findIndex(item => item.label === '问 AI');
-    h.events.get('action')({payload: {actionId: index, menuId: menu[index].menuId, generation: menu[index].generation}});
-    await h.settle();
-    assert.deepEqual(plain(h.ipc.find(call => call.command === 'run_content_action').args),
-        {source: {kind: 'clipboard', entry: {kind: 'image', id: 'img-1'}}, actionId: 'image.ask_ai'});
+    await h.choose('问 AI');
+    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: imageRef}, actionId: 'image.ask_ai'});
     assert.deepEqual(h.calls.map(call => call.id), ['hide']);
 });
 
@@ -249,13 +275,16 @@ test('写剪贴板失败按复制失败提示，不谎报已复制', async () =>
 });
 
 test('目录返回空或异常形态时还原基础菜单；读取失败显示不可点击失败态', async () => {
-    for (const actions of [[], undefined, {unexpected: true}]) {
-        const h = await setup({actions});
-        h.open();
-        await h.settle();
-        assert.deepEqual(labels(h.items()), ['menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.delete']);
+    for (const ref of [imageRef, textRef, fileRef]) {
+        for (const actions of [[], undefined, {unexpected: true}]) {
+            const h = await setup({ref, actions});
+            h.open();
+            await h.settle();
+            assert.deepEqual(labels(h.items()), PIN_AND_DELETE, `${ref.kind}: ${JSON.stringify(actions)}`);
+        }
     }
-    const failed = await setup({actions: new Error('db down')});    failed.open();
+    const failed = await setup({ref: textRef, actions: new Error('db down')});
+    failed.open();
     await failed.settle();
     const menu = failed.items();
     assert.equal(menu[0].label, 'content.failed');
@@ -268,7 +297,7 @@ test('目录加载前条目被移除或切换到别的条目，迟到结果不�
     const h = await setup({actions: () => new Promise(resolve => {finish = resolve;})});
     h.open();
     h.events.get('closed')({payload: {menuId: h.items()[0].menuId}});
-    finish(catalog.zh);
+    finish(catalogs.image);
     await h.settle();
     assert.deepEqual(h.menus(), []);
 });
@@ -283,4 +312,242 @@ test('contentMenuRows：组间分隔、组内保持先后、非数组按空目�
     assert.deepEqual(plain(result.map(row => row.separator ? '|' : row.action.id)), ['a', '|', 'b', 'c', '|', 'd']);
     assert.deepEqual(plain(rows([])), []);
     assert.deepEqual(plain(rows(null)), []);
+});
+
+// ── 文本（0.31.1）────────────────────────────────────────────────────────────
+
+test('文本条目菜单由目录驱动：条目自带的复制 / 编辑 / 便签不重复出项，普通搜索里同样提供', async () => {
+    for (const inClipboard of [true, false]) {
+        const h = await setup({ref: textRef, inClipboard});
+        h.open();
+        await h.settle();
+        const menu = h.items();
+        assert.deepEqual(labels(menu), ['编辑', '翻译', '钉为便签', '问 AI', '复制', ...PIN_AND_DELETE]);
+        const byLabel = label => menu.find(item => item.label === label);
+        assert.equal(byLabel('编辑').shortcut, 'Alt+E');
+        assert.equal(byLabel('钉为便签').shortcut, 'Alt+S');
+        assert.equal(byLabel('复制').shortcut, inClipboard ? 'Ctrl+C' : undefined,
+            '普通搜索里 Ctrl+C 留给输入框的原生复制');
+        assert.ok(!h.ipc.some(call => call.command === 'get_clipboard_item_actions'
+            || call.command === 'report_clipboard_item_action'), '不再走旧的条目派生与遥测命令');
+    }
+});
+
+test('目录在首屏预算内回流时只弹一次最终菜单', async () => {
+    const h = await setup({ref: textRef});
+    h.open();
+    assert.equal(h.menus().length, 0, '预算内不先显示 loading');
+    await h.settle();
+    assert.equal(h.menus().length, 1);
+    const menu = h.menus()[0];
+    assert.equal(menu[0].label, '编辑');
+    assert.equal(menu[0].generation, 1, '目录组更新推进内容代次');
+    assert.ok(menu.every(item => item.icon === undefined), '主窗菜单保持纯文本');
+    assert.equal(menu.at(-1).label, 'menu.delete');
+});
+
+test('链接文本：打开链接行带目标摘要，点击经 run_content_action 打开后主窗让位', async () => {
+    const h = await setup({ref: textRef, actions: textFileCatalog.text_url.zh});
+    await h.choose('menu.content_target:打开链接:https://example.com/page');
+    assert.deepEqual(plain(h.ipc.find(call => call.command === 'content_actions').args),
+        {source: {kind: 'clipboard', entry: textRef}});
+    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: textRef}, actionId: 'text.open_url'});
+    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+    assert.ok(!h.calls.some(call => call.id === 'run_builtin_action'), '不再经 run_builtin_action 转发');
+});
+
+test('打开类目标摘要超长时截断；路径文本出打开路径与资源管理器定位', async () => {
+    const long = 'https://example.com/' + 'a'.repeat(200);
+    const actions = textFileCatalog.text_url.zh.map(action => action.target ? {...action, target: long} : action);
+    const h = await setup({ref: textRef, actions});
+    h.open();
+    await h.settle();
+    const label = h.items()[0].label;
+    assert.ok(label.startsWith('menu.content_target:打开链接:https://example.com/') && label.endsWith('…'));
+    assert.equal(label.length, 'menu.content_target:打开链接:'.length + 40 + 1);
+
+    const path = await setup({ref: textRef, actions: textFileCatalog.text_path.zh});
+    path.open();
+    await path.settle();
+    assert.deepEqual(labels(path.items()).slice(0, 3),
+        ['menu.content_target:打开路径:C:\\Users\\docs', 'menu.content_target:资源管理器定位:C:\\Users\\docs', '编辑']);
+});
+
+test('复制：回写频率加权后经 run_content_action 复制，主窗让位', async () => {
+    const h = await setup({ref: textRef});
+    await h.choose('复制');
+    assert.deepEqual(h.calls, [{id: 'hit', ref: 't1'}, {id: 'hide'}]);
+    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: textRef}, actionId: 'text.copy'});
+});
+
+test('编辑与钉为便签经 run_content_action 执行；让位前选择已变则不隐藏', async () => {
+    for (const [label, actionId] of [['编辑', 'text.edit'], ['钉为便签', 'text.sticky'], ['问 AI', 'text.ask_ai']]) {
+        const h = await setup({ref: textRef});
+        await h.choose(label);
+        assert.equal(runArgs(h)?.actionId, actionId);
+        assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+    }
+    let finish;
+    const h = await setup({ref: textRef, outcome: () => new Promise(resolve => {finish = resolve;})});
+    h.open();
+    await h.settle();
+    const menu = h.items();
+    const index = menu.findIndex(item => item.label === '编辑');
+    h.events.get('action')({payload: {actionId: index, menuId: menu[index].menuId, generation: menu[index].generation}});
+    h.refs = [{kind: 'text', id: 'new'}];
+    finish({kind: 'handoff'});
+    await h.settle();
+    assert.deepEqual(h.calls, [], '执行期间选择已变，不隐藏后来的内容');
+});
+
+test('翻译：译文写入剪贴板，提示带预览与“编辑”入口', async () => {
+    const editSource = {kind: 'capability_result', capabilityId: 'builtin_translate_translate'};
+    const h = await setup({ref: textRef, outcome: {kind: 'text', text: '你好，世界', message: '已翻译并复制', edit_source: editSource}});
+    await h.choose('翻译');
+    assert.equal(runArgs(h).actionId, 'text.translate');
+    assert.deepEqual(plain(h.ipc.find(call => call.command === 'copy_to_clipboard').args), {text: '你好，世界'});
+    const feedback = h.calls.find(call => call.id === 'feedback');
+    assert.equal(feedback.message, '已翻译并复制：你好，世界');
+    assert.deepEqual(plain(h.calls.find(call => call.id === 'reload').options), {force: true}, '译文进入历史后刷新列表');
+    feedback.options.actions[0].run();
+    await h.settle();
+    assert.deepEqual(plain(h.calls.find(call => call.id === 'editor').request), {body: '你好，世界', source: editSource});
+});
+
+test('首屏等待期间取消菜单，定时器和迟到结果均不能重开', async t => {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    let finish;
+    const h = await setup({ref: textRef, actions: () => new Promise(resolve => {finish = resolve;})});
+    h.open();
+    await Promise.resolve(); // 弹窗窗口的监听是异步注册的
+    h.events.get('hidden')();
+    t.mock.timers.tick(100);
+    finish(catalogs.text);
+    await h.settle();
+    assert.deepEqual(h.menus(), []);
+});
+
+test('菜单切换条目后，旧条目的目录结果不更新新会话', async () => {
+    let finish;
+    const h = await setup({ref: textRef, actions: args => args.source.entry.id === 't1'
+        ? new Promise(resolve => {finish = resolve;}) : catalogs.text});
+    h.open();
+    h.open({kind: 'text', id: 't2'});
+    finish(catalogs.text);
+    await h.settle();
+    const shows = h.menus();
+    assert.equal(shows.length, 1, '旧会话及 loading 不闪现，只有 t2 最终菜单');
+    assert.ok(shows[0].every(item => item.menuId === shows[0][0].menuId), '最终菜单只属于 t2 会话');
+    assert.equal(shows[0][0].label, '编辑');
+});
+
+test('初始菜单上的点击遇到目录组更新时不按新位置执行另一操作', async t => {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    let finish;
+    const h = await setup({ref: textRef, actions: () => new Promise(resolve => {finish = resolve;})});
+    h.open();
+    t.mock.timers.tick(32);
+    const initial = h.menus()[0];
+    const remove = initial.findIndex(item => item.label === 'menu.delete');
+    finish(catalogs.text);
+    await h.settle();
+    const updated = h.menus()[1];
+    assert.notEqual(updated[remove].label, 'menu.delete', '插入目录组使旧下标指向另一操作');
+    for (const generation of [initial[remove].generation, null, undefined]) {
+        h.events.get('action')({payload: {actionId: remove, menuId: initial[remove].menuId, generation}});
+    }
+    assert.deepEqual(h.ipc.map(call => call.command), ['content_actions', 'show_context_menu', 'show_context_menu']);
+});
+
+test('目录回流与点击都拒绝已改变的选择快照', async () => {
+    let finish;
+    const pending = await setup({ref: textRef, actions: () => new Promise(resolve => {finish = resolve;})});
+    pending.open();
+    pending.refs = [{kind: 'text', id: 'new'}];
+    finish(catalogs.text);
+    await pending.settle();
+    assert.deepEqual(pending.menus(), [], '锚点仍连接也不能回写旧选择');
+
+    const clicked = await setup({ref: textRef});
+    clicked.open();
+    await clicked.settle();
+    const menu = clicked.items();
+    clicked.refs = [{kind: 'text', id: 'new'}];
+    clicked.events.get('action')({payload: {actionId: 0, menuId: menu[0].menuId, generation: menu[0].generation}});
+    await clicked.settle();
+    assert.deepEqual([clicked.ipc.some(call => call.command === 'run_content_action'), clicked.calls.length], [false, 0],
+        '目录就绪后改变选择也不能执行旧目标');
+});
+
+test('多选由批量菜单接管：不注入目录组，也不请求目录', async () => {
+    const h = await setup({ref: textRef, refs: [{kind: 'text', id: 'a'}, {kind: 'text', id: 'b'}]});
+    h.open();
+    await h.settle();
+    assert.ok(!h.ipc.some(call => call.command === 'content_actions'));
+    const menu = h.menus().at(-1);
+    assert.ok(menu.some(item => item.label === 'menu.selection_copy:2'), '批量菜单照常显示');
+    assert.ok(!menu.some(item => item.label === 'content.loading'), '多选不注入目录组');
+});
+
+// ── 文件（0.31.1）────────────────────────────────────────────────────────────
+
+test('文件条目：打开与定位带路径摘要；复制路径完成即提示并刷新，复制文件标注 Ctrl+C 并让位', async () => {
+    const handoff = {kind: 'handoff'};
+    const h = await setup({ref: fileRef, outcome: args => args.actionId === 'file.copy_paths'
+        ? {kind: 'done', message: '已复制路径'} : handoff});
+    h.open();
+    await h.settle();
+    const menu = h.items();
+    assert.deepEqual(labels(menu), [
+        'menu.content_target:打开:C:\\Users\\docs', 'menu.content_target:资源管理器定位:C:\\Users\\docs',
+        '复制路径', '复制文件', ...PIN_AND_DELETE]);
+    assert.equal(menu.find(item => item.label === '复制文件').shortcut, 'Ctrl+C');
+    assert.equal(menu.find(item => item.label === '复制路径').shortcut, undefined, '复制路径不是 Ctrl+C 的语义');
+    assert.ok(!menu.some(item => item.label?.startsWith('menu.saveAsImage')), '不再有“存为图片条目”的两段式入口');
+
+    await h.choose('复制路径');
+    assert.equal(runArgs(h).actionId, 'file.copy_paths');
+    assert.deepEqual(plain(h.calls), [{id: 'feedback', message: '已复制路径', options: {type: 'success'}},
+        {id: 'reload', options: {force: true}}], '路径文本作为新条目进入历史：提示并刷新列表，主窗不隐藏');
+
+    const copied = await setup({ref: fileRef});
+    await copied.choose('复制文件');
+    assert.equal(runArgs(copied).actionId, 'file.copy');
+    assert.deepEqual(copied.calls.map(call => call.id), ['hide']);
+});
+
+test('图片文件一步继承图片动作；动图、文本文件与多文件按种类给动作', async () => {
+    const image = await setup({ref: fileRef, actions: textFileCatalog.file_image.zh});
+    image.open();
+    await image.settle();
+    const menu = image.items();
+    assert.ok(!menu.some(item => item.label === '另存为…'), '文件已在磁盘上，不提供另存为');
+    assert.equal(menu.find(item => item.label === '保存到剪贴板').shortcut, undefined,
+        '文件条目的 Ctrl+C 是“复制文件”');
+    assert.equal(menu.find(item => item.label === '复制文件').shortcut, 'Ctrl+C');
+    const pin = menu.findIndex(item => item.label === '钉到桌面');
+    image.events.get('action')({payload: {actionId: pin, menuId: menu[pin].menuId, generation: menu[pin].generation}});
+    await image.settle();
+    assert.deepEqual(runArgs(image), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'image.pin'});
+    assert.deepEqual(image.calls.map(call => call.id), ['hide']);
+
+    const titles = async key => {
+        const h = await setup({ref: fileRef, actions: textFileCatalog[key].zh});
+        h.open();
+        await h.settle();
+        return labels(h.items()).slice(0, textFileCatalog[key].zh.length);
+    };
+    // 动图仅预览：不提供需要静态解码的图片动作。
+    assert.deepEqual(await titles('file_animated'), ['打开', '资源管理器定位', '复制路径', '复制文件']
+        .map((title, index) => index < 2 ? `menu.content_target:${title}:C:\\pics\\animation.gif` : title));
+    assert.deepEqual(await titles('file_text'), ['打开', '资源管理器定位', '问 AI', '复制路径', '复制文件']
+        .map((title, index) => index < 2 ? `menu.content_target:${title}:C:\\notes\\a.md` : title));
+    assert.deepEqual(await titles('files'), ['复制路径', '复制文件']);
+});
+
+test('文本文件的“问 AI”经 run_content_action 带附件引用打开对话窗', async () => {
+    const h = await setup({ref: fileRef, actions: textFileCatalog.file_text.zh});
+    await h.choose('问 AI');
+    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'file.ask_ai'});
+    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
 });

@@ -1,0 +1,987 @@
+//! 内容动作目录的单测：目录自洽、按种类 / 开关过滤、绑参、结果投影与 wire fixture。
+
+use super::*;
+use crate::capability::{Capability, CapabilitySchema, InvokeContext};
+use std::sync::Arc;
+
+/// 前端 sprite 的图标清单——目录里写错图标名会渲染成空白，这里钉死。
+const ICON_MANIFEST: &str = include_str!("../../../../../frontend/assets/icons/manifest.json");
+
+fn icon_names() -> Vec<String> {
+    let manifest: Value = serde_json::from_str(ICON_MANIFEST).unwrap();
+    manifest["icons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|icon| icon.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn enabled() -> PreconditionSnapshot {
+    PreconditionSnapshot {
+        ai_enabled: true,
+        stt_enabled: true,
+        ..Default::default()
+    }
+}
+
+fn editor_source(capability_id: &str) -> crate::editor::SourceDescriptor {
+    crate::editor::SourceDescriptor::CapabilityResult {
+        capability_id: capability_id.to_string(),
+    }
+}
+
+/// 顶替目录里目标能力的假能力：只用来让“目标已注册且可调用”成立。
+struct Stub(&'static str);
+
+#[async_trait::async_trait]
+impl Capability for Stub {
+    fn id(&self) -> &str {
+        self.0
+    }
+    fn schema(&self) -> CapabilitySchema {
+        CapabilitySchema {
+            name: self.0.into(),
+            ..Default::default()
+        }
+    }
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: &InvokeContext<'_>,
+    ) -> Result<CapabilityResult, CapabilityError> {
+        unreachable!("目录测试不执行能力")
+    }
+}
+
+/// 内置能力 + 已注册的翻译插件能力（内置注册表不含插件能力）。
+fn with_translation() -> CapabilityRegistry {
+    let registry = CapabilityRegistry::new();
+    registry
+        .register(Arc::new(Stub("builtin_translate_translate")))
+        .unwrap();
+    registry
+}
+
+fn ids(
+    kind: ContentKind,
+    caps: &CapabilityRegistry,
+    snapshot: &PreconditionSnapshot,
+) -> Vec<&'static str> {
+    let chords = crate::chord::build_default_registry();
+    actions_for(
+        kind,
+        ContentSurface::Main,
+        snapshot,
+        caps,
+        &chords,
+        "zh",
+        None,
+    )
+    .into_iter()
+    .map(|action| action.id)
+    .collect()
+}
+
+const IMAGE_ALL: [&str; 7] = [
+    "image.edit",
+    "image.ocr",
+    "image.pin",
+    "image.stage_quick_panel",
+    "image.ask_ai",
+    "image.save_to_clipboard",
+    "image.save_as",
+];
+const FILE_BASE: [&str; 4] = ["file.open", "file.reveal", "file.copy_paths", "file.copy"];
+const TEXT_BASE: [&str; 4] = ["text.edit", "text.sticky", "text.ask_ai", "text.copy"];
+
+#[test]
+fn catalog_is_well_formed() {
+    let mut unique = std::collections::HashSet::new();
+    for action in CONTENT_ACTIONS {
+        assert!(unique.insert(action.id), "重复的动作 id: {}", action.id);
+        assert!(
+            icon_names().iter().any(|icon| icon == action.icon),
+            "{} 的图标 {} 不在前端 sprite 中",
+            action.id,
+            action.icon
+        );
+        assert_ne!(
+            action.title.0, action.title.1,
+            "{} 缺少中英文标题",
+            action.id
+        );
+        assert!(!action.kinds.is_empty(), "{} 没有适用种类", action.id);
+        match action.target {
+            ContentTarget::Capability(_) => {
+                assert!(action.bind.is_some(), "{} 缺少绑参函数", action.id)
+            }
+            ContentTarget::ContentEditor => {
+                assert!(
+                    action.bind.is_none(),
+                    "{} 是 Interaction 启动型，不应绑参",
+                    action.id
+                )
+            }
+        }
+        if matches!(action.result, ResultPolicy::Text { .. }) {
+            assert!(
+                matches!(action.target, ContentTarget::Capability(_)),
+                "{} 的文本结果只能来自能力调用",
+                action.id
+            );
+        }
+    }
+}
+
+#[test]
+fn image_on_main_lists_every_action_in_group_order() {
+    let caps = CapabilityRegistry::new();
+    assert_eq!(ids(ContentKind::Image, &caps, &enabled()), IMAGE_ALL);
+}
+
+/// 文本菜单随形态细化：URL 只多“打开链接”，文件路径多“打开路径”与“定位”。
+#[test]
+fn text_menu_follows_the_text_form() {
+    let caps = with_translation();
+    let text = |form: TextForm| ids(ContentKind::Text(form), &caps, &enabled());
+    assert_eq!(
+        text(TextForm::Plain),
+        [
+            "text.edit",
+            "text.translate",
+            "text.sticky",
+            "text.ask_ai",
+            "text.copy"
+        ]
+    );
+    assert_eq!(
+        text(TextForm::Url),
+        [
+            "text.open_url",
+            "text.edit",
+            "text.translate",
+            "text.sticky",
+            "text.ask_ai",
+            "text.copy"
+        ]
+    );
+    assert_eq!(
+        text(TextForm::FilePath),
+        [
+            "text.open_path",
+            "text.reveal",
+            "text.edit",
+            "text.translate",
+            "text.sticky",
+            "text.ask_ai",
+            "text.copy",
+        ]
+    );
+    // 翻译插件未启用（能力未注册）时不出翻译，其余文本动作不受影响。
+    let without_plugin = CapabilityRegistry::new();
+    assert_eq!(
+        ids(
+            ContentKind::Text(TextForm::Plain),
+            &without_plugin,
+            &enabled()
+        ),
+        TEXT_BASE
+    );
+}
+
+/// 文件按类型继承：静态图片一步到位；动图不提供需要静态解码的动作；音频在
+/// 0.31.2 之前只有文件动作；多文件只提供整体动作。
+#[test]
+fn file_kinds_inherit_image_actions_except_animated() {
+    let caps = CapabilityRegistry::new();
+    let file = |file_type: FileType| ids(ContentKind::File(file_type), &caps, &enabled());
+    assert_eq!(file(FileType::Other), FILE_BASE);
+    assert_eq!(
+        file(FileType::Image),
+        [
+            "file.open",
+            "file.reveal",
+            "image.edit",
+            "image.ocr",
+            "image.pin",
+            "image.stage_quick_panel",
+            "image.ask_ai",
+            "image.save_to_clipboard",
+            "file.copy_paths",
+            "file.copy",
+        ],
+        "单图片文件直接提供图片动作，不再先存为图片条目；另存只对在库图片提供"
+    );
+    assert_eq!(
+        file(FileType::AnimatedImage),
+        FILE_BASE,
+        "动图只提供不需要静态解码的动作"
+    );
+    assert_eq!(
+        file(FileType::Audio),
+        FILE_BASE,
+        "音频动作集在 0.31.2 接入之前只有文件动作"
+    );
+    assert_eq!(
+        file(FileType::Text),
+        [
+            "file.open",
+            "file.reveal",
+            "file.ask_ai",
+            "file.copy_paths",
+            "file.copy"
+        ],
+        "文本文件多一个“问 AI”（附件引用）"
+    );
+    assert_eq!(
+        ids(ContentKind::Files, &caps, &enabled()),
+        ["file.copy_paths", "file.copy"],
+        "多文件不派生单目标动作"
+    );
+}
+
+#[test]
+fn quick_panel_and_pin_surfaces_drop_their_excluded_actions() {
+    let chords = crate::chord::build_default_registry();
+    let caps = CapabilityRegistry::new();
+    let on = |surface| {
+        actions_for(
+            ContentKind::Image,
+            surface,
+            &enabled(),
+            &caps,
+            &chords,
+            "zh",
+            None,
+        )
+        .into_iter()
+        .map(|action| action.id)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        on(ContentSurface::QuickPanel),
+        [
+            "image.edit",
+            "image.ocr",
+            "image.ask_ai",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+    assert_eq!(
+        on(ContentSurface::Pin),
+        [
+            "image.edit",
+            "image.ocr",
+            "image.stage_quick_panel",
+            "image.ask_ai",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+}
+
+#[test]
+fn screenshot_chord_disables_only_pin_and_ocr() {
+    let caps = CapabilityRegistry::new();
+    let mut snapshot = enabled();
+    snapshot.disabled_chord_actions = vec!["screenshot".into()];
+    assert_eq!(
+        ids(ContentKind::Image, &caps, &snapshot),
+        [
+            "image.edit",
+            "image.stage_quick_panel",
+            "image.ask_ai",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+    // Chord 启停只看条目名单：无关条目不影响截图族的显式声明。
+    snapshot.disabled_chord_actions = vec!["edit".into(), "clipboard_history".into()];
+    assert_eq!(ids(ContentKind::Image, &caps, &snapshot), IMAGE_ALL);
+}
+
+#[test]
+fn followed_chords_are_derived_from_the_chord_targets() {
+    let caps = CapabilityRegistry::new();
+    let mut snapshot = enabled();
+    snapshot.disabled_chord_actions = vec!["chat".into()];
+    assert_eq!(
+        ids(ContentKind::Image, &caps, &snapshot),
+        [
+            "image.edit",
+            "image.ocr",
+            "image.pin",
+            "image.stage_quick_panel",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+    snapshot.disabled_chord_actions = vec![crate::quick_panel::CHORD_ID.into()];
+    assert_eq!(
+        ids(ContentKind::Image, &caps, &snapshot),
+        [
+            "image.edit",
+            "image.ocr",
+            "image.pin",
+            "image.ask_ai",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+    // 截图族的显式声明不跟随任何目标能力：禁用 screenshot 不动编辑图片。
+    let edit = find_action("image.edit").unwrap();
+    assert!(edit.requires.is_empty());
+}
+
+/// 禁用 `edit` / `sticky` / `chat` chord 条目时，对应的文本与文件动作不出现；
+/// `edit` 条目管的是内容编辑器，不牵连通用图片能力。
+#[test]
+fn edit_sticky_and_chat_chords_gate_their_text_actions() {
+    let caps = with_translation();
+    let plain = ContentKind::Text(TextForm::Plain);
+    let mut snapshot = enabled();
+    snapshot.disabled_chord_actions = vec!["edit".into()];
+    assert_eq!(
+        ids(plain, &caps, &snapshot),
+        ["text.translate", "text.sticky", "text.ask_ai", "text.copy"]
+    );
+    assert_eq!(ids(ContentKind::Image, &caps, &snapshot), IMAGE_ALL);
+    snapshot.disabled_chord_actions = vec!["sticky".into()];
+    assert_eq!(
+        ids(plain, &caps, &snapshot),
+        ["text.edit", "text.translate", "text.ask_ai", "text.copy"]
+    );
+    snapshot.disabled_chord_actions = vec!["chat".into()];
+    assert_eq!(
+        ids(plain, &caps, &snapshot),
+        ["text.edit", "text.translate", "text.sticky", "text.copy"]
+    );
+    assert_eq!(
+        ids(ContentKind::File(FileType::Text), &caps, &snapshot),
+        FILE_BASE
+    );
+}
+
+#[test]
+fn ai_switch_gates_every_ask_ai() {
+    let caps = with_translation();
+    let mut snapshot = enabled();
+    snapshot.ai_enabled = false;
+    assert_eq!(
+        ids(ContentKind::Image, &caps, &snapshot),
+        [
+            "image.edit",
+            "image.ocr",
+            "image.pin",
+            "image.stage_quick_panel",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+    assert_eq!(
+        ids(ContentKind::Text(TextForm::Plain), &caps, &snapshot),
+        ["text.edit", "text.translate", "text.sticky", "text.copy"]
+    );
+    assert_eq!(
+        ids(ContentKind::File(FileType::Text), &caps, &snapshot),
+        FILE_BASE
+    );
+}
+
+#[test]
+fn disabled_builtin_actions_filter_by_the_target_capability() {
+    let caps = with_translation();
+    let mut snapshot = enabled();
+    snapshot.disabled_builtin_actions = vec![
+        "ocr_image".into(),
+        "pin_image".into(),
+        "open_url".into(),
+        "reveal_in_explorer".into(),
+        "create_sticky".into(),
+        "copy_clipboard_file_paths".into(),
+    ];
+    assert_eq!(
+        ids(ContentKind::Image, &caps, &snapshot),
+        [
+            "image.edit",
+            "image.stage_quick_panel",
+            "image.ask_ai",
+            "image.save_to_clipboard",
+            "image.save_as"
+        ]
+    );
+    assert_eq!(
+        ids(ContentKind::Text(TextForm::Url), &caps, &snapshot),
+        ["text.edit", "text.translate", "text.ask_ai", "text.copy"]
+    );
+    assert_eq!(
+        ids(ContentKind::File(FileType::Other), &caps, &snapshot),
+        ["file.open", "file.copy"]
+    );
+}
+
+#[test]
+fn unregistered_or_uncallable_target_hides_the_action() {
+    let chords = crate::chord::build_default_registry();
+    let empty = CapabilityRegistry::try_from_entries(Vec::new()).unwrap();
+    assert!(
+        actions_for(
+            ContentKind::Image,
+            ContentSurface::Main,
+            &enabled(),
+            &empty,
+            &chords,
+            "zh",
+            None
+        )
+        .is_empty(),
+        "目标能力全部未注册时图片不出动作"
+    );
+    // “编辑”是 Interaction 启动型，没有能力可查：领域层恒通过前两道闸，
+    // 领域服务（SurfacePort）是否可用由执行器复核。
+    assert_eq!(
+        ids(ContentKind::Text(TextForm::Plain), &empty, &enabled()),
+        ["text.edit"]
+    );
+    let caps = CapabilityRegistry::new();
+    let ask = find_action("image.ask_ai").unwrap();
+    assert_eq!(
+        availability(
+            ask,
+            ContentKind::Image,
+            ContentSurface::Main,
+            &enabled(),
+            &empty,
+            &chords
+        ),
+        Err(Unavailable::Capability)
+    );
+    assert_eq!(
+        availability(
+            ask,
+            ContentKind::Image,
+            ContentSurface::Main,
+            &enabled(),
+            &caps,
+            &chords
+        ),
+        Ok(())
+    );
+    // 翻译的目标是插件能力：未注册说明插件未启用，原因更具体。
+    let translate = find_action("text.translate").unwrap();
+    assert_eq!(
+        availability(
+            translate,
+            ContentKind::Text(TextForm::Plain),
+            ContentSurface::Main,
+            &enabled(),
+            &caps,
+            &chords
+        ),
+        Err(Unavailable::Plugin("builtin_translate_translate"))
+    );
+}
+
+#[test]
+fn recheck_reports_a_stable_reason_for_each_failed_gate() {
+    let chords = crate::chord::build_default_registry();
+    let caps = with_translation();
+    let ocr = find_action("image.ocr").unwrap();
+    let ask = find_action("image.ask_ai").unwrap();
+    let pin = find_action("image.pin").unwrap();
+    let edit = find_action("text.edit").unwrap();
+    let check = |action, kind, surface, snapshot: &PreconditionSnapshot| {
+        availability(action, kind, surface, snapshot, &caps, &chords)
+            .map(|_| ())
+            .unwrap_err()
+            .as_str()
+    };
+    let mut snapshot = enabled();
+    snapshot.disabled_chord_actions = vec!["screenshot".into()];
+    assert_eq!(
+        check(ocr, ContentKind::Image, ContentSurface::Main, &snapshot),
+        "chord_disabled"
+    );
+    snapshot.disabled_chord_actions = vec!["edit".into()];
+    assert_eq!(
+        check(
+            edit,
+            ContentKind::Text(TextForm::Plain),
+            ContentSurface::Main,
+            &snapshot
+        ),
+        "chord_disabled"
+    );
+    snapshot.disabled_chord_actions.clear();
+    snapshot.ai_enabled = false;
+    assert_eq!(
+        check(ask, ContentKind::Image, ContentSurface::Main, &snapshot),
+        "ai_disabled"
+    );
+    let enabled = enabled();
+    assert_eq!(
+        check(
+            pin,
+            ContentKind::Image,
+            ContentSurface::QuickPanel,
+            &enabled
+        ),
+        "surface_excluded"
+    );
+    assert_eq!(
+        check(
+            pin,
+            ContentKind::Text(TextForm::Plain),
+            ContentSurface::Main,
+            &enabled
+        ),
+        "kind_mismatch"
+    );
+    let mut disabled = enabled.clone();
+    disabled.disabled_builtin_actions = vec!["pin_image".into()];
+    assert_eq!(
+        check(pin, ContentKind::Image, ContentSurface::Main, &disabled),
+        "disabled_by_user"
+    );
+}
+
+/// 每条动作都按它声明的输入形态完成绑参——守卫绑参函数与 `input` 一致
+///（形态不符会在取值处 panic）。
+#[test]
+fn binds_every_action_with_its_declared_input() {
+    let inputs = [
+        (
+            ContentInput::Image,
+            BoundContent::Image(BoundImage {
+                image_ref: "rref_img".into(),
+                display: "图片.png".into(),
+            }),
+        ),
+        (ContentInput::Text, BoundContent::Text("正文".into())),
+        (
+            ContentInput::File,
+            BoundContent::File(BoundFile {
+                path: r"C:\pics\a.png".into(),
+                display: "a.png".into(),
+                attachment_ref: Some("rref_att".into()),
+            }),
+        ),
+        (
+            ContentInput::Paths,
+            BoundContent::Paths(vec![r"C:\a.png".into()]),
+        ),
+    ];
+    for action in CONTENT_ACTIONS {
+        let Some(bind) = action.bind else { continue };
+        let (_, input) = inputs
+            .iter()
+            .find(|(shape, _)| *shape == action.input)
+            .unwrap();
+        assert!(bind(input).is_object(), "{} 应绑出对象参数", action.id);
+    }
+}
+
+#[test]
+fn binds_each_action_to_its_target_arguments() {
+    let image = BoundContent::Image(BoundImage {
+        image_ref: "rref_img".into(),
+        display: "图片.png".into(),
+    });
+    let url = BoundContent::Text("  https://example.com/page  ".into());
+    let text = BoundContent::Text("  Hello 世界  ".into());
+    let file = BoundContent::File(BoundFile {
+        path: r"C:\pics\a.png".into(),
+        display: "a.png".into(),
+        attachment_ref: Some("rref_att".into()),
+    });
+    let paths = BoundContent::Paths(vec![r"C:\a.png".into(), r"C:\b.png".into()]);
+    let bound = |id, content: &BoundContent| {
+        let action = find_action(id).unwrap();
+        let ContentTarget::Capability(target) = action.target else {
+            panic!("{id} 不是能力调用");
+        };
+        (target, action.bind.unwrap()(content))
+    };
+    for id in [
+        "image.edit",
+        "image.pin",
+        "image.stage_quick_panel",
+        "image.save_to_clipboard",
+        "image.save_as",
+    ] {
+        assert_eq!(
+            bound(id, &image).1,
+            json!({"image_ref": "rref_img"}),
+            "{id}"
+        );
+    }
+    assert_eq!(
+        bound("image.ocr", &image),
+        (
+            "ocr_image",
+            json!({"image_ref": "rref_img", "detail": "text"})
+        )
+    );
+    assert_eq!(
+        bound("image.ask_ai", &image),
+        (
+            "open_chat",
+            json!({
+                "prefill": "",
+                "attachments": [{"kind": "image", "ref": "rref_img", "display": "图片.png"}],
+            })
+        )
+    );
+    // 打开类取 trim 后的目标；复制、翻译与便签保留原文；问 AI 的预填沿用 trim。
+    assert_eq!(
+        bound("text.open_url", &url),
+        ("open_url", json!({"url": "https://example.com/page"}))
+    );
+    assert_eq!(
+        bound("text.open_path", &text),
+        ("open_path", json!({"path": "Hello 世界"}))
+    );
+    assert_eq!(
+        bound("text.reveal", &text),
+        ("reveal_in_explorer", json!({"path": "Hello 世界"}))
+    );
+    assert_eq!(
+        bound("text.translate", &text),
+        (
+            "builtin_translate_translate",
+            json!({"text": "  Hello 世界  "})
+        )
+    );
+    assert_eq!(
+        bound("text.copy", &text),
+        ("write_clipboard", json!({"text": "  Hello 世界  "}))
+    );
+    assert_eq!(
+        bound("text.sticky", &text),
+        ("create_sticky", json!({"content": "  Hello 世界  "}))
+    );
+    assert_eq!(
+        bound("text.ask_ai", &text),
+        ("open_chat", json!({"prefill": "Hello 世界"}))
+    );
+    assert_eq!(
+        bound("file.open", &file),
+        ("open_path", json!({"path": r"C:\pics\a.png"}))
+    );
+    assert_eq!(
+        bound("file.reveal", &file),
+        ("reveal_in_explorer", json!({"path": r"C:\pics\a.png"}))
+    );
+    let list = json!({"paths": [r"C:\a.png", r"C:\b.png"]});
+    assert_eq!(
+        bound("file.copy_paths", &paths),
+        ("copy_clipboard_file_paths", list.clone())
+    );
+    assert_eq!(bound("file.copy", &paths), ("copy_clipboard_files", list));
+    assert_eq!(
+        bound("file.ask_ai", &file),
+        (
+            "open_chat",
+            json!({
+                "prefill": "",
+                "attachments": [{"kind": "text_file", "ref": "rref_att", "display": "a.png"}],
+            })
+        )
+    );
+    // 编辑是 Interaction 启动型：没有绑参，正文与来源由执行器直接读绑参输入。
+    let edit = find_action("text.edit").unwrap();
+    assert_eq!(edit.target, ContentTarget::ContentEditor);
+    assert!(edit.bind.is_none());
+}
+
+#[test]
+fn menu_wire_matches_the_fixture_shared_with_the_frontend() {
+    let chords = crate::chord::build_default_registry();
+    let wire = |surface: ContentSurface, language: &str| {
+        actions_for(
+            ContentKind::Image,
+            surface,
+            &enabled(),
+            &CapabilityRegistry::new(),
+            &chords,
+            language,
+            None,
+        )
+    };
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../frontend/js/shared/fixtures/content-actions-image.json"
+    ))
+    .unwrap();
+    // 主窗与快捷面板的菜单测试各读自己 surface 的那一份。
+    assert_eq!(
+        json!({
+            "zh": wire(ContentSurface::Main, "zh"),
+            "en": wire(ContentSurface::Main, "en"),
+            "panel": {
+                "zh": wire(ContentSurface::QuickPanel, "zh"),
+                "en": wire(ContentSurface::QuickPanel, "en"),
+            },
+        }),
+        fixture,
+        "前端菜单测试与真实 Rust 序列化共用 wire fixture"
+    );
+}
+
+#[test]
+fn text_and_file_wire_matches_the_fixture_shared_with_the_frontend() {
+    let chords = crate::chord::build_default_registry();
+    let caps = with_translation();
+    let mut wire = serde_json::Map::new();
+    for (name, kind, target) in [
+        ("text_plain", ContentKind::Text(TextForm::Plain), None),
+        (
+            "text_url",
+            ContentKind::Text(TextForm::Url),
+            Some("https://example.com/page"),
+        ),
+        (
+            "text_path",
+            ContentKind::Text(TextForm::FilePath),
+            Some(r"C:\Users\docs"),
+        ),
+        (
+            "file_other",
+            ContentKind::File(FileType::Other),
+            Some(r"C:\Users\docs"),
+        ),
+        (
+            "file_image",
+            ContentKind::File(FileType::Image),
+            Some(r"C:\pics\photo.png"),
+        ),
+        (
+            "file_animated",
+            ContentKind::File(FileType::AnimatedImage),
+            Some(r"C:\pics\animation.gif"),
+        ),
+        (
+            "file_text",
+            ContentKind::File(FileType::Text),
+            Some(r"C:\notes\a.md"),
+        ),
+        ("files", ContentKind::Files, Some(r"C:\pics\photo.png")),
+    ] {
+        wire.insert(
+            name.to_string(),
+            json!({
+                "zh": actions_for(kind, ContentSurface::Main, &enabled(), &caps, &chords, "zh", target),
+                "en": actions_for(kind, ContentSurface::Main, &enabled(), &caps, &chords, "en", target),
+            }),
+        );
+    }
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../frontend/js/shared/fixtures/content-actions-text-file.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        Value::Object(wire),
+        fixture,
+        "前端菜单测试与真实 Rust 序列化共用 wire fixture"
+    );
+}
+
+/// 打开类动作行带作用对象摘要（有界）；其余动作与未给目标时不带该字段。
+#[test]
+fn open_actions_carry_a_bounded_target_summary() {
+    let chords = crate::chord::build_default_registry();
+    let caps = CapabilityRegistry::new();
+    let long_path = format!(r"C:\{}", "长".repeat(200));
+    let rows = actions_for(
+        ContentKind::Text(TextForm::FilePath),
+        ContentSurface::Main,
+        &enabled(),
+        &caps,
+        &chords,
+        "zh",
+        Some(&format!("  {long_path}  ")),
+    );
+    let target = |id: &str| rows.iter().find(|row| row.id == id).unwrap().target.clone();
+    for id in ["text.open_path", "text.reveal"] {
+        let summary = target(id).unwrap();
+        assert_eq!(summary.chars().count(), TARGET_SUMMARY_CHARS + 1, "{id}");
+        assert!(summary.ends_with('…'), "{id}");
+        assert!(summary.starts_with("C:\\长"), "{id}: 先 trim 再截断");
+    }
+    assert_eq!(target("text.edit"), None);
+    assert_eq!(target("text.copy"), None);
+    assert!(
+        actions_for(
+            ContentKind::File(FileType::Other),
+            ContentSurface::Main,
+            &enabled(),
+            &caps,
+            &chords,
+            "zh",
+            None
+        )
+        .iter()
+        .all(|row| row.target.is_none()),
+        "调用方没给目标时不出摘要"
+    );
+    let short = actions_for(
+        ContentKind::Text(TextForm::Url),
+        ContentSurface::Main,
+        &enabled(),
+        &caps,
+        &chords,
+        "en",
+        Some("https://example.com"),
+    );
+    assert_eq!(short[0].target.as_deref(), Some("https://example.com"));
+    assert!(
+        serde_json::to_value(&rows[rows.len() - 1])
+            .unwrap()
+            .get("target")
+            .is_none(),
+        "没有摘要的行不序列化 target 字段"
+    );
+}
+
+#[test]
+fn outcomes_follow_the_result_policy_and_language() {
+    let done = find_action("image.save_to_clipboard").unwrap();
+    let ocr = find_action("image.ocr").unwrap();
+    let edit = find_action("image.edit").unwrap();
+    let result = CapabilityResult::Done {
+        summary: "已写入图片".into(),
+    };
+    assert_eq!(
+        project_result(edit, result.clone(), "zh").unwrap(),
+        ContentActionOutcome::Handoff
+    );
+    assert_eq!(
+        project_result(done, result.clone(), "en").unwrap(),
+        ContentActionOutcome::Done {
+            message: "Saved to clipboard".into()
+        }
+    );
+    // 让位：复制文本、复制文件、打开类——结果在系统剪贴板或外部窗口。
+    for id in ["text.copy", "file.copy", "text.open_url", "file.open"] {
+        assert_eq!(
+            project_result(find_action(id).unwrap(), result.clone(), "zh").unwrap(),
+            ContentActionOutcome::Handoff,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        project_result(find_action("file.copy_paths").unwrap(), result, "zh").unwrap(),
+        ContentActionOutcome::Done {
+            message: "已复制路径".into()
+        }
+    );
+
+    let text = CapabilityResult::Text {
+        content: r#"{"text":"第一行\n第二行","backend_used":"windows"}"#.into(),
+        desc: None,
+    };
+    assert_eq!(
+        project_result(ocr, text, "zh").unwrap(),
+        ContentActionOutcome::Text {
+            text: "第一行\n第二行".into(),
+            message: "已识别文字并复制".into(),
+            hint: None,
+            edit_source: editor_source("ocr_image"),
+        }
+    );
+    let degraded = CapabilityResult::Text {
+        content: r#"{"text":"你好","backend_degrade_hint":"已降级为 Windows OCR"}"#.into(),
+        desc: None,
+    };
+    assert_eq!(
+        project_result(ocr, degraded, "en").unwrap(),
+        ContentActionOutcome::Text {
+            text: "你好".into(),
+            message: "Text recognized and copied".into(),
+            hint: Some("已降级为 Windows OCR".into()),
+            edit_source: editor_source("ocr_image"),
+        }
+    );
+    // 正文不是 JSON 对象时整段即文本，不因解析失败丢内容。
+    let plain = CapabilityResult::Text {
+        content: "不是 JSON 的正文".into(),
+        desc: None,
+    };
+    assert_eq!(
+        project_result(ocr, plain, "zh").unwrap(),
+        ContentActionOutcome::Text {
+            text: "不是 JSON 的正文".into(),
+            message: "已识别文字并复制".into(),
+            hint: None,
+            edit_source: editor_source("ocr_image"),
+        }
+    );
+    assert!(matches!(
+        project_result(
+            ocr,
+            CapabilityResult::Done {
+                summary: String::new()
+            },
+            "zh"
+        ),
+        Err(CapabilityError::Internal { .. })
+    ));
+
+    // 翻译按整段取正文：译文恰好像 JSON 对象时也不能被当成字段拆掉。
+    let translate = find_action("text.translate").unwrap();
+    let translated = CapabilityResult::Text {
+        content: r#"{"text":"这不是字段"}"#.into(),
+        desc: None,
+    };
+    assert_eq!(
+        project_result(translate, translated, "zh").unwrap(),
+        ContentActionOutcome::Text {
+            text: r#"{"text":"这不是字段"}"#.into(),
+            message: "已翻译并复制".into(),
+            hint: None,
+            edit_source: editor_source("builtin_translate_translate"),
+        }
+    );
+    assert_eq!(
+        project_result(
+            translate,
+            CapabilityResult::Text {
+                content: "Hello".into(),
+                desc: Some("腾讯翻译".into())
+            },
+            "en"
+        )
+        .unwrap(),
+        ContentActionOutcome::Text {
+            text: "Hello".into(),
+            message: "Translation copied".into(),
+            hint: None,
+            edit_source: editor_source("builtin_translate_translate"),
+        }
+    );
+}
+
+#[test]
+fn outcome_serializes_as_a_tagged_payload_without_the_image() {
+    let text = ContentActionOutcome::Text {
+        text: "识别结果".into(),
+        message: "已识别文字并复制".into(),
+        hint: None,
+        edit_source: editor_source("ocr_image"),
+    };
+    assert_eq!(
+        serde_json::to_value(&text).unwrap(),
+        json!({
+            "kind": "text",
+            "text": "识别结果",
+            "message": "已识别文字并复制",
+            // “编辑”入口的来源描述符：与 open_content_editor 的 source 同一 wire。
+            "edit_source": {"kind": "capability_result", "capabilityId": "ocr_image"},
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(ContentActionOutcome::Handoff).unwrap(),
+        json!({"kind": "handoff"})
+    );
+}

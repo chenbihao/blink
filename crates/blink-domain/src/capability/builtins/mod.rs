@@ -58,7 +58,6 @@ pub mod read_sticky;
 pub mod read_text_file;
 pub mod reveal_in_explorer;
 mod quick_panel;
-pub mod save_clipboard_file_as_image;
 pub mod save_image_as; // 0.31.0：内容动作“另存为…”
 pub mod screenshot;
 pub mod search_apps;
@@ -185,11 +184,7 @@ mod tests {
     #[test]
     fn phase_0_26_9_file_entry_capabilities_are_in_inventory() {
         let registry = crate::capability::CapabilityRegistry::new();
-        for id in [
-            "copy_clipboard_files",
-            "copy_clipboard_file_paths",
-            "save_clipboard_file_as_image",
-        ] {
+        for id in ["copy_clipboard_files", "copy_clipboard_file_paths"] {
             assert!(registry.get(id).is_some(), "{id} 应通过 inventory 注册");
         }
     }

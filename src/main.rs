@@ -2224,7 +2224,6 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         // 0.20.x：pin 来源编辑器的勾按钮——编辑结果替换回原 pin 窗口
         app::commands::image_editor_apply_to_pin,
         // 0.20.4：多来源图片编辑入口
-        app::commands::open_image_editor_from_history,
         app::commands::open_image_editor_from_pin,
         app::commands::screenshot_save_replay_file,
         app::commands::screenshot_set_annotation_mode,
@@ -2420,11 +2419,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::clear_clipboard_history,
         // 0.26.9 剪贴板文件条目
         app::commands::get_clipboard_file_entry,
-        app::commands::save_clipboard_file_image,
         app::commands::get_clipboard_file_preview_status,
-        // 0.26.10 右键智能操作
-        app::commands::get_clipboard_item_actions,
-        app::commands::report_clipboard_item_action,
         app::commands::clear_clipboard_images,
         // 0.17.8: AI 权限记忆管理
         app::commands::clear_all_permission_memory,

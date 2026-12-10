@@ -136,7 +136,10 @@ pub struct AttachmentCandidates {
 // ── 内部：文本签发/预检 ──────────────────────────────────────────────────────
 
 /// 签发文本附件 ref（可信入口通用路径）：预检 → 签发 → 元数据。
-async fn sign_text_file(
+///
+/// 调用方都是可信入口（对话窗文件选择器、@ 面板的最近文件、内容动作集的
+/// “问 AI”）——路径来自用户选择或主窗右键的条目，不对 AI / MCP 开放。
+pub(crate) async fn sign_text_file(
     store: &Arc<DefaultResourceStore>,
     path: &Path,
     owner: &str,

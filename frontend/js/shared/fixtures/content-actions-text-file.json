@@ -1,0 +1,136 @@
+{
+  "text_plain": {
+    "zh": [
+      {"id": "text.edit", "title": "编辑", "icon": "pencil", "group": "open"},
+      {"id": "text.translate", "title": "翻译", "icon": "languages", "group": "transform"},
+      {"id": "text.sticky", "title": "钉为便签", "icon": "sticky-note", "group": "destinations"},
+      {"id": "text.ask_ai", "title": "问 AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "text.copy", "title": "复制", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "text.edit", "title": "Edit", "icon": "pencil", "group": "open"},
+      {"id": "text.translate", "title": "Translate", "icon": "languages", "group": "transform"},
+      {"id": "text.sticky", "title": "Sticky Note", "icon": "sticky-note", "group": "destinations"},
+      {"id": "text.ask_ai", "title": "Ask AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "text.copy", "title": "Copy", "icon": "copy", "group": "output"}
+    ]
+  },
+  "text_url": {
+    "zh": [
+      {"id": "text.open_url", "title": "打开链接", "icon": "external-link", "group": "open", "target": "https://example.com/page"},
+      {"id": "text.edit", "title": "编辑", "icon": "pencil", "group": "open"},
+      {"id": "text.translate", "title": "翻译", "icon": "languages", "group": "transform"},
+      {"id": "text.sticky", "title": "钉为便签", "icon": "sticky-note", "group": "destinations"},
+      {"id": "text.ask_ai", "title": "问 AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "text.copy", "title": "复制", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "text.open_url", "title": "Open URL", "icon": "external-link", "group": "open", "target": "https://example.com/page"},
+      {"id": "text.edit", "title": "Edit", "icon": "pencil", "group": "open"},
+      {"id": "text.translate", "title": "Translate", "icon": "languages", "group": "transform"},
+      {"id": "text.sticky", "title": "Sticky Note", "icon": "sticky-note", "group": "destinations"},
+      {"id": "text.ask_ai", "title": "Ask AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "text.copy", "title": "Copy", "icon": "copy", "group": "output"}
+    ]
+  },
+  "text_path": {
+    "zh": [
+      {"id": "text.open_path", "title": "打开路径", "icon": "folder-open", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "text.reveal", "title": "资源管理器定位", "icon": "folder-search", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "text.edit", "title": "编辑", "icon": "pencil", "group": "open"},
+      {"id": "text.translate", "title": "翻译", "icon": "languages", "group": "transform"},
+      {"id": "text.sticky", "title": "钉为便签", "icon": "sticky-note", "group": "destinations"},
+      {"id": "text.ask_ai", "title": "问 AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "text.copy", "title": "复制", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "text.open_path", "title": "Open Path", "icon": "folder-open", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "text.reveal", "title": "Reveal in Explorer", "icon": "folder-search", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "text.edit", "title": "Edit", "icon": "pencil", "group": "open"},
+      {"id": "text.translate", "title": "Translate", "icon": "languages", "group": "transform"},
+      {"id": "text.sticky", "title": "Sticky Note", "icon": "sticky-note", "group": "destinations"},
+      {"id": "text.ask_ai", "title": "Ask AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "text.copy", "title": "Copy", "icon": "copy", "group": "output"}
+    ]
+  },
+  "file_other": {
+    "zh": [
+      {"id": "file.open", "title": "打开", "icon": "external-link", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "file.reveal", "title": "资源管理器定位", "icon": "folder-search", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "复制文件", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "file.open", "title": "Open", "icon": "external-link", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "file.reveal", "title": "Reveal in Explorer", "icon": "folder-search", "group": "open", "target": "C:\\Users\\docs"},
+      {"id": "file.copy_paths", "title": "Copy Path", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
+    ]
+  },
+  "file_image": {
+    "zh": [
+      {"id": "file.open", "title": "打开", "icon": "external-link", "group": "open", "target": "C:\\pics\\photo.png"},
+      {"id": "file.reveal", "title": "资源管理器定位", "icon": "folder-search", "group": "open", "target": "C:\\pics\\photo.png"},
+      {"id": "image.edit", "title": "编辑图片", "icon": "pencil", "group": "open"},
+      {"id": "image.ocr", "title": "识别文字", "icon": "scan-text", "group": "transform"},
+      {"id": "image.pin", "title": "钉到桌面", "icon": "pin", "group": "destinations"},
+      {"id": "image.stage_quick_panel", "title": "暂存到快捷面板", "icon": "gallery-horizontal", "group": "destinations"},
+      {"id": "image.ask_ai", "title": "问 AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "image.save_to_clipboard", "title": "保存到剪贴板", "icon": "copy", "group": "output"},
+      {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "复制文件", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "file.open", "title": "Open", "icon": "external-link", "group": "open", "target": "C:\\pics\\photo.png"},
+      {"id": "file.reveal", "title": "Reveal in Explorer", "icon": "folder-search", "group": "open", "target": "C:\\pics\\photo.png"},
+      {"id": "image.edit", "title": "Edit Image", "icon": "pencil", "group": "open"},
+      {"id": "image.ocr", "title": "Recognize Text", "icon": "scan-text", "group": "transform"},
+      {"id": "image.pin", "title": "Pin to Desktop", "icon": "pin", "group": "destinations"},
+      {"id": "image.stage_quick_panel", "title": "Stash in Quick Panel", "icon": "gallery-horizontal", "group": "destinations"},
+      {"id": "image.ask_ai", "title": "Ask AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "image.save_to_clipboard", "title": "Save to Clipboard", "icon": "copy", "group": "output"},
+      {"id": "file.copy_paths", "title": "Copy Path", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
+    ]
+  },
+  "file_animated": {
+    "zh": [
+      {"id": "file.open", "title": "打开", "icon": "external-link", "group": "open", "target": "C:\\pics\\animation.gif"},
+      {"id": "file.reveal", "title": "资源管理器定位", "icon": "folder-search", "group": "open", "target": "C:\\pics\\animation.gif"},
+      {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "复制文件", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "file.open", "title": "Open", "icon": "external-link", "group": "open", "target": "C:\\pics\\animation.gif"},
+      {"id": "file.reveal", "title": "Reveal in Explorer", "icon": "folder-search", "group": "open", "target": "C:\\pics\\animation.gif"},
+      {"id": "file.copy_paths", "title": "Copy Path", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
+    ]
+  },
+  "file_text": {
+    "zh": [
+      {"id": "file.open", "title": "打开", "icon": "external-link", "group": "open", "target": "C:\\notes\\a.md"},
+      {"id": "file.reveal", "title": "资源管理器定位", "icon": "folder-search", "group": "open", "target": "C:\\notes\\a.md"},
+      {"id": "file.ask_ai", "title": "问 AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "复制文件", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "file.open", "title": "Open", "icon": "external-link", "group": "open", "target": "C:\\notes\\a.md"},
+      {"id": "file.reveal", "title": "Reveal in Explorer", "icon": "folder-search", "group": "open", "target": "C:\\notes\\a.md"},
+      {"id": "file.ask_ai", "title": "Ask AI", "icon": "sparkles", "group": "destinations"},
+      {"id": "file.copy_paths", "title": "Copy Path", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
+    ]
+  },
+  "files": {
+    "zh": [
+      {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "复制文件", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "file.copy_paths", "title": "Copy Path", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
+    ]
+  }
+}

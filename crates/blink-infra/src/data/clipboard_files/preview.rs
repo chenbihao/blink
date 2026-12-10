@@ -1,4 +1,5 @@
-//! 文件条目内容预览/入库服务（0.26.9 §5.10 悬浮预览与图片手动入库）。
+//! 文件条目内容读取服务（0.26.9 §5.10 悬浮预览；0.31.1 内容动作集按句柄取图
+//! 与文件头嗅探）。
 //!
 //! **额度模型**：
 //! - 文件 I/O（打开、属性探测、magic 嗅探、读取）走独立有界通道
@@ -113,11 +114,23 @@ pub async fn get_file_preview_by_id(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<FileImagePreview, FilePreviewError> {
-    let decoded = read_file_image(pool, id, true).await?;
+    let path = preview_entry_path(pool, id).await?;
+    let decoded = read_file_image_single(&path, true).await?;
     Ok(FileImagePreview {
         bytes: decoded.bytes,
         mime_type: decoded.mime_type,
     })
+}
+
+/// 取预览条目的单路径；条目不存在或非单路径（多文件不读内容）返回 `EntryMissing`。
+async fn preview_entry_path(pool: &SqlitePool, id: &str) -> Result<String, FilePreviewError> {
+    let item = super::get_paths_by_id(pool, id)
+        .await
+        .ok_or(FilePreviewError::EntryMissing)?;
+    match item.paths.as_slice() {
+        [single] => Ok(single.clone()),
+        _ => Err(FilePreviewError::EntryMissing),
+    }
 }
 
 /// 悬浮后按需读取单文件大小；不读内容，不扫描目录，沿用路径防护与 I/O 额度。
@@ -138,15 +151,46 @@ pub async fn get_file_size_by_id(pool: &SqlitePool, id: &str) -> Result<u64, Fil
     .await
 }
 
-/// 按条目 id 读取文件为解码图片（预览与「存为图片条目」共用）。
-///
-/// 全流程：查库（恰好单路径）→ 受限路径防御 → 有界文件 I/O 通道读取
-/// （上限+1 核验防属性检查后变大）→ magic 白名单 → 共享解码额度内原图/缩略图编码。
-pub async fn read_file_image_by_id(
-    pool: &SqlitePool,
-    id: &str,
-) -> Result<DecodedFileImage, FilePreviewError> {
-    let decoded = read_file_image(pool, id, false).await?;
+// ── 0.31.1 内容动作集按路径取图 ─────────────────────────────────────────────
+
+/// 文件头嗅探结论——只读文件头，不完整解码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageHeader {
+    /// 受支持的静态图片（PNG / JPEG / 静态 WebP）。
+    Static,
+    /// 动图（GIF / 动态 WebP）：仅预览，不做静态解码。
+    Animated,
+}
+
+/// 文件头读取上限：magic + RIFF 容器首块头部。
+const HEADER_BYTES: u64 = 64;
+
+/// 按路径嗅探图片头：内容动作集列菜单时据此区分静态图与动图，并确认内容
+/// 此刻可读（剪贴板文件条目与 `Path` 句柄都由调用方先解析出单路径）。与
+/// 预览同一套受限路径防御、有界文件 I/O 通道与 magic 白名单；I/O 通道忙或
+/// 等待超时原样返回，由调用方回退扩展名判定。
+pub async fn sniff_image_header(path: &str) -> Result<ImageHeader, FilePreviewError> {
+    let path = path.to_string();
+    file_io(&FILE_IO_WORKERS, IO_WAIT_TIMEOUT, move || {
+        read_header(&path)
+    })
+    .await
+}
+
+fn read_header(path: &str) -> Result<ImageHeader, FilePreviewError> {
+    let file = open_content_file(path).map_err(FilePreviewError::Denied)?;
+    let mut bytes = Vec::new();
+    file.take(HEADER_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FilePreviewError::Decode("read failed".into()))?;
+    formats::sniff(&bytes)
+}
+
+/// 按路径读取文件并转存为 PNG（内容动作集的图片继承）：剪贴板文件条目与
+/// `Path` 句柄都由调用方先解析出单路径，读取走与预览同一套受限路径防御、
+/// I/O 额度与解码校验。
+pub async fn read_file_image_path(path: &str) -> Result<DecodedFileImage, FilePreviewError> {
+    let decoded = read_file_image_single(path, false).await?;
     Ok(DecodedFileImage {
         png: decoded.bytes,
         width: decoded.width,
@@ -155,21 +199,14 @@ pub async fn read_file_image_by_id(
     })
 }
 
-async fn read_file_image(
-    pool: &SqlitePool,
-    id: &str,
+/// 按路径读取并解码（`preview` 为原格式直出，否则转存为 PNG）。属性、链接
+/// 目标、打开句柄与内容读取全部在同一个限流 / 超时边界内。
+async fn read_file_image_single(
+    single: &str,
     preview: bool,
 ) -> Result<PreparedFileImage, FilePreviewError> {
-    let item = super::get_paths_by_id(pool, id)
-        .await
-        .ok_or(FilePreviewError::EntryMissing)?;
-    let [single] = item.paths.as_slice() else {
-        // 多文件条目不读取内容（只展示 DB 路径列表）
-        return Err(FilePreviewError::EntryMissing);
-    };
     let path = single.to_string();
 
-    // 属性、链接目标、打开句柄与内容读取全部在同一个限流/超时边界内。
     let bytes = file_io(&FILE_IO_WORKERS, IO_WAIT_TIMEOUT, move || {
         read_bounded(&path)
     })
@@ -426,7 +463,7 @@ mod tests {
 
     #[test]
     fn decode_preview_png_rejects_non_png_magic_early() {
-        // magic 白名单在 read_file_image_by_id 内校验；此处验证解码失败路径
+        // magic 白名单在 read_file_image_path 内校验；此处验证解码失败路径
         assert!(
             decode_file_image(b"not a png at all".to_vec(), FileImageFormat::Png, true).is_err()
         );
@@ -468,10 +505,6 @@ mod tests {
     async fn missing_entry_and_multi_file_do_not_touch_fs() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         super::super::init_db(&pool).await.unwrap();
-        assert!(matches!(
-            read_file_image_by_id(&pool, "missing").await,
-            Err(FilePreviewError::EntryMissing)
-        ));
         sqlx::query(
             "INSERT INTO clipboard_files (id, paths_json, dedup_hash, file_count, first_name, created_at, source_app, payload_bytes)
              VALUES ('multi', ?1, 'h', 2, 'a', 1, NULL, 10)",
@@ -480,10 +513,6 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(matches!(
-            read_file_image_by_id(&pool, "multi").await,
-            Err(FilePreviewError::EntryMissing)
-        ));
         assert_eq!(probe_file_entry_status(&pool, "multi").await, "multi");
         assert_eq!(probe_file_entry_status(&pool, "missing").await, "missing");
         assert!(matches!(
@@ -494,6 +523,39 @@ mod tests {
             get_file_size_by_id(&pool, "missing").await,
             Err(FilePreviewError::EntryMissing)
         ));
+    }
+
+    /// 文件 I/O 通道与解码额度是进程级 static：并行用例（含占满通道验证 Busy 的
+    /// 用例）会让读取立即返回 Busy。断言确定结论的用例重试到拿到非 Busy 结果。
+    async fn past_busy<T, F>(mut call: impl FnMut() -> F) -> Result<T, FilePreviewError>
+    where
+        F: std::future::Future<Output = Result<T, FilePreviewError>>,
+    {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match call().await {
+                    Err(FilePreviewError::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .expect("文件 I/O 通道应在超时前空闲")
+    }
+
+    /// 同上：预览状态探测在通道忙时如实返回 `busy`，重试到拿到确定状态。
+    async fn probe_status(pool: &SqlitePool, id: &str) -> &'static str {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = probe_file_entry_status(pool, id).await;
+                if status != "busy" {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("文件 I/O 通道应在超时前空闲")
     }
 
     /// 真实临时 PNG 文件的预览闭环（受限路径防御允许本地盘符）。
@@ -530,18 +592,18 @@ mod tests {
         .await
         .unwrap();
 
-        let decoded = read_file_image_by_id(&pool, "f1").await.unwrap();
+        let decoded = past_busy(|| read_file_image_path(&path_str)).await.unwrap();
         assert_eq!((decoded.width, decoded.height), (2048, 512));
-        let preview = get_file_preview_by_id(&pool, "f1").await.unwrap();
+        let preview = past_busy(|| get_file_preview_by_id(&pool, "f1")).await.unwrap();
         assert_eq!(preview.mime_type, "image/png");
         assert_eq!(preview.bytes, original, "文件预览端到端保留原始 PNG");
         assert_eq!(
-            get_file_size_by_id(&pool, "f1").await.unwrap(),
+            past_busy(|| get_file_size_by_id(&pool, "f1")).await.unwrap(),
             original.len() as u64
         );
         let preview = image::load_from_memory(&preview.bytes).unwrap();
         assert_eq!((preview.width(), preview.height()), (2048, 512));
-        assert_eq!(probe_file_entry_status(&pool, "f1").await, "ok");
+        assert_eq!(probe_status(&pool, "f1").await, "ok");
 
         // 名叫 .png 的 GIF 仍按真实内容预览，并拒绝静态入库。
         let mut gif = Vec::new();
@@ -558,11 +620,11 @@ mod tests {
                 .unwrap();
         }
         std::fs::write(&path, &gif).unwrap();
-        let preview = get_file_preview_by_id(&pool, "f1").await.unwrap();
+        let preview = past_busy(|| get_file_preview_by_id(&pool, "f1")).await.unwrap();
         assert_eq!(preview.mime_type, "image/gif");
         assert_eq!(preview.bytes, gif, "保留 GIF 全部动画字节");
         assert!(matches!(
-            read_file_image_by_id(&pool, "f1").await,
+            past_busy(|| read_file_image_path(&path_str)).await,
             Err(FilePreviewError::PreviewOnly)
         ));
 
@@ -570,20 +632,77 @@ mod tests {
         gif[6..8].copy_from_slice(&5437u16.to_le_bytes());
         gif[8..10].copy_from_slice(&8467u16.to_le_bytes());
         std::fs::write(&path, &gif).unwrap();
-        assert_eq!(probe_file_entry_status(&pool, "f1").await, "ok");
+        assert_eq!(probe_status(&pool, "f1").await, "ok");
 
         // 替换为非图片内容 → NotImage（每次读取反映当前文件内容，不缓存）
         std::fs::write(&path, b"plain text bytes").unwrap();
-        assert_eq!(get_file_size_by_id(&pool, "f1").await.unwrap(), 16);
+        assert_eq!(past_busy(|| get_file_size_by_id(&pool, "f1")).await.unwrap(), 16);
         assert!(matches!(
-            read_file_image_by_id(&pool, "f1").await,
+            past_busy(|| read_file_image_path(&path_str)).await,
             Err(FilePreviewError::NotImage)
         ));
-        assert_eq!(probe_file_entry_status(&pool, "f1").await, "not_image");
+        assert_eq!(probe_status(&pool, "f1").await, "not_image");
         // 删除文件 → Missing
         let _ = std::fs::remove_file(&path);
         assert!(matches!(
-            read_file_image_by_id(&pool, "f1").await,
+            past_busy(|| read_file_image_path(&path_str)).await,
+            Err(FilePreviewError::Denied(DenyReason::Missing))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件头嗅探端到端（0.31.1）：只认真实内容不认扩展名；读不出内容时如实
+    /// 返回原因。
+    #[tokio::test]
+    async fn header_sniff_follows_the_real_file_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "blink-sniff-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.png");
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, bytes.get_ref()).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let sniff = || past_busy(|| sniff_image_header(&path_str));
+
+        assert_eq!(sniff().await.unwrap(), ImageHeader::Static);
+        let imported = past_busy(|| read_file_image_path(&path_str)).await.unwrap();
+        assert_eq!(&imported.png[..8], PNG_MAGIC.as_slice(), "转存产物是 PNG");
+
+        // 名叫 .png 的 GIF：按真实内容判为动图，转存拒绝。
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            encoder
+                .encode_frames((0..2).map(|i| {
+                    image::Frame::new(image::RgbaImage::from_pixel(
+                        2,
+                        2,
+                        image::Rgba([i, 80, 120, 255]),
+                    ))
+                }))
+                .unwrap();
+        }
+        std::fs::write(&path, &gif).unwrap();
+        assert_eq!(sniff().await.unwrap(), ImageHeader::Animated);
+        assert!(matches!(
+            past_busy(|| read_file_image_path(&path_str)).await,
+            Err(FilePreviewError::PreviewOnly)
+        ));
+
+        // 非图片内容、已删除的文件。
+        std::fs::write(&path, b"plain text bytes").unwrap();
+        assert!(matches!(sniff().await, Err(FilePreviewError::NotImage)));
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(
+            sniff().await,
             Err(FilePreviewError::Denied(DenyReason::Missing))
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -606,37 +725,35 @@ mod tests {
             .unwrap();
         let payload = bytes.into_inner();
 
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        super::super::init_db(&pool).await.unwrap();
-        let mut ids = Vec::new();
+        let mut paths = Vec::new();
         for i in 0..3 {
             let path = dir.join(format!("f{i}.png"));
             std::fs::write(&path, &payload).unwrap();
-            let id = format!("id{i}");
-            super::super::save_file(
-                &pool,
-                &super::super::ClipboardFileItem {
-                    id: id.clone(),
-                    paths: vec![path.to_string_lossy().into_owned()],
-                    created_at: i as i64,
-                    source_app: None,
-                },
-            )
-            .await
-            .unwrap();
-            ids.push(id);
+            paths.push(path.to_string_lossy().into_owned());
         }
 
-        // 先占满文件 I/O 通道（2 个 permit），第三个读取应立即 Busy 而非排队
-        let _p1 = FILE_IO_WORKERS.try_acquire().unwrap();
-        let _p2 = FILE_IO_WORKERS.try_acquire().unwrap();
+        // 先占满文件 I/O 通道（2 个 permit）。通道是全局 static，并行的其他用例
+        // 可能正占着——等它空闲再整体占满，避免把别处的占用误当成本用例的失败。
+        let (_p1, _p2) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match (FILE_IO_WORKERS.try_acquire(), FILE_IO_WORKERS.try_acquire()) {
+                    (Ok(first), Ok(second)) => break (first, second),
+                    (Ok(only), Err(_)) => drop(only),
+                    (Err(_), _) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("文件 I/O 通道应在超时前空闲");
+        // 通道占满时的读取应立即 Busy 而非排队
         assert!(matches!(
-            read_file_image_by_id(&pool, &ids[0]).await,
+            read_file_image_path(&paths[0]).await,
             Err(FilePreviewError::Busy)
         ));
-        drop(_p1);
         drop(_p2);
-        match read_file_image_by_id(&pool, &ids[0]).await {
+        drop(_p1);
+        match read_file_image_path(&paths[0]).await {
             Ok(_) => {}
             // 共享解码额度是全局 static，可能被并行用例短暂占用——IO 通道
             // 已释放、读取确实进行了即可（非 IO Busy 路径已由上面断言覆盖）

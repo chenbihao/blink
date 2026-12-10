@@ -5,7 +5,6 @@
 
 use sqlx::SqlitePool;
 pub mod history;
-pub mod item_actions;
 
 /// 剪贴板读取结果。图片优先，未读到图片时再读取文本。
 #[derive(Debug, Clone, PartialEq, Eq)]
