@@ -1,0 +1,439 @@
+//! 插件贡献内容动作的单测：声明的承接与拒绝、适用种类、四道闸、绑参与结果投影。
+
+use std::sync::Arc;
+
+use super::*;
+use crate::capability::{
+    Capability, CapabilityError, CapabilityResult, CapabilitySchema, InvokeContext,
+};
+use crate::chord::build_default_registry;
+use crate::content_action::FileType;
+use crate::content_action::catalog::{ContentActionOutcome, Unavailable, actions_for, project_with};
+use crate::content_action::TextForm;
+use crate::editor::SourceDescriptor;
+
+/// 只用来让“目标已注册且可调用”成立的假能力。
+struct Stub(&'static str);
+
+#[async_trait::async_trait]
+impl Capability for Stub {
+    fn id(&self) -> &str {
+        self.0
+    }
+    fn schema(&self) -> CapabilitySchema {
+        CapabilitySchema {
+            name: self.0.into(),
+            ..Default::default()
+        }
+    }
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: &InvokeContext<'_>,
+    ) -> Result<CapabilityResult, CapabilityError> {
+        unreachable!("目录测试不执行能力")
+    }
+}
+
+/// 可承接的三个 tool（text 结果 / done 结果 / 另有必填参数但已绑定设置），其余
+/// 各差一样：列表型结果、没配 projection、形态留给运行时推断、必填参数没绑定。
+const TOOLS: &str = r#"[
+    {"name": "summarize", "result_type": "text", "projection": {"result_shape": "text"},
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}, "max_words": {"type": "integer"}},
+                    "required": ["text"]}},
+    {"name": "shorten", "result_type": "done", "projection": {"result_shape": "done"},
+     "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+    {"name": "publish", "projection": {"result_shape": "text"},
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}, "channel": {"type": "string"}},
+                    "required": ["text", "channel"]},
+     "setting_bindings": {"channel": "channel"}},
+    {"name": "lookup", "result_type": "items", "projection": {"result_shape": "items"},
+     "parameters": {"type": "object", "properties": {"word": {"type": "string"}}}},
+    {"name": "bare",
+     "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}},
+    {"name": "inferred", "projection": {},
+     "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}},
+    {"name": "greedy", "projection": {"result_shape": "text"},
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}, "max_words": {"type": "integer"}},
+                    "required": ["text", "max_words"]}}
+]"#;
+
+const DECLS: &str = r#"[
+    {"id": "summarize", "title": {"zh": "总结", "en": "Summarize"}, "icon": "sparkles",
+     "when": "selection_non_empty", "tool": "summarize", "input": "text"},
+    {"id": "shorten", "title": "Shorten link", "icon": "not-a-real-icon",
+     "when": "clipboard_is_url", "tool": "shorten", "input": "url"},
+    {"id": "publish", "title": {"zh": "发布", "en": "Publish"}, "icon": "send",
+     "when": "selection_non_empty", "tool": "publish", "input": "text"},
+    {"id": "lookup", "title": "Lookup", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "lookup", "input": "word"},
+    {"id": "bare", "title": "Bare", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "bare", "input": "text"},
+    {"id": "inferred", "title": "Inferred", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "inferred", "input": "text"},
+    {"id": "greedy", "title": "Greedy", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "greedy", "input": "text"},
+    {"id": "bad-input", "title": "Bad input", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "summarize", "input": "max_words"},
+    {"id": "bad-tool", "title": "Bad tool", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "nope", "input": "text"},
+    {"id": "Bad_Id", "title": "Bad id", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "summarize", "input": "text"},
+    {"id": "summarize", "title": "Duplicate", "icon": "book-open",
+     "when": "selection_non_empty", "tool": "summarize", "input": "text"}
+]"#;
+
+fn manifest(tools: &str, content_actions: &str) -> PluginManifest {
+    serde_json::from_str(&format!(
+        r#"{{
+            "schema_version": 1, "id": "acme.tools",
+            "name": {{"zh": "Acme 工具", "en": "Acme Tools"}}, "version": "1.0.0",
+            "tools": {tools},
+            "content_actions": {content_actions}
+        }}"#
+    ))
+    .unwrap()
+}
+
+const ALL: [&str; 3] = ["acme_tools_summarize", "acme_tools_shorten", "acme_tools_publish"];
+
+fn registry_with(ids: &[&'static str]) -> CapabilityRegistry {
+    let registry = CapabilityRegistry::new();
+    for id in ids {
+        registry.register(Arc::new(Stub(id))).unwrap();
+    }
+    registry
+}
+
+fn ids(
+    kind: ContentKind,
+    caps: &CapabilityRegistry,
+    actions: &[PluginContentAction],
+) -> Vec<String> {
+    plugin_rows(
+        actions,
+        kind,
+        ContentSurface::Main,
+        &PreconditionSnapshot::default(),
+        caps,
+        &build_default_registry(),
+        "zh",
+    )
+    .into_iter()
+    .map(|row| row.id)
+    .collect()
+}
+
+/// 合规声明按先后成条目：id 带插件前缀、目标能力按 tool 拼出、文案可本地化、
+/// 结果策略跟随 tool 的结果形态；图标不在 sprite 里时回退为通用图标。
+#[test]
+fn valid_declarations_become_actions_in_declaration_order() {
+    let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    let ids: Vec<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "plugin.acme.tools.summarize",
+            "plugin.acme.tools.shorten",
+            "plugin.acme.tools.publish"
+        ],
+        "不合规的声明跳过，合规的按声明先后保留"
+    );
+
+    let summarize = &actions[0];
+    assert_eq!(summarize.plugin_id, "acme.tools");
+    assert_eq!(summarize.capability_id, "acme_tools_summarize");
+    assert_eq!(summarize.title("zh"), "总结");
+    assert_eq!(summarize.title("en"), "Summarize");
+    assert_eq!(summarize.plugin_name("en"), "Acme Tools");
+    assert_eq!(summarize.plugin_name("zh"), "Acme 工具");
+    assert_eq!(summarize.icon, "sparkles");
+    assert_eq!(
+        summarize.result_policy(),
+        ResultPolicy::Text {
+            message: ("已复制结果", "Result copied"),
+            extract: TextExtract::Plain,
+        }
+    );
+    assert!(
+        find_plugin_action(&actions, "plugin.acme.tools.summarize").is_some(),
+        "执行时原样回传的 id 能找回条目"
+    );
+
+    let shorten = &actions[1];
+    assert_eq!(shorten.icon, "puzzle", "未知图标回退为通用图标");
+    assert_eq!(shorten.capability_id, "acme_tools_shorten");
+    assert_eq!(
+        shorten.result_policy(),
+        ResultPolicy::Done {
+            message: ("已完成", "Done")
+        }
+    );
+    assert_eq!(
+        shorten.title("zh"),
+        "Shorten link",
+        "纯字符串标题原样返回"
+    );
+    assert_eq!(actions[2].capability_id, "acme_tools_publish");
+}
+
+/// 每种不合规各有一句能定位的原因。
+#[test]
+fn each_invalid_declaration_has_its_reason() {
+    let manifest = manifest(TOOLS, DECLS);
+    let decls: Vec<ContentActionDecl> = serde_json::from_str(DECLS).unwrap();
+    // 与 `actions_from_manifest` 同样的登记方式：只有通过的声明才登记 id。
+    let mut seen = HashSet::new();
+    let mut reasons = Vec::new();
+    for decl in &decls {
+        let reason = hostable_tool(&manifest, decl, &seen).err();
+        if reason.is_none() {
+            seen.insert(decl.id.clone());
+        }
+        reasons.push(reason);
+    }
+    assert_eq!(
+        reasons,
+        [
+            None,
+            None,
+            None,
+            Some("结果形态须为 text 或 done"),
+            Some("tool 未配置 projection 或未声明 result_shape"),
+            Some("tool 未配置 projection 或未声明 result_shape"),
+            Some("tool 另有未绑定到设置的必填参数"),
+            Some("input 不是该 tool 的字符串参数"),
+            Some("tool 不是本插件声明的 tool"),
+            Some("id 须为 1–48 位小写字母、数字或连字符"),
+            Some("id 在插件内重复"),
+        ]
+    );
+}
+
+/// 适用条件复用 `context.when` 词汇：链接只给链接文本，非空文本给任意文本；
+/// 图片与文件内容不出插件动作。
+#[test]
+fn conditions_map_onto_text_forms() {
+    let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    let caps = registry_with(&ALL);
+    assert_eq!(
+        ids(ContentKind::Text(TextForm::Plain), &caps, &actions),
+        ["plugin.acme.tools.summarize", "plugin.acme.tools.publish"]
+    );
+    assert_eq!(
+        ids(ContentKind::Text(TextForm::Url), &caps, &actions),
+        [
+            "plugin.acme.tools.summarize",
+            "plugin.acme.tools.shorten",
+            "plugin.acme.tools.publish"
+        ]
+    );
+    assert!(ids(ContentKind::Image, &caps, &actions).is_empty());
+    assert!(ids(ContentKind::Files, &caps, &actions).is_empty());
+    assert!(
+        ids(ContentKind::File(FileType::Text), &caps, &actions).is_empty(),
+        "文件条目不派生文本动作，插件动作同样不出"
+    );
+
+    let path_only = actions_from_manifest(&manifest(
+        TOOLS,
+        r#"[{"id": "open", "title": "Open", "icon": "folder-open", "when": "clipboard_is_file_path",
+            "tool": "shorten", "input": "url"}]"#,
+    ));
+    assert_eq!(
+        ids(ContentKind::Text(TextForm::FilePath), &caps, &path_only),
+        ["plugin.acme.tools.open"]
+    );
+    assert!(ids(ContentKind::Text(TextForm::Url), &caps, &path_only).is_empty());
+}
+
+/// 与内置条目过同一套四道闸：目标能力未注册（插件禁用 / 卸载后已撤销）就不出，
+/// 原因比“能力不可用”更具体；注册后排在独立的插件分组。
+#[test]
+fn plugin_rows_share_the_four_gates_with_builtin_actions() {
+    let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    let chords = build_default_registry();
+    let snapshot = PreconditionSnapshot::default();
+
+    let revoked = CapabilityRegistry::new();
+    assert!(
+        ids(ContentKind::Text(TextForm::Url), &revoked, &actions).is_empty(),
+        "插件禁用后能力已撤销：不出"
+    );
+    assert_eq!(
+        availability(
+            &actions[0],
+            ContentKind::Text(TextForm::Plain),
+            ContentSurface::Main,
+            &snapshot,
+            &revoked,
+            &chords
+        ),
+        Err(Unavailable::Plugin("acme_tools_summarize".into()))
+    );
+
+    let caps = registry_with(&ALL);
+    let url = ContentKind::Text(TextForm::Url);
+    // 内置注册表自带内置能力：内置行按分组在前，插件行紧随其后（调用方追加）。
+    let mut menu = actions_for(
+        url,
+        ContentSurface::Main,
+        &snapshot,
+        &CapabilityRegistry::new(),
+        &chords,
+        "zh",
+        None,
+    );
+    menu.extend(plugin_rows(
+        &actions,
+        url,
+        ContentSurface::Main,
+        &snapshot,
+        &caps,
+        &chords,
+        "en",
+    ));
+    assert_eq!(
+        serde_json::to_value(&menu).unwrap(),
+        serde_json::json!([
+            {"id": "text.open_url", "title": "打开链接", "icon": "external-link", "group": "open"},
+            {"id": "text.edit", "title": "编辑", "icon": "pencil", "group": "open"},
+            {"id": "text.sticky", "title": "钉为便签", "icon": "sticky-note", "group": "destinations"},
+            {"id": "text.copy", "title": "复制", "icon": "copy", "group": "output"},
+            {"id": "plugin.acme.tools.summarize", "title": "Summarize", "icon": "sparkles", "group": "plugins"},
+            {"id": "plugin.acme.tools.shorten", "title": "Shorten link", "icon": "puzzle", "group": "plugins"},
+            {"id": "plugin.acme.tools.publish", "title": "Publish", "icon": "send", "group": "plugins"},
+        ]),
+        "wire 形状与内置行一致，插件分组排在内置分组之后"
+    );
+    // 内容动作的三个 surface 一致提供。
+    for surface in [ContentSurface::Main, ContentSurface::QuickPanel, ContentSurface::Pin] {
+        assert_eq!(
+            plugin_rows(
+                &actions,
+                url,
+                surface,
+                &snapshot,
+                &caps,
+                &chords,
+                "zh"
+            )
+            .len(),
+            3,
+            "{surface:?}"
+        );
+    }
+}
+
+/// `text_is_non_target_lang` 在种类之外再看正文：目标语言由调用方解析，判定与
+/// Context 触发规则同一套启发式；其余条件恒成立。
+#[test]
+fn language_condition_looks_at_the_text() {
+    let actions = actions_from_manifest(&manifest(
+        TOOLS,
+        r#"[
+        {"id": "translate", "title": "Translate", "icon": "languages", "when": "text_is_non_target_lang",
+         "tool": "summarize", "input": "text"},
+        {"id": "summarize", "title": "Summarize", "icon": "sparkles", "when": "selection_non_empty",
+         "tool": "summarize", "input": "text"}
+    ]"#,
+    ));
+    let english = "this is a longer english sentence";
+    let translate = find_plugin_action(&actions, "plugin.acme.tools.translate").unwrap();
+    assert!(text_condition_met(translate, english, "zh"), "英文文本值得翻成中文");
+    assert!(!text_condition_met(translate, english, "en"), "已是目标语言不出");
+    assert!(
+        !text_condition_met(translate, "https://example.com", "zh"),
+        "链接不按待翻译文本处理（沿用判定器）"
+    );
+    let summarize = find_plugin_action(&actions, "plugin.acme.tools.summarize").unwrap();
+    assert!(text_condition_met(summarize, english, "en"));
+    assert!(text_condition_met(summarize, "", "zh"));
+}
+
+/// 绑参只把正文交给声明的参数：不 trim、不带别的参数。
+#[test]
+fn binding_hands_the_text_to_the_declared_parameter() {
+    let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    assert_eq!(
+        actions[0].bind("  hi  "),
+        serde_json::json!({"text": "  hi  "})
+    );
+    assert_eq!(
+        actions[1].bind("https://example.com"),
+        serde_json::json!({"url": "https://example.com"})
+    );
+}
+
+/// 参考示例必须始终可承接：示例腐烂（tool 改名、projection 缺失）在这里早期
+/// 暴露，手动验证插件内容动作时不必先排查示例本身。examples 只在 dev 加载。
+#[test]
+#[cfg(debug_assertions)]
+fn shout_example_declares_a_hostable_content_action() {
+    let plugins =
+        crate::plugin::load_builtin_plugins(&crate::plugin::examples_plugins_dir(), None);
+    let shout = plugins
+        .iter()
+        .find(|plugin| plugin.id() == "example.shout")
+        .expect("应从 examples 发现 shout 示例");
+    let actions = actions_from_manifest(shout.manifest());
+    assert_eq!(actions.len(), 1, "示例声明的那一条应可承接");
+    assert_eq!(actions[0].id, "plugin.example.shout.shout");
+    assert_eq!(actions[0].capability_id, "example_shout_uppercase");
+    assert_eq!((actions[0].title("zh").as_str(), actions[0].icon), ("转成大写", "zap"));
+    assert_eq!(actions[0].bind("hi"), serde_json::json!({"text": "hi"}));
+    assert_eq!(
+        actions[0].result_policy(),
+        ResultPolicy::Text {
+            message: ("已复制结果", "Result copied"),
+            extract: TextExtract::Plain,
+        }
+    );
+}
+
+/// 结果投影与内置条目同一套：text 结果带出处进轻提示，done 结果只提示。
+#[test]
+fn plugin_results_project_like_builtin_results() {
+    let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    let summarize = &actions[0];
+    assert_eq!(
+        project_with(
+            summarize.result_policy(),
+            &summarize.id,
+            &summarize.capability_id,
+            CapabilityResult::Text {
+                content: "一句话总结".into(),
+                desc: Some("Acme".into()),
+            },
+            "zh",
+        )
+        .unwrap(),
+        ContentActionOutcome::Text {
+            text: "一句话总结".into(),
+            message: "已复制结果".into(),
+            hint: None,
+            edit_source: SourceDescriptor::CapabilityResult {
+                capability_id: "acme_tools_summarize".into(),
+            },
+        }
+    );
+    let shorten = &actions[1];
+    assert_eq!(
+        project_with(
+            shorten.result_policy(),
+            &shorten.id,
+            &shorten.capability_id,
+            CapabilityResult::Done {
+                summary: "ok".into()
+            },
+            "en",
+        )
+        .unwrap(),
+        ContentActionOutcome::Done {
+            message: "Done".into()
+        }
+    );
+}

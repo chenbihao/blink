@@ -9,16 +9,21 @@ use std::sync::{Arc, Mutex};
 
 use blink_domain::clipboard::history::{ClipboardEntryKind, ClipboardEntryRef};
 use blink_domain::content_action::{
-    BoundContent, ContentActionOutcome, ContentKind, ContentSource, ContentSurface, FileType,
-    HeaderSniff, PreconditionSnapshot, TextForm, find_action,
+    BoundContent, ContentActionGroup, ContentActionOutcome, ContentKind, ContentSource,
+    ContentSurface, FileType, HeaderSniff, PluginContentAction, PreconditionSnapshot, TextForm,
+    actions_from_manifest, find_action, find_plugin_action,
 };
+use blink_domain::plugin::{PluginEngine, PluginHandle, PluginManifest, PluginSettingResolver};
 use blink_domain::editor::{OpenEditorRequest, SourceDescriptor};
 use blink_infra::data::DbPools;
 use blink_infra::platform::fs_guard::DenyReason;
 use sqlx::sqlite::SqlitePoolOptions;
 
 use super::CALLER_WINDOW;
-use super::execute::{ContentEditorLauncher, Evaluator, Executor, SttPrimer};
+use super::execute::{
+    ActionConfirmer, ConfirmPrompt, ContentEditorLauncher, Evaluator, Executor, PinWindowHost,
+    SttPrimer,
+};
 use super::resolve::{Material, ResolveError, prepare, resolve};
 use crate::app::command_error::CommandError;
 use crate::app::domain_env::test_support::FakeDomainEnv;
@@ -28,7 +33,8 @@ use crate::domain::capability::policy::{
 };
 use crate::domain::capability::{
     AiDefault, Capability, CapabilityError, CapabilityPolicy, CapabilityRegistry, CapabilityResult,
-    CapabilitySchema, ConfirmationPolicy, DangerClass, InvokeContext, McpDefault, OriginSet,
+    CapabilitySchema, ConfirmationPolicy, DangerClass, InvocationOrigin, InvokeContext,
+    McpDefault, OriginSet,
 };
 use crate::domain::chord::{ChordRegistry, build_default_registry};
 use crate::domain::resource::{DefaultResourceStore, ResourceRef, ResourceUse};
@@ -37,7 +43,7 @@ use serde_json::{Value, json};
 
 // ── 测试替身 ─────────────────────────────────────────────────────────────────
 
-/// 内存四库 + 可控的文件头结论、音频前检结论与面板图片。
+/// 内存四库 + 可控的文件头结论、音频前检结论、面板图片与贴图窗口。
 struct FakeStore {
     pools: DbPools,
     /// `Some` 强制文件头结论（不读磁盘）；`None` 走真实嗅探。
@@ -45,6 +51,8 @@ struct FakeStore {
     /// `Some` 强制音频前检结论；`None` 走真实的签发前检。
     audio_probe: Mutex<Option<HeaderSniff>>,
     panel_png: Mutex<Option<Vec<u8>>>,
+    /// 贴图窗口当前的图片版本与字节；`None` = 窗口已关闭或已回收。
+    pin: Mutex<Option<(u64, Vec<u8>)>>,
 }
 
 impl FakeStore {
@@ -71,6 +79,7 @@ impl FakeStore {
             sniff: Mutex::new(None),
             audio_probe: Mutex::new(None),
             panel_png: Mutex::new(None),
+            pin: Mutex::new(None),
         }
     }
 
@@ -87,6 +96,11 @@ impl FakeStore {
     fn with_panel_png(self, png: Vec<u8>) -> Self {
         *self.panel_png.lock().unwrap() = Some(png);
         self
+    }
+
+    /// 让贴图窗口 `label` 显示 `version` 版本的 `png`。
+    fn show_pin(&self, version: u64, png: Vec<u8>) {
+        *self.pin.lock().unwrap() = Some((version, png));
     }
 
     async fn save_text(&self, id: &str, text: &str) {
@@ -169,6 +183,48 @@ impl super::resolve::ContentStore for FakeStore {
             .unwrap()
             .clone()
             .ok_or(ResolveError::Missing)
+    }
+
+    async fn pin_version(&self, _label: &str) -> Option<u64> {
+        self.pin.lock().unwrap().as_ref().map(|(version, _)| *version)
+    }
+
+    async fn pin_png(&self, _label: &str, version: u64) -> Result<Vec<u8>, ResolveError> {
+        match self.pin.lock().unwrap().clone() {
+            Some((current, png)) if current == version => Ok(png),
+            Some(_) => Err(ResolveError::Changed),
+            None => Err(ResolveError::Missing),
+        }
+    }
+}
+
+/// 贴图窗口宿主桩：记下带来源打开的编辑器与贴出的翻译贴图，按预设结果返回。
+#[derive(Default)]
+struct RecordingPinHost {
+    editors: Mutex<Vec<(String, u64)>>,
+    translated: Mutex<Vec<Vec<u8>>>,
+    error: Mutex<Option<CommandError>>,
+}
+
+#[async_trait::async_trait]
+impl PinWindowHost for RecordingPinHost {
+    async fn open_pin_editor(&self, (label, version): (&str, u64)) -> Result<(), CommandError> {
+        self.editors
+            .lock()
+            .unwrap()
+            .push((label.to_string(), version));
+        match self.error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError> {
+        self.translated.lock().unwrap().push(png);
+        match self.error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -474,6 +530,7 @@ struct Harness {
     surface: RecordingSurface,
     windows: Arc<WindowLog>,
     primer: RecordingPrimer,
+    pins: RecordingPinHost,
 }
 
 impl Harness {
@@ -526,6 +583,7 @@ impl Harness {
                 events: Mutex::new(Vec::new()),
                 error: Mutex::new(None),
             },
+            pins: RecordingPinHost::default(),
         }
     }
 
@@ -547,6 +605,16 @@ impl Harness {
         self.primer.events.lock().unwrap().clone()
     }
 
+    /// 带来源打开的贴图编辑器：`(窗口 label, 图片版本)`。
+    fn opened_pin_editors(&self) -> Vec<(String, u64)> {
+        self.pins.editors.lock().unwrap().clone()
+    }
+
+    /// 贴出的翻译贴图字节。
+    fn translated_pins(&self) -> Vec<Vec<u8>> {
+        self.pins.translated.lock().unwrap().clone()
+    }
+
     async fn run(
         &self,
         action_id: &str,
@@ -554,10 +622,33 @@ impl Harness {
         snapshot: &PreconditionSnapshot,
         editor: Option<&dyn ContentEditorLauncher>,
     ) -> Result<ContentActionOutcome, CommandError> {
+        self.run_on(
+            action_id,
+            resolved,
+            ContentSurface::Main,
+            snapshot,
+            editor,
+            Some(&self.pins),
+        )
+        .await
+    }
+
+    /// 在指定 surface 上执行，可撤掉贴图窗口宿主（无桌面宿主的运行时）。
+    async fn run_on(
+        &self,
+        action_id: &str,
+        resolved: &super::resolve::Resolved,
+        surface: ContentSurface,
+        snapshot: &PreconditionSnapshot,
+        editor: Option<&dyn ContentEditorLauncher>,
+        pin_host: Option<&dyn PinWindowHost>,
+    ) -> Result<ContentActionOutcome, CommandError> {
         let env = FakeDomainEnv::in_memory(Some(self.store.clone())).await;
         let evaluator = Evaluator {
             registry: &self.registry,
             chords: &self.chords,
+            plugins: &[],
+            plugin_settings: None,
         };
         Executor {
             evaluator,
@@ -565,11 +656,13 @@ impl Harness {
             surface: Some(&self.surface),
             editor,
             stt: Some(&self.primer),
+            pin_host,
+            confirmer: None,
         }
         .run(
             find_action(action_id).unwrap(),
             resolved,
-            ContentSurface::Main,
+            surface,
             snapshot,
             "zh",
             &self.content,
@@ -742,18 +835,6 @@ async fn path_handles_share_file_resolution_and_other_handles_classify() {
         .await
         .unwrap();
     assert_eq!(panel.kind(), ContentKind::Image);
-
-    assert!(matches!(
-        resolve(
-            &store,
-            &ContentSource::Pin {
-                label: "pin-1".into(),
-                version: 2
-            }
-        )
-        .await,
-        Err(ResolveError::Unsupported)
-    ));
 }
 
 #[test]
@@ -766,13 +847,53 @@ fn resolve_errors_carry_stable_codes_and_reasons() {
     assert_eq!(changed.detail.unwrap()["reason"], "content_changed");
     assert!(changed.retryable);
     assert_eq!(
-        ResolveError::Unsupported.into_command_error().code,
-        "invalid_args"
-    );
-    assert_eq!(
         ResolveError::Storage("io".into()).into_command_error().code,
         "internal_error"
     );
+}
+
+// ── 贴图句柄 ─────────────────────────────────────────────────────────────────
+
+fn pin_source(version: u64) -> ContentSource {
+    ContentSource::Pin {
+        label: "pin-1".into(),
+        version,
+    }
+}
+
+/// 贴图句柄按窗口 label 与图片版本解析：版本相符即图片；窗口已装载别的图是
+/// “内容已变化”，窗口已关是“内容不存在”——都不作用于新内容。
+#[tokio::test]
+async fn pin_handles_resolve_against_the_window_and_its_image_version() {
+    let store = FakeStore::new().await;
+    let png = png_bytes(3, 2);
+    store.show_pin(4, png.clone());
+
+    let resolved = resolve(&store, &pin_source(4)).await.unwrap();
+    assert_eq!(resolved.kind(), ContentKind::Image);
+    assert_eq!(resolved.target(), None);
+    assert_eq!(resolved.item_ref(), None, "贴图不是剪贴板条目");
+    let prepared = prepare(
+        &store,
+        &Arc::new(DefaultResourceStore::default()),
+        find_action("image.ask_ai").unwrap(),
+        &resolved,
+    )
+    .await
+    .unwrap();
+    // 取图按版本复核，展示名带版本；字节进 ResourceStore，不回到前端。
+    assert_eq!(prepared.bound.image().display, "贴图-4.png");
+    assert!(prepared.bound.image().image_ref.starts_with("rref_"));
+
+    assert!(matches!(
+        resolve(&store, &pin_source(3)).await,
+        Err(ResolveError::Changed)
+    ));
+    *store.pin.lock().unwrap() = None;
+    assert!(matches!(
+        resolve(&store, &pin_source(4)).await,
+        Err(ResolveError::Missing)
+    ));
 }
 
 /// 文件读取失败的结构化投影：原因码与文件预览同一套，忙 / 超时可重试。
@@ -1394,11 +1515,13 @@ async fn listing_shares_the_gates_with_the_recheck() {
     let evaluator = Evaluator {
         registry: &harness.registry,
         chords: &harness.chords,
+        plugins: &[],
+        plugin_settings: None,
     };
     let listed = evaluator.list(&resolved, ContentSurface::Main, &AI_ON, "en");
     // “编辑”是 Interaction 启动型：不查能力注册表，编辑器服务由执行器启动时复核。
     assert_eq!(
-        listed.iter().map(|action| action.id).collect::<Vec<_>>(),
+        listed.iter().map(|action| action.id.clone()).collect::<Vec<_>>(),
         vec!["text.open_url", "text.edit"],
         "目标能力未注册的动作不出现"
     );
@@ -1525,8 +1648,10 @@ async fn unsupported_audio_extensions_list_no_audio_actions() {
     let evaluator = Evaluator {
         registry: &harness.registry,
         chords: &harness.chords,
+        plugins: &[],
+        plugin_settings: None,
     };
-    let mut listed: Vec<Vec<&str>> = Vec::new();
+    let mut listed: Vec<Vec<String>> = Vec::new();
     for id in ["mp3", "flac", "wav"] {
         let resolved = resolve_entry(&harness.content, ClipboardEntryKind::File, id)
             .await
@@ -1883,4 +2008,847 @@ async fn transcribe_failures_are_explained_in_user_terms() {
             .unwrap(),
         generic
     );
+}
+
+// ── 贴图窗口与翻译贴图（0.31.3）───────────────────────────────────────────────
+
+/// `pin.edit`：把贴图窗口 label 与图片版本交给宿主，带贴图来源打开编辑器；
+/// 不签引用、不调能力。它只属于贴图窗口：别的 surface 上迟到的点击被拒绝。
+#[tokio::test]
+async fn pin_edit_opens_the_editor_with_the_pin_source() {
+    let harness = Harness::new(vec![]).await;
+    harness.content.show_pin(4, png_bytes(3, 2));
+    let resolved = resolve(&harness.content, &pin_source(4))
+        .await
+        .unwrap();
+    let snapshot = PreconditionSnapshot::default();
+
+    assert_eq!(
+        harness
+            .run_on(
+                "pin.edit",
+                &resolved,
+                ContentSurface::Pin,
+                &snapshot,
+                None,
+                Some(&harness.pins),
+            )
+            .await
+            .unwrap(),
+        ContentActionOutcome::Handoff
+    );
+    assert_eq!(harness.opened_pin_editors(), vec![("pin-1".to_string(), 4)]);
+    assert!(harness.calls().is_empty());
+    assert_eq!(harness.refs(), 0);
+
+    let error = harness
+        .run_on(
+            "pin.edit",
+            &resolved,
+            ContentSurface::Main,
+            &snapshot,
+            None,
+            Some(&harness.pins),
+        )
+        .await
+        .err()
+        .expect("贴图窗口之外不应执行");
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "surface_excluded");
+    assert_eq!(harness.opened_pin_editors().len(), 1, "被拒绝的点击不启动编辑器");
+}
+
+/// `image.translate`：图片字节直接交给宿主贴出（剪贴板图片与贴图来源同一途径），
+/// 不签引用、不调能力——翻译在贴图窗口的会话里进行，这里只确认已贴出。
+#[tokio::test]
+async fn translate_image_hands_the_bytes_to_a_translated_pin() {
+    let harness = Harness::new(vec![(
+        "builtin_translate_translate",
+        ResourceUse::DecodeImage,
+        done,
+    )])
+    .await;
+    let png = png_bytes(5, 4);
+    harness.content.save_image("img1", &png).await;
+    let resolved = resolve_entry(&harness.content, ClipboardEntryKind::Image, "img1")
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .run("image.translate", &resolved, &PreconditionSnapshot::default(), None)
+            .await
+            .unwrap(),
+        ContentActionOutcome::Handoff
+    );
+
+    harness.content.show_pin(7, png_bytes(2, 2));
+    let from_pin = resolve(&harness.content, &pin_source(7))
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .run("image.translate", &from_pin, &PreconditionSnapshot::default(), None)
+            .await
+            .unwrap(),
+        ContentActionOutcome::Handoff
+    );
+    assert_eq!(harness.translated_pins(), vec![png, png_bytes(2, 2)]);
+    assert!(
+        harness.calls().is_empty(),
+        "翻译由贴图窗口完成，不在这里调能力"
+    );
+    assert_eq!(harness.refs(), 0);
+}
+
+/// 翻译插件未启用时不出“翻译图片”：迟到的点击被结构化错误拒绝，不贴图。
+#[tokio::test]
+async fn translate_image_needs_the_plugin_at_execution_time() {
+    let harness = Harness::new(vec![]).await;
+    harness.content.save_image("img1", &png_bytes(2, 2)).await;
+    let resolved = resolve_entry(&harness.content, ClipboardEntryKind::Image, "img1")
+        .await
+        .unwrap();
+
+    let error = harness
+        .run(
+            "image.translate",
+            &resolved,
+            &PreconditionSnapshot::default(),
+            None,
+        )
+        .await
+        .err()
+        .expect("插件未启用应拒绝");
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "plugin_unavailable");
+    assert!(harness.translated_pins().is_empty());
+}
+
+/// 列菜单后贴图装载了别的图（翻译覆盖、编辑器写回）：执行时按版本复核，报
+/// “内容已变化”，不把新内容当成用户选的那张贴出去。
+#[tokio::test]
+async fn translate_pin_rechecks_the_pin_version_before_staging() {
+    let harness = Harness::new(vec![(
+        "builtin_translate_translate",
+        ResourceUse::DecodeImage,
+        done,
+    )])
+    .await;
+    harness.content.show_pin(4, png_bytes(3, 3));
+    let resolved = resolve(&harness.content, &pin_source(4))
+        .await
+        .unwrap();
+    harness.content.show_pin(5, png_bytes(9, 9));
+
+    let error = harness
+        .run("image.translate", &resolved, &PreconditionSnapshot::default(), None)
+        .await
+        .err()
+        .expect("版本已变应拒绝");
+    assert_eq!(error.code, "conflict");
+    assert_eq!(error.detail.unwrap()["reason"], "content_changed");
+    assert!(error.retryable);
+    assert!(harness.translated_pins().is_empty());
+}
+
+/// 宿主启动失败如实返回原因，不假报让位；没有宿主的运行时两个 Interaction
+/// 都是“目标不可用”。
+#[tokio::test]
+async fn pin_interactions_report_host_failures_and_missing_hosts() {
+    let harness = Harness::new(vec![(
+        "builtin_translate_translate",
+        ResourceUse::DecodeImage,
+        done,
+    )])
+    .await;
+    harness.content.show_pin(4, png_bytes(2, 2));
+    let resolved = resolve(&harness.content, &pin_source(4))
+        .await
+        .unwrap();
+    let snapshot = PreconditionSnapshot::default();
+
+    let failure = CommandError::new("internal_error", "显示预热钉图窗口失败", false);
+    *harness.pins.error.lock().unwrap() = Some(failure.clone());
+    assert_eq!(
+        harness
+            .run_on(
+                "pin.edit",
+                &resolved,
+                ContentSurface::Pin,
+                &snapshot,
+                None,
+                Some(&harness.pins),
+            )
+            .await,
+        Err(failure.clone())
+    );
+    assert_eq!(
+        harness
+            .run_on("image.translate", &resolved, ContentSurface::Pin, &snapshot, None, None)
+            .await
+            .err()
+            .expect("没有宿主应拒绝"),
+        CommandError::with_detail(
+            "action_unavailable",
+            "翻译图片当前不可用",
+            false,
+            json!({ "reason": "capability_unavailable", "action": "image.translate" }),
+        )
+    );
+}
+
+// ── 插件贡献的内容动作（0.31.3）──────────────────────────────────────────────
+
+/// 与 `PluginCapabilityAdapter::policy` 同构：危险 / 敏感由 manifest 的 tool 声明
+/// 投影而来。
+fn plugin_policy(dangerous: bool, sensitive: bool) -> CapabilityPolicy {
+    CapabilityPolicy {
+        danger: if dangerous {
+            DangerClass::Dangerous
+        } else {
+            DangerClass::Safe
+        },
+        sensitive,
+        confirmation: if dangerous {
+            ConfirmationPolicy::dangerous(true)
+        } else if sensitive {
+            ConfirmationPolicy::sensitive()
+        } else {
+            ConfirmationPolicy::safe()
+        },
+        ..Default::default()
+    }
+}
+
+/// 顶替插件 tool 能力的假能力：按声明的危险 / 敏感给 policy，记下最终参数。
+struct PluginToolStub {
+    id: &'static str,
+    policy: CapabilityPolicy,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+#[async_trait::async_trait]
+impl Capability for PluginToolStub {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn schema(&self) -> CapabilitySchema {
+        CapabilitySchema {
+            name: self.id.into(),
+            ..Default::default()
+        }
+    }
+    fn policy(&self) -> CapabilityPolicy {
+        self.policy.clone()
+    }
+    async fn invoke(
+        &self,
+        args: Value,
+        ctx: &InvokeContext<'_>,
+    ) -> Result<CapabilityResult, CapabilityError> {
+        // 内容动作从本地 surface 发起：origin 如实随调用下发，插件能力据此放行。
+        assert!(matches!(ctx.origin, InvocationOrigin::LocalSurface));
+        self.calls.lock().unwrap().push((self.id.to_string(), args));
+        Ok(plain_text("插件给出的文本"))
+    }
+}
+
+fn plugin_tool(
+    id: &'static str,
+    policy: CapabilityPolicy,
+    calls: &Arc<Mutex<Vec<(String, Value)>>>,
+) -> Arc<dyn Capability> {
+    Arc::new(PluginToolStub {
+        id,
+        policy,
+        calls: calls.clone(),
+    })
+}
+
+/// 插件启用态与设置的桩。
+#[derive(Default)]
+struct FakePluginSettings {
+    disabled: Mutex<Vec<String>>,
+    settings: Mutex<Vec<(String, String, String)>>,
+}
+
+impl FakePluginSettings {
+    fn disable(&self, plugin_id: &str) {
+        self.disabled.lock().unwrap().push(plugin_id.to_string());
+    }
+
+    fn set(&self, plugin_id: &str, key: &str, value: &str) {
+        self.settings
+            .lock()
+            .unwrap()
+            .push((plugin_id.to_string(), key.to_string(), value.to_string()));
+    }
+}
+
+impl PluginSettingResolver for FakePluginSettings {
+    fn get_string(&self, plugin_id: &str, key: &str) -> Option<String> {
+        self.settings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(plugin, setting, _)| plugin == plugin_id && setting == key)
+            .map(|(_, _, value)| value.clone())
+    }
+
+    fn is_enabled(&self, plugin_id: &str) -> bool {
+        !self.disabled.lock().unwrap().iter().any(|id| id == plugin_id)
+    }
+}
+
+/// 确认桩：记下每次提示 `(标题, 正文, 确认按钮, 取消按钮)`，按预设答复返回。
+struct RecordingConfirmer {
+    prompts: Mutex<Vec<(String, String, String, String)>>,
+    approved: bool,
+}
+
+#[async_trait::async_trait]
+impl ActionConfirmer for RecordingConfirmer {
+    async fn confirm(&self, prompt: ConfirmPrompt) -> bool {
+        self.prompts.lock().unwrap().push((
+            prompt.title,
+            prompt.message,
+            prompt.confirm,
+            prompt.cancel,
+        ));
+        self.approved
+    }
+}
+
+/// 一个声明了三个 tool 的插件：`summarize`（text 结果，安全）、`publish`
+///（done 结果，危险）、`peek`（text 结果，敏感）。挂哪几条内容动作由用例给。
+fn plugin_manifest(content_actions: Value) -> PluginManifest {
+    let tool = |name: &str, shape: &str, extra: Value| {
+        let mut tool = json!({
+            "name": name, "projection": {"result_shape": shape},
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                           "required": ["text"]}
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            tool[key] = value.clone();
+        }
+        tool
+    };
+    serde_json::from_value(json!({
+        "schema_version": 1, "id": "acme.tools",
+        "name": {"zh": "Acme 工具", "en": "Acme Tools"}, "version": "1.0.0",
+        "tools": [
+            tool("summarize", "text", json!({})),
+            tool("publish", "done", json!({"danger_class": "Dangerous"})),
+            tool("peek", "text", json!({"sensitive": true})),
+        ],
+        "content_actions": content_actions,
+    }))
+    .unwrap()
+}
+
+/// 一条声明：正文交给 `text` 参数，标题随 id 给（中英各异，供断言解析结果）。
+fn decl(id: &str, when: &str, tool: &str) -> Value {
+    json!({
+        "id": id, "title": {"zh": format!("动作-{id}"), "en": format!("Action {id}")},
+        "icon": "sparkles", "when": when, "tool": tool, "input": "text",
+    })
+}
+
+const EVERY_ACTION: [&str; 3] = ["summarize", "publish", "peek"];
+
+/// 已注册插件 tool 能力的运行时，连同插件条目、设置桩与确认桩。
+struct PluginHarness {
+    base: Harness,
+    plugins: Vec<PluginContentAction>,
+    settings: FakePluginSettings,
+    confirmer: RecordingConfirmer,
+}
+
+impl PluginHarness {
+    /// `tools` 是要顶替注册的 tool 名（`summarize` / `publish` / `peek`）。
+    async fn new(
+        content_actions: Value,
+        tools: &[&str],
+        calls: &Arc<Mutex<Vec<(String, Value)>>>,
+    ) -> Self {
+        let entries = tools
+            .iter()
+            .map(|tool| {
+                let id: &'static str = match *tool {
+                    "summarize" => "acme_tools_summarize",
+                    "publish" => "acme_tools_publish",
+                    "peek" => "acme_tools_peek",
+                    other => panic!("未知测试 tool: {other}"),
+                };
+                let policy = plugin_policy(*tool == "publish", *tool == "peek");
+                plugin_tool(id, policy, calls)
+            })
+            .collect();
+        Self {
+            base: Harness::with_capabilities(entries).await,
+            plugins: actions_from_manifest(&plugin_manifest(content_actions)),
+            settings: FakePluginSettings::default(),
+            confirmer: RecordingConfirmer {
+                prompts: Mutex::new(Vec::new()),
+                approved: false,
+            },
+        }
+    }
+
+    fn evaluator(&self) -> Evaluator<'_> {
+        Evaluator {
+            registry: &self.base.registry,
+            chords: &self.base.chords,
+            plugins: &self.plugins,
+            plugin_settings: Some(&self.settings),
+        }
+    }
+
+    /// 执行一条插件条目；`confirmer=None` 模拟没有桌面宿主的运行时。
+    async fn run(
+        &self,
+        id: &str,
+        resolved: &super::resolve::Resolved,
+        snapshot: &PreconditionSnapshot,
+        confirmer: Option<&dyn ActionConfirmer>,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        let env = FakeDomainEnv::in_memory(Some(self.base.store.clone())).await;
+        let executor = Executor {
+            evaluator: self.evaluator(),
+            env: &env,
+            surface: Some(&self.base.surface),
+            editor: None,
+            stt: Some(&self.base.primer),
+            pin_host: None,
+            confirmer,
+        };
+        executor
+            .run_plugin(
+                find_plugin_action(&self.plugins, id).unwrap(),
+                resolved,
+                ContentSurface::Main,
+                snapshot,
+                "zh",
+            )
+            .await
+    }
+
+    fn listed(
+        &self,
+        resolved: &super::resolve::Resolved,
+        snapshot: &PreconditionSnapshot,
+        language: &str,
+    ) -> Vec<String> {
+        self.evaluator()
+            .list(resolved, ContentSurface::Main, snapshot, language)
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    fn prompts(&self) -> Vec<(String, String, String, String)> {
+        self.confirmer.prompts.lock().unwrap().clone()
+    }
+}
+
+fn plugin_text(text: &str) -> super::resolve::Resolved {
+    super::resolve::Resolved::synthetic(
+        ContentKind::Text(TextForm::Plain),
+        Material::Text(text.to_string()),
+    )
+}
+
+fn every_action_decl() -> Value {
+    Value::Array(
+        EVERY_ACTION
+            .iter()
+            .map(|tool| decl(tool, "selection_non_empty", tool))
+            .collect(),
+    )
+}
+
+/// 插件条目排在菜单末尾：只出启用插件、目标能力仍注册、未被用户按能力禁用的
+/// 条目；图片内容不出。
+#[tokio::test]
+async fn plugin_actions_list_after_builtin_rows_only_while_applicable() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let harness = PluginHarness::new(every_action_decl(), &EVERY_ACTION, &calls).await;
+    let snapshot = PreconditionSnapshot::default();
+    let text = plugin_text("hello world");
+
+    let rows = harness
+        .evaluator()
+        .list(&text, ContentSurface::Main, &snapshot, "en");
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "text.edit",
+            "plugin.acme.tools.summarize",
+            "plugin.acme.tools.publish",
+            "plugin.acme.tools.peek"
+        ],
+        "插件分组排在内置条目之后，保持声明先后"
+    );
+    assert_eq!(
+        (rows[1].title.as_str(), rows[1].icon, rows[1].group),
+        ("Action summarize", "sparkles", ContentActionGroup::Plugins)
+    );
+    // `selection_non_empty` 对链接与路径形态同样成立。
+    for (form, text) in [
+        (TextForm::Url, "https://example.com"),
+        (TextForm::FilePath, r"C:\Users\docs"),
+    ] {
+        let listed = harness.listed(
+            &super::resolve::Resolved::synthetic(
+                ContentKind::Text(form),
+                Material::Text(text.into()),
+            ),
+            &snapshot,
+            "en",
+        );
+        assert_eq!(
+            listed[1..],
+            [
+                "plugin.acme.tools.summarize",
+                "plugin.acme.tools.publish",
+                "plugin.acme.tools.peek"
+            ],
+            "{form:?}"
+        );
+    }
+
+    // 插件被禁用后不出——即使能力还没来得及撤销。
+    harness.settings.disable("acme.tools");
+    assert_eq!(harness.listed(&text, &snapshot, "en"), ["text.edit"]);
+    harness.settings.disabled.lock().unwrap().clear();
+
+    // 用户按目标能力禁用只收掉那一条。
+    let mut snapshot = snapshot.clone();
+    snapshot.disabled_builtin_actions = vec!["acme_tools_publish".into()];
+    assert_eq!(
+        harness.listed(&text, &snapshot, "en"),
+        ["text.edit", "plugin.acme.tools.summarize", "plugin.acme.tools.peek"]
+    );
+
+    // 图片内容不出插件条目（没有图片能力注册，内置行也为空）。
+    let image = super::resolve::Resolved::synthetic(
+        ContentKind::Image,
+        Material::ClipboardImage { id: "img-1".into() },
+    );
+    assert!(harness
+        .listed(&image, &PreconditionSnapshot::default(), "en")
+        .is_empty());
+}
+
+/// 插件动作把正文绑到声明的参数、经 Registry 调用，结果按声明的形态投影；不签
+/// 引用，资源库无残留。
+#[tokio::test]
+async fn plugin_actions_bind_the_text_and_project_the_result() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let harness = PluginHarness::new(every_action_decl(), &EVERY_ACTION, &calls).await;
+    let snapshot = PreconditionSnapshot::default();
+
+    let outcome = harness
+        .run(
+            "plugin.acme.tools.summarize",
+            &plugin_text("  hello world  "),
+            &snapshot,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ContentActionOutcome::Text {
+            text: "插件给出的文本".into(),
+            message: "已复制结果".into(),
+            hint: None,
+            edit_source: SourceDescriptor::CapabilityResult {
+                capability_id: "acme_tools_summarize".into(),
+            },
+        }
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(
+            "acme_tools_summarize".to_string(),
+            json!({"text": "  hello world  "})
+        )],
+        "正文原样交给声明的参数，不带别的参数"
+    );
+    assert_eq!(harness.base.refs(), 0);
+    assert!(harness.prompts().is_empty(), "安全的能力不确认");
+}
+
+/// 危险与敏感的插件动作先确认：拒绝即取消、不调用能力；没有确认入口按不可用
+/// 处理，不静默放行；同意后照常执行。
+#[tokio::test]
+async fn dangerous_and_sensitive_plugin_actions_ask_before_running() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let harness = PluginHarness::new(every_action_decl(), &EVERY_ACTION, &calls).await;
+    let text = plugin_text("hello world");
+    let snapshot = PreconditionSnapshot::default();
+
+    // 没有确认入口的运行时：该确认的动作按不可用处理。
+    let error = harness
+        .run("plugin.acme.tools.publish", &text, &snapshot, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CommandError::with_detail(
+            "action_unavailable",
+            "动作-publish当前不可用",
+            false,
+            json!({ "reason": "capability_unavailable", "action": "plugin.acme.tools.publish" }),
+        )
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 拒绝：取消，不调用能力；提示点明内容交给哪个插件的哪条动作。
+    for (id, title) in [
+        ("plugin.acme.tools.publish", "动作-publish"),
+        ("plugin.acme.tools.peek", "动作-peek"),
+    ] {
+        let error = harness
+            .run(id, &text, &snapshot, Some(&harness.confirmer))
+            .await
+            .unwrap_err();
+        assert_eq!(error, CommandError::new("cancelled", "操作已取消", false));
+        assert_eq!(
+            harness.prompts().last().map(|prompt| prompt.0.as_str()),
+            Some(title)
+        );
+    }
+    assert_eq!(
+        harness.prompts()[1].1,
+        "将把这段内容交给插件「Acme 工具」执行“动作-peek”，是否继续？"
+    );
+    assert_eq!(
+        (harness.prompts()[0].2.as_str(), harness.prompts()[0].3.as_str()),
+        ("继续", "取消")
+    );
+    assert!(calls.lock().unwrap().is_empty(), "拒绝后能力未被调用");
+
+    // 同意：done 结果只提示，text 结果进剪贴板提示。
+    let approving = RecordingConfirmer {
+        prompts: Mutex::new(Vec::new()),
+        approved: true,
+    };
+    assert_eq!(
+        harness
+            .run("plugin.acme.tools.publish", &text, &snapshot, Some(&approving))
+            .await
+            .unwrap(),
+        ContentActionOutcome::Done {
+            message: "已完成".into()
+        }
+    );
+    assert_eq!(
+        harness
+            .run("plugin.acme.tools.peek", &text, &snapshot, Some(&approving))
+            .await
+            .unwrap(),
+        ContentActionOutcome::Text {
+            text: "插件给出的文本".into(),
+            message: "已复制结果".into(),
+            hint: None,
+            edit_source: SourceDescriptor::CapabilityResult {
+                capability_id: "acme_tools_peek".into(),
+            },
+        }
+    );
+    let called: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(called, ["acme_tools_publish", "acme_tools_peek"]);
+}
+
+/// 执行时复核与列表同源：能力已撤销（插件禁用 / 卸载）、被用户按能力禁用、
+/// 插件刚被禁用而能力尚未撤销，都报“动作不可用”并带稳定原因码。
+#[tokio::test]
+async fn plugin_actions_recheck_at_execution_time() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let decls = every_action_decl();
+    let snapshot = PreconditionSnapshot::default();
+    let text = plugin_text("hello world");
+
+    let revoked = PluginHarness::new(decls.clone(), &[], &calls).await;
+    assert_eq!(
+        revoked
+            .run("plugin.acme.tools.summarize", &text, &snapshot, None)
+            .await
+            .unwrap_err(),
+        CommandError::with_detail(
+            "action_unavailable",
+            "动作-summarize当前不可用",
+            false,
+            json!({
+                "reason": "plugin_unavailable",
+                "action": "plugin.acme.tools.summarize",
+            }),
+        ),
+        "认得出这条动作，只是插件不可用——不是未知动作"
+    );
+
+    let harness = PluginHarness::new(decls, &EVERY_ACTION, &calls).await;
+    let mut snapshot = snapshot.clone();
+    snapshot.disabled_builtin_actions = vec!["acme_tools_summarize".into()];
+    assert_eq!(
+        harness
+            .run("plugin.acme.tools.summarize", &text, &snapshot, None)
+            .await
+            .unwrap_err()
+            .detail
+            .unwrap()["reason"],
+        "disabled_by_user"
+    );
+    harness.settings.disable("acme.tools");
+    let error = harness
+        .run("plugin.acme.tools.summarize", &text, &PreconditionSnapshot::default(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail.unwrap()["reason"], "plugin_unavailable");
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// `text_is_non_target_lang` 的目标语言与 Context 触发规则同一解析：先看插件
+/// 设置，`auto` / 缺省回退应用语言；已是目标语言的文本不出这条，执行同样拦下。
+#[tokio::test]
+async fn language_condition_follows_the_plugin_target_setting() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let harness = PluginHarness::new(
+        json!([decl("translate", "text_is_non_target_lang", "summarize")]),
+        &["summarize"],
+        &calls,
+    )
+    .await;
+    let snapshot = PreconditionSnapshot::default();
+    let english = plugin_text("this is a longer english sentence");
+    let chinese = plugin_text("这是一段中文文本");
+
+    // 没有设置：回退应用语言（界面语言中文），英文文本值得翻译。
+    assert_eq!(
+        harness.listed(&english, &snapshot, "zh"),
+        ["text.edit", "plugin.acme.tools.translate"]
+    );
+    assert_eq!(harness.listed(&chinese, &snapshot, "zh"), ["text.edit"]);
+
+    // 插件设置目标语言为英文：英文文本已是目标语言，换成中文文本值得翻译。
+    harness.settings.set("acme.tools", "target_lang", "en");
+    assert_eq!(harness.listed(&english, &snapshot, "zh"), ["text.edit"]);
+    assert_eq!(
+        harness.listed(&chinese, &snapshot, "zh"),
+        ["text.edit", "plugin.acme.tools.translate"]
+    );
+    assert_eq!(
+        harness
+            .run("plugin.acme.tools.translate", &english, &snapshot, None)
+            .await
+            .unwrap_err()
+            .detail
+            .unwrap()["reason"],
+        "kind_mismatch"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// 命令层每次请求现取条目：已加载插件的声明都收，不分启用态——执行时要能认出
+/// 被禁用插件的条目并报“插件不可用”；不合规的声明跳过，没有插件引擎的运行时
+/// 没有条目。
+#[tokio::test]
+async fn plugin_actions_come_from_every_loaded_plugin() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    // 句柄懒启动：这里不拉起插件进程，也不读取用户配置。
+    let plugin = Arc::new(PluginHandle::new(
+        Arc::new(plugin_manifest(json!([
+            decl("summarize", "selection_non_empty", "summarize"),
+            decl("broken", "selection_non_empty", "no-such-tool"),
+        ]))),
+        PathBuf::new(),
+        None,
+    ));
+    let engine = Arc::new(PluginEngine::new(vec![plugin], pool, None));
+    let actions = super::plugin_actions(Some(&engine));
+    assert_eq!(
+        actions.iter().map(|action| action.id.as_str()).collect::<Vec<_>>(),
+        ["plugin.acme.tools.summarize"]
+    );
+    assert!(super::plugin_actions(None).is_empty());
+}
+
+/// 功能目录投影（0.31.3）：插件贡献的内容动作与内置条目一样，按目标能力挂到
+/// 目录项上，只读展示它出现在哪些内容右键里。
+#[tokio::test]
+async fn plugin_content_actions_show_in_the_feature_catalog() {
+    use crate::domain::feature_catalog::{FeatureCatalogAggregator, FeatureSource};
+    use std::collections::HashSet;
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let plugin = Arc::new(PluginHandle::new(
+        Arc::new(plugin_manifest(every_action_decl())),
+        PathBuf::new(),
+        None,
+    ));
+    let engine = Arc::new(PluginEngine::new(vec![plugin], pool, None));
+    let registry = CapabilityRegistry::default();
+    // 只给 summarize 注册顶替能力：publish / peek 没有目录项，投影也就不出现。
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    registry
+        .register(plugin_tool(
+            "acme_tools_summarize",
+            plugin_policy(false, false),
+            &calls,
+        ))
+        .unwrap();
+
+    let items = FeatureCatalogAggregator::aggregate(
+        &[],
+        &[],
+        &[],
+        "zh",
+        &registry,
+        &ChordRegistry::default(),
+        Some(&engine),
+        None,
+        &HashSet::new(),
+    );
+    let menu_of = |capability_id: &str| {
+        items
+            .iter()
+            .find(|item| item.capability_id.as_deref() == Some(capability_id))
+            .unwrap_or_else(|| panic!("目录里应有 {capability_id}"))
+            .content_actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.title.as_str()))
+            .collect::<Vec<_>>()
+    };
+    let summarize = items
+        .iter()
+        .find(|item| item.capability_id.as_deref() == Some("acme_tools_summarize"))
+        .unwrap();
+    assert_eq!(summarize.source, FeatureSource::Plugin);
+    assert_eq!(
+        menu_of("acme_tools_summarize"),
+        [("plugin.acme.tools.summarize", "动作-summarize")]
+    );
+    // 能力已不在注册表里的 tool 没有目录项，投影随之不出现。
+    assert!(
+        items
+            .iter()
+            .all(|item| item.capability_id.as_deref() != Some("acme_tools_publish"))
+    );
+    assert_eq!(menu_of("ocr_image"), [("image.ocr", "识别文字")]);
 }

@@ -14,6 +14,9 @@
  *   开放时开关变警示色；Chord 键位不在目录内修改，跳转 Chord 设置页（§3.7）
  * - Context 门禁动作（open_url 等）本地入口标签为 context 触发条件
  *   （裸 trigger key，按 context.trigger.* 翻译），不展示唤不起的关键词
+ * - 内容右键条目（0.31.3 投影）：以该能力为目标的内容动作以虚线芯片只读列出，
+ *   不出开关——出不出随本地开关与各动作的前置条件；只有内容右键这一处本地
+ *   入口的能力，本地列仍是 "—"，悬停说明改为指向内容右键
  * - 顶部姿态摘要行：AI/MCP 授权计数 + 危险警示 + "恢复推荐"（偏离推荐态才出现，
  *   推荐态 = §4.1b 修订：本地全启用 / AI 非危险全开 / MCP 仅暴露安全能力）
  *
@@ -28,6 +31,7 @@ import {navigateSettings} from "../navigation.js";
 import {
     applyMcpChanges,
     buildBindingOps,
+    contentActionsOf,
     exitToggleState,
     GROUP_ORDER,
     groupAiOps,
@@ -238,6 +242,7 @@ function renderFeatureRow(feature) {
         sourceClass !== "builtin"
             ? `<span class="badge badge-${sourceClass}">${t(`capabilities.source.${sourceClass}`)}</span>`
             : "";
+    const chips = [...bindings.map(renderBindingChip), ...contentActionsOf(feature).map(renderContentActionChip)];
 
     return `
     <div class="cap-row" data-fid="${escapeAttr(fid)}" data-group="${groupKey}">
@@ -245,7 +250,7 @@ function renderFeatureRow(feature) {
         <div class="cap-title-line">
           <span class="cap-title" title="${escapeAttr(feature.title || fid)}">${escapeHtml(feature.title || fid)}</span>
           ${badges}
-          ${bindings.length > 0 ? `<span class="cap-bindings">${bindings.map(renderBindingChip).join("")}</span>` : ""}
+          ${chips.length > 0 ? `<span class="cap-bindings">${chips.join("")}</span>` : ""}
         </div>
         ${feature.description ? `<div class="cap-desc">${escapeHtml(feature.description)}</div>` : ""}
       </div>
@@ -300,6 +305,15 @@ function renderBindingChip(binding) {
     return `<span class="cap-binding${stateClass}" title="${escapeAttr(label)}">${escapeHtml(label)}</span>`;
 }
 
+/**
+ * 内容右键条目芯片（0.31.3 投影）：虚线、不可点——只说明这个能力出现在内容
+ * 右键的哪些条目里，不是触发入口，也没有开关。
+ */
+function renderContentActionChip(action) {
+    const label = action.title || action.id;
+    return `<span class="cap-binding cap-binding-content" data-content-action="${escapeAttr(action.id)}" title="${escapeAttr(t("capabilities.binding.content_hint"))}">${escapeHtml(label)}</span>`;
+}
+
 /** 出口单元格：toggle 或 "—"（代码禁止 / 无投影 / 无本地入口） */
 function renderToggleCell(feature, exit) {
     const state = exit === "local" ? localToggleState(feature) : exitToggleState(feature, exit);
@@ -308,7 +322,10 @@ function renderToggleCell(feature, exit) {
         const hint = {
             code_forbidden: t("capabilities.status.policy_forbidden_hint"),
             no_projection: t("capabilities.status.not_applicable_hint"),
-            no_binding: t("capabilities.status.no_binding_hint"),
+            // 只有内容右键这一处本地入口的能力：不是“仅 AI / MCP / CLI 可调用”。
+            no_binding: contentActionsOf(feature).length > 0
+                ? t("capabilities.status.no_binding_content_hint")
+                : t("capabilities.status.no_binding_hint"),
             unavailable: feature.unavailable_reason || t("capabilities.status.unavailable"),
         }[state.reason] || "";
         return `<span class="cap-dash" title="${escapeAttr(hint)}">—</span>`;
@@ -341,9 +358,10 @@ function toggleHint(exit) {
     return t("capabilities.hint.local_toggle");
 }
 
-/** 高级详情：id / capability / runtime / 确认策略 / 不可用原因 / binding ids */
+/** 高级详情：id / capability / runtime / 确认策略 / 不可用原因 / binding ids / 内容右键 */
 function renderAdvancedDetails(feature) {
     const p = feature.capability_projection;
+    const contentActions = contentActionsOf(feature);
     const rows = [
         [t("capabilities.details.feature_id"), feature.feature_id],
         [t("capabilities.details.capability_id"), feature.capability_id || "—"],
@@ -359,6 +377,9 @@ function renderAdvancedDetails(feature) {
                 t("capabilities.details.bindings"),
                 feature.bindings.map((b) => `${b.kind}: ${b.binding_id}`).join("  ·  "),
             ]
+            : null,
+        contentActions.length > 0
+            ? [t("capabilities.details.content_actions"), contentActions.map((a) => a.id).join("  ·  ")]
             : null,
     ].filter(Boolean);
 

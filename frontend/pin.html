@@ -18,30 +18,17 @@
 <div id="container">
     <!-- 0.20.x：crossorigin 必须配合 blink-pin 协议的 CORS 头，否则把 img 画进 canvas
          （保存到剪贴板/另存为/OCR）时 canvas 会被污染，toBlob 抛 SecurityError。 -->
-    <img alt="钉图" crossorigin="anonymous" draggable="false" id="pin-img" src=""/>
+    <img alt="" crossorigin="anonymous" draggable="false" id="pin-img" src=""/>
     <div id="zoom-level">100%</div>
     <!-- 0.18.3：翻译中指示器（不随 img transform: scale 缩放，独立固定视觉大小） -->
     <div class="hidden" id="pin-translating-indicator">
-        <div class="pin-spinner"></div>
-        <span class="pin-translating-text">翻译中</span>
+    <div class="pin-spinner"></div>
+    <span class="pin-translating-text"></span>
     </div>
 </div>
 
-<!-- 右键菜单 -->
-<div class="hidden" id="ctx-menu">
-    <button id="ctx-edit-image">编辑图片</button>
-    <div class="ctx-sep"></div>
-    <button class="hidden" id="ctx-copy-text">复制选中文字</button>
-    <button id="ctx-ocr">识别文字</button>
-    <button id="ctx-translate">翻译图片</button>
-    <div class="ctx-sep"></div>
-    <button id="ctx-copy">保存到剪贴板</button>
-    <button id="ctx-save-as">另存为</button>
-    <button id="ctx-stage-image"></button>
-    <div class="ctx-sep"></div>
-    <button id="ctx-reset-zoom">重置缩放</button>
-    <button id="ctx-close">关闭</button>
-</div>
+<!-- 右键菜单：行在打开时由内容动作目录与本地项构建（js/pin/pin-menu.js），点击统一分发 -->
+<div class="hidden" id="ctx-menu"></div>
 
 <!-- 0.23.12：轻量提示（OCR 无文字 / 识别失败 / 翻译失败等），替代已移除的文本面板 -->
 <div class="hidden" id="pin-toast"></div>
@@ -57,17 +44,16 @@
         ocrImage,
         translateText,
         pinSpareReady,
-        pinSaveClipboard,
         copyToClipboard,
-        pinSaveAs,
-        openImageEditorFromPin,
+        getContentActions,
         translateLines,
         screenshotPinRefreshByLabel,
         stageQuickPanelImage
     } from "./js/shared/api.js";
-    import {normalizeError, getCurrentWindow} from "./js/shared/tauri.js";
+    import {commandErrorText, normalizeError, getCurrentWindow} from "./js/shared/tauri.js";
     import {applyThemeFromConfig} from "./js/shared/theme.js";
-    import {tr as panelText} from "./js/quick-panel/strings.js";
+    import {applyI18nFromConfig, t} from "./js/i18n/index.js";
+    import {pinContent, runContentActionOn} from "./js/shared/content-menu.js";
     // 0.23.12：嵌图渲染引擎复用——独立模块（仅依赖 ss-state 的 TOOL_CAPS 常量），
     // pin 窗口 import 得到独立实例，与截图窗口互不影响。0.29.4 起配色纯函数在
     // overlay-ink-color.js、绘制在 overlay-render.js，经本模块透传，pin 仍只 import 这一处。
@@ -95,6 +81,8 @@
         sourceItemsFromOcrResult,
         translatedItemsFromLines,
     } from "./js/pin/pin-text-layer.js";
+    // 0.31.3：右键菜单的行构建与渲染——内容动作由后端目录下发，这里只拼本地项
+    import {PIN_MENU, pinMenuRows, renderPinMenu} from "./js/pin/pin-menu.js";
 
     // 应用主题（右键菜单 / OCR 面板的 token 引用随用户主题切换）
     applyThemeFromConfig();
@@ -103,10 +91,20 @@
     const MINI_ENTER_MS = 140;  // 进入 mini 动画时长
     const MINI_EXIT_MS = 170;   // 退出 mini 动画时长
     const MINI_EASING = 'cubic-bezier(.2, .8, .2, 1)';
+    const IMAGE_READY_TIMEOUT_MS = 10000; // 等图片解码的上限（超时放行，由会话代际兜底）
 
     const img = document.getElementById('pin-img');
     const zoomLabel = document.getElementById('zoom-level');
     const ctxMenu = document.getElementById('ctx-menu');
+
+    /** 读一次界面语言并刷新本地文案：预热窗口常驻，语言可能在页面加载后改过，
+     *  所以每次装载新图都重读（目录标题由后端按同一语言下发）。 */
+    function refreshPinLanguage() {
+        applyI18nFromConfig().then(() => {
+            img.alt = t("pin.image_alt");
+        });
+    }
+    refreshPinLanguage();
 
     // ── 多 Pin：当前窗口 label ──
     const myLabel = getCurrentWindow()?.label || 'pin-unknown';
@@ -141,6 +139,8 @@
     let pendingReconcileDpr = null; // 动画期间延后的 reconcile
 
     let isCtxOpen = false;
+    // 每次打开菜单递增：目录回流与扩窗避让的 await 之后据此丢弃过期的继续。
+    let ctxMenuRequest = 0;
     let dragEndTime = 0;
     // ── 右键菜单临时扩窗状态 ──
     // 菜单打开期间窗口临时扩大到菜单完整可见；关闭即还原。不引入常驻的
@@ -158,6 +158,12 @@
     let pinOriginalPng = null;
     let pinOverlayBusy = false;
     let staging = false;
+    // 当前图片是否已解码就绪：换新 src 时清零，load 时置位。识别、翻译与宿主
+    // 触发的自动翻译都等它——对未解码的图取像素会得到空白。
+    let pinImageReady = false;
+    // 宿主请求“以翻译贴图打开”：等当前图片就绪后执行翻译覆盖
+    //（内容动作 `image.translate` 在非贴图面上的落点，见 __blinkTranslatePin）。
+    let autoTranslateRequested = false;
 
     function currentPinImageSeq() {
         try {
@@ -180,15 +186,9 @@
         pinOverlayBusy = false;
         pinOriginalPng = null;
         staging = false;
-        // 0.23.19：会话切换时收起忙碌指示器并复位菜单禁用态（在途 OCR/翻译作废）
+        // 0.23.19：会话切换时收起忙碌指示器（在途 OCR/翻译作废）。菜单行每次
+        // 打开按当前状态重建，禁用态与文案无需单独复位。
         hideTranslatingIndicator();
-        const ocrBtn = document.getElementById('ctx-ocr');
-        if (ocrBtn) ocrBtn.disabled = false;
-        const translateBtn = document.getElementById('ctx-translate');
-        if (translateBtn) {
-            translateBtn.disabled = false;
-            translateBtn.textContent = '翻译图片';
-        }
     }
 
     // ── 0.23.12：文字图层几何 provider + 轻量 toast ─────────────
@@ -584,6 +584,8 @@
         img.style.boxShadow = '';
         img.style.border = '';
         img.style.borderRadius = '';
+        // 换 src 后要等新图解码完成（见下方 load 监听）
+        pinImageReady = false;
         img.src = dataUrl;
         commitWindowRect();
         if (showTranslating) {
@@ -592,6 +594,7 @@
             hideTranslatingIndicator();
         }
         updatePinIndicatorPosition();
+        refreshPinLanguage();
     };
 
     // 原地刷新 pin 图片（不重定位、不重置缩放）
@@ -600,6 +603,7 @@
             console.warn('[pin] 丢弃过期图片刷新', {expectedSeq, currentSeq: currentPinImageSeq()});
             return;
         }
+        pinImageReady = false;
         if (w === sourcePixelW && h === sourcePixelH) {
             img.src = dataUrl;
         } else {
@@ -649,6 +653,9 @@
         img.style.borderRadius = '';
         zoomLabel.style.opacity = '0';
         hideTranslatingIndicator();
+        pinImageReady = false;
+        // 回收后不再承接任何在途请求：等待图片就绪的自动翻译一并作废
+        autoTranslateRequested = false;
         // 0.23.12：回收清空文字图层
         exitPinTextLayer();
         // 通知后端：回收完成，可被借用
@@ -659,6 +666,7 @@
     };
 
     img.addEventListener('load', () => {
+        pinImageReady = true;
         if (sourcePixelW === 0 || sourcePixelH === 0) {
             sourcePixelW = img.naturalWidth;
             sourcePixelH = img.naturalHeight;
@@ -672,7 +680,29 @@
         showZoomLabel();
         // 0.23.12：图片（重）加载后层几何保底重算（翻译替换换 src 后触发 load）
         relayoutPinTextLayer();
+        maybeAutoTranslate();
     });
+
+    img.addEventListener('error', () => {
+        // 图都出不来：收起忙碌指示器，等待图片就绪的自动翻译不再执行
+        pinImageReady = false;
+        autoTranslateRequested = false;
+        hideTranslatingIndicator();
+    });
+
+    /** 等当前图片解码完成。刚贴出就识别 / 翻译时像素可能还没就绪，对未解码的图
+     *  取像素会得到空白。等不到（解码卡住）超时放行，由调用方的会话代际兜底。 */
+    function whenPinImageReady() {
+        if (pinImageReady) return Promise.resolve();
+        return new Promise(resolve => {
+            const finish = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+            const timer = setTimeout(finish, IMAGE_READY_TIMEOUT_MS);
+            img.addEventListener('load', finish, {once: true});
+        });
+    }
 
     // ── 拖动：原生 startDragging + 超高长图 JS 拖动（0.24.10 双轨）──────
     // 普通尺寸：系统处理鼠标捕获、跨屏边界和高频移动，零拖动 IPC（0.19.16）。
@@ -1015,24 +1045,62 @@
     });
 
     /** 右键菜单显示——窗口放不下完整菜单时临时扩窗；定位钳制在窗口可视区域内，防止越界被裁。
+     *  内容动作由后端目录下发（出不出、文案、先后）：先出本地项 + 占位行，目录到了
+     *  原地更新——重置缩放 / 关闭始终可用，不因目录迟到或失败而点不了。
      *  async：扩窗避让需查一次工作区（pin_work_area IPC）。 */
     async function showCtxMenu(x, y) {
-        // mini 模式只保留重置缩放 + 关闭
-        ctxMenu.classList.toggle('ctx-menu-mini', isMinimized);
-        // 0.23.12：文字图层状态化菜单——有划选时提供复制；原文层激活时
-        // 「识别文字」变「关闭识别」（译文层激活保持原文语义可重挂）
-        const ctxCopyText = document.getElementById('ctx-copy-text');
-        if (ctxCopyText) {
-            ctxCopyText.classList.toggle('hidden', !getPinTextLayerSelection());
+        const request = ++ctxMenuRequest;
+        const session = pinSessionGeneration;
+        // mini 模式只保留重置缩放 + 关闭：不取目录。
+        const mini = isMinimized;
+        renderCtxMenu(mini ? [] : undefined, false);
+        await layoutCtxMenu(x, y, request, session);
+        if (mini || !isCurrentMenu(request, session)) return;
+
+        let actions;
+        let failed = false;
+        try {
+            const version = currentPinImageSeq();
+            actions = version === null ? [] : await getContentActions(pinContent(myLabel, version));
+        } catch (e) {
+            failed = true;
+            console.warn('[pin] 内容动作目录加载失败', normalizeError(e).message);
         }
-        const ctxOcrBtn = document.getElementById('ctx-ocr');
-        if (ctxOcrBtn) {
-            ctxOcrBtn.textContent = getPinTextLayerKind() === 'source' ? '关闭识别' : '识别文字';
-        }
-        const stage = document.getElementById('ctx-stage-image');
-        stage.textContent = panelText("stageImage");
-        stage.disabled = staging || currentPinImageSeq() === null;
+        // await 期间菜单可能已被关闭、被下一次右键取代，或贴图换了图：过期的回流丢弃
+        if (!isCurrentMenu(request, session)) return;
+        renderCtxMenu(actions, failed);
+        await layoutCtxMenu(x, y, request, session);
+    }
+
+    /** 按窗口当前状态把行渲染进菜单：本地项 + 目录行 + 管理项（见 pin-menu.js）。 */
+    function renderCtxMenu(actions, failed) {
+        renderPinMenu(ctxMenu, pinMenuRows({
+            actions,
+            failed,
+            mini: isMinimized,
+            hasSelection: !!getPinTextLayerSelection(),
+            // 0.23.12：文字图层状态化菜单——原文层激活时「识别文字」变「关闭识别」
+            //（译文层激活保持原文语义可重挂）
+            sourceLayer: getPinTextLayerKind() === 'source',
+            translated: !!pinOriginalPng,
+            recognizing: ocrBusy,
+            translating: pinOverlayBusy,
+            staging,
+            versionKnown: currentPinImageSeq() !== null,
+        }));
+    }
+
+    /** 这次打开是否仍然有效：没被关闭或被下一次右键取代，且贴图没换图。 */
+    function isCurrentMenu(request, session) {
+        return request === ctxMenuRequest && session === pinSessionGeneration && isCtxOpen;
+    }
+
+    /** 量菜单尺寸 → 放不下就临时扩窗 → 钳制进窗口可视区域。目录回流后菜单变高时
+     *  会再排一次，小贴图可能再扩一次窗。 */
+    async function layoutCtxMenu(x, y, request, session) {
         ctxMenu.classList.remove('hidden');
+        // 菜单一经显示就算打开：await 扩窗避让期间，按下即关 / Esc 照常收起它
+        isCtxOpen = true;
         // 先显示才能测量尺寸（菜单 CSS 尺寸不随窗口 resize 变化，此处测量即最终值）
         const rect = ctxMenu.getBoundingClientRect();
         const EDGE = 4;
@@ -1047,8 +1115,9 @@
             const targetW = Math.max(needW, winW);
             const targetH = Math.max(needH, winH);
             const shift = await computeExpandShift(targetW, targetH);
-            // await 期间菜单可能已被关闭（pointerdown dismiss / ESC），过期打开直接放弃
-            if (ctxMenu.classList.contains('hidden')) return;
+            // await 期间菜单可能已被关闭（pointerdown dismiss / ESC）或被下一次右键
+            // 取代，过期的排版直接放弃
+            if (!isCurrentMenu(request, session)) return;
             ctxExpand = {cssW: targetW, cssH: targetH, shiftX: shift.x, shiftY: shift.y};
             menuShiftCss = {x: shift.x / monitorDpr, y: shift.y / monitorDpr};
             shiftCssX = menuShiftCss.x;
@@ -1072,7 +1141,6 @@
         }
         ctxMenu.style.left = mx + 'px';
         ctxMenu.style.top = my + 'px';
-        isCtxOpen = true;
     }
 
     /** 计算菜单扩窗避让屏幕边缘所需的左/上平移（物理像素）。
@@ -1100,6 +1168,8 @@
     }
 
     function hideCtxMenu() {
+        // 作废在途的打开：目录回流与扩窗避让的 await 之后据此放弃继续
+        ctxMenuRequest++;
         ctxMenu.classList.add('hidden');
         isCtxOpen = false;
         if (ctxExpand) {
@@ -1115,96 +1185,110 @@
     /** 会话重置（__blinkResetPin / __blinkClearPin）时清掉菜单与扩窗状态。
      *  不做还原提交——调用方随后会按新状态提交窗口矩形。 */
     function resetCtxExpansion() {
+        ctxMenuRequest++;
         ctxMenu.classList.add('hidden');
         isCtxOpen = false;
         ctxExpand = null;
         menuShiftCss = {x: 0, y: 0};
     }
 
-    document.getElementById('ctx-edit-image').addEventListener('click', () => {
+    // 菜单点击统一分发。本地项与三项目录动作由贴图窗口自己执行——图上文字层、
+    // 原地替换、带当前位置与回执的暂存都离不开窗口状态；目录只决定这些行出不
+    // 出、文案与先后。其余目录动作交给内容动作集。
+    ctxMenu.addEventListener('click', (e) => {
+        const button = e.target.closest('button[data-action]');
+        if (!button || button.disabled) return;
         hideCtxMenu();
-        // 0.23.12：进编辑器前清文字图层（编辑会改图，层数据失效）
-        exitPinTextLayer();
-        openImageEditorFromPin(myLabel)
-            .catch((e) => {
-                const err = normalizeError(e);
-                // 0.20.7：同时判断 code 与 detail.reason，避免新增其他 invalid_state 被误判
-                if (err.code === 'invalid_state' && err.detail?.reason === 'already_active') {
-                    console.info('[pin] 编辑会话已活跃，后端已激活现有编辑器');
-                } else if (err.code === 'not_found') {
-                    console.warn('[pin] 图片不存在或窗口已关闭');
-                } else {
-                    console.error(`[pin] 从 pin 图打开编辑器失败 [${err.code}] ${err.message}`);
-                }
+        runMenuAction(button.dataset.action);
+    });
+
+    function runMenuAction(id) {
+        if (id === PIN_MENU.copySelection) {
+            const sel = getPinTextLayerSelection();
+            if (!sel) return;
+            copyToClipboard(sel).catch((err) => {
+                const nerr = normalizeError(err);
+                console.error(`复制失败 [${nerr.code}] ${nerr.message}`);
             });
-    });
-
-    document.getElementById('ctx-close').addEventListener('click', () => {
-        hideCtxMenu();
-        closePin();
-    });
-
-    document.getElementById('ctx-reset-zoom').addEventListener('click', () => {
-        hideCtxMenu();
-        if (isMinimized) {
-            exitMiniMode();
-            savedZoom = 1;
-        } else {
-            // 左上角固定：imageScreenX/Y 不变
-            zoom = 1;
-            cancelPendingCommit();
-            applyTransformOnly();
-            commitWindowRect();
-            showZoomLabel();
-            relayoutPinTextLayer();
-        }
-    });
-
-    document.getElementById('ctx-copy').addEventListener('click', async () => {
-        hideCtxMenu();
-        try {
-            const png = await pinImageToPng();
-            await pinSaveClipboard(png);
-        } catch (e) {
-            const err = normalizeError(e);
-            console.error(`保存到剪贴板失败 [${err.code}] ${err.message}`);
-        }
-    });
-
-    document.getElementById('ctx-save-as').addEventListener('click', async () => {
-        hideCtxMenu();
-        try {
-            const png = await pinImageToPng();
-            await pinSaveAs(png);
-        } catch (e) {
-            const err = normalizeError(e);
-            if (!err.message.includes('用户取消了保存')) {
-                console.error(`另存为失败 [${err.code}] ${err.message}`);
+        } else if (id === PIN_MENU.resetZoom) {
+            if (isMinimized) {
+                exitMiniMode();
+                savedZoom = 1;
+            } else {
+                // 左上角固定：imageScreenX/Y 不变
+                zoom = 1;
+                cancelPendingCommit();
+                applyTransformOnly();
+                commitWindowRect();
+                showZoomLabel();
+                relayoutPinTextLayer();
             }
+        } else if (id === PIN_MENU.close) {
+            closePin();
+        } else if (id === 'image.ocr') {
+            // 原文层已激活 → 切换为关闭；译文层激活 → 重挂原文层（翻译后重新识别）
+            if (getPinTextLayerKind() === 'source') {
+                exitPinTextLayer();
+            } else {
+                runPinOcr();
+            }
+        } else if (id === 'image.translate') {
+            if (pinOriginalPng) {
+                restorePinOriginal();
+            } else {
+                translatePinImageOverlay();
+            }
+        } else if (id === 'image.stage_quick_panel') {
+            stageImageToPanel();
+        } else {
+            runCatalogAction(id);
         }
-    });
+    }
 
-    document.getElementById('ctx-stage-image').addEventListener('click', async () => {
+    /** 目录里交给内容动作集执行的动作（问 AI、保存到剪贴板、另存为、带贴图来源的
+     *  编辑图片）：后端按句柄取图，图片字节不经前端，结果按目录的结果策略承接。 */
+    function runCatalogAction(id) {
+        const version = currentPinImageSeq();
+        if (version === null) {
+            showPinToast(t("pin.toast.image_not_ready"));
+            return;
+        }
+        // 0.23.12：进编辑器前清文字图层（编辑会改图，层数据失效）
+        if (id === 'pin.edit') exitPinTextLayer();
+        runContentActionOn(pinContent(myLabel, version), id, {
+            // 结果在别的窗口（编辑器、对话窗）或系统剪贴板：贴图留在原处
+            handoff: () => {},
+            done: (message) => {
+                if (message) showPinToast(message);
+            },
+            // 用户关掉另存为对话框不算失败，没有反馈
+            cancelled: () => {},
+            failed: (error) => showPinToast(commandErrorText(error, t("action.failed"))),
+        });
+    }
+
+    /** 暂存到快捷面板：走贴图窗口自己的暂存命令（按当前位置与尺寸入右栏、收起原
+     *  贴图、弹回执），与按内容暂存的能力不同——后者不认窗口，也收不起这张贴图。 */
+    async function stageImageToPanel() {
         const version = currentPinImageSeq();
         if (staging || version === null || baseCssW <= 0) return;
         const generation = pinSessionGeneration;
         staging = true;
-        hideCtxMenu();
         try {
             const result = await stageQuickPanelImage(
                 version, Math.round(imageScreenX), Math.round(imageScreenY), baseCssW * zoom,
             );
             if (generation !== pinSessionGeneration) return;
-            if (result === "window_changed") showPinToast(panelText("imageChanged"));
-            if (result === "still_on_desktop") showPinToast(panelText("stageHideFailed"));
+            if (result === "window_changed") showPinToast(t("pin.stage.changed"));
+            if (result === "still_on_desktop") showPinToast(t("pin.stage.hide_failed"));
         } catch (error) {
             if (generation !== pinSessionGeneration) return;
             const current = normalizeError(error).message === "image_changed";
-            showPinToast(panelText(current ? "imageChanged" : "stageFailed"));
+            showPinToast(t(current ? "pin.stage.changed" : "pin.stage.failed"));
         } finally {
             if (generation === pinSessionGeneration) staging = false;
         }
-    });
+    }
 
     // ── pin 窗口内 OCR / 翻译（0.23.12：文字图层化） ─────────────
     // 「识别文字」：OCR → 图上原文划词层（字符级，char_boxes 优先，
@@ -1216,7 +1300,7 @@
     function pinImageToPng() {
         return new Promise((resolve, reject) => {
             if (!sourcePixelW || !sourcePixelH || !img.src) {
-                reject(new Error('图片未加载'));
+                reject(new Error(t("pin.error.image_not_loaded")));
                 return;
             }
             const c = document.createElement('canvas');
@@ -1227,7 +1311,7 @@
                 cc.drawImage(img, 0, 0, sourcePixelW, sourcePixelH);
                 c.toBlob((blob) => {
                     if (!blob) {
-                        reject(new Error('toBlob 失败'));
+                        reject(new Error(t("pin.error.encode_failed")));
                         return;
                     }
                     blob.arrayBuffer().then((buf) => resolve(new Uint8Array(buf))).catch(reject);
@@ -1243,11 +1327,12 @@
         const generation = pinSessionGeneration;
         ocrBusy = true;
         // 0.23.19：识别中加载动画（与翻译同一指示器，文案区分）；失败/完成统一在 finally 收起
-        showTranslatingIndicator('识别中');
-        const ctxOcr = document.getElementById('ctx-ocr');
-        if (ctxOcr) ctxOcr.disabled = true;
+        showTranslatingIndicator(t("pin.indicator.recognizing"));
         let ocrHandle = null;
         try {
+            // 刚贴出就点识别时像素可能还没就绪：等到解码完成再取
+            await whenPinImageReady();
+            if (generation !== pinSessionGeneration) return;
             const png = await pinImageToPng();
             if (generation !== pinSessionGeneration) return;
             // Task 11: ocrImage 返回 handle，不是 promise；用 .promise 取结果
@@ -1257,7 +1342,7 @@
             if (generation !== pinSessionGeneration) return;
             const items = sourceItemsFromOcrResult(result);
             if (items.length === 0) {
-                showPinToast('未识别到文字');
+                showPinToast(t("content.no_text"));
                 return;
             }
             enterPinTextLayer({
@@ -1270,51 +1355,37 @@
             if (generation !== pinSessionGeneration) return;
             const err = normalizeError(e);
             console.error(`[pin OCR] [${err.code}] ${err.message}`);
-            showPinToast(`识别失败：${err.message}`);
+            showPinToast(t("pin.toast.ocr_failed", {message: err.message}));
             // Task 11: 出错时取消在途请求
             if (ocrHandle) ocrHandle.cancel().catch(() => {
             });
         } finally {
             if (activePinOcrHandle === ocrHandle) activePinOcrHandle = null;
             hideTranslatingIndicator();
-            if (ctxOcr) ctxOcr.disabled = false;
             if (generation === pinSessionGeneration) ocrBusy = false;
         }
     }
 
-    document.getElementById('ctx-ocr').addEventListener('click', () => {
-        hideCtxMenu();
-        // 原文层已激活 → 切换为关闭；译文层激活 → 重挂原文层（翻译后重新识别）
-        if (getPinTextLayerKind() === 'source') {
-            exitPinTextLayer();
-        } else {
-            runPinOcr();
-        }
-    });
-
-    // 0.23.12：右键复制划选文字（菜单项有划选时才显示，见 showCtxMenu）
-    document.getElementById('ctx-copy-text').addEventListener('click', () => {
-        hideCtxMenu();
-        const sel = getPinTextLayerSelection();
-        if (!sel) return;
-        copyToClipboard(sel).catch((e) => {
-            const err = normalizeError(e);
-            console.error(`复制失败 [${err.code}] ${err.message}`);
-        });
-    });
-
     // ── 0.23.12：右键翻译改为「翻译覆盖」语义 ──────────────────
     // 对当前 pin 图做 OCR + 批量翻译 + annotation-engine 嵌图渲染（与截图
     // 「翻译并钉图」同一渲染引擎），经 screenshot_pin_refresh_by_label 原地
-    // 替换注册表与显示；替换后本菜单项变为「还原原图」，点击恢复原图。
+    // 替换注册表与显示；替换后菜单项变为「还原原图」，点击恢复原图。
     // 原图仅保存在本会话内存中，应用重启后不可还原。
-    const ctxTranslateBtn = document.getElementById('ctx-translate');
+    // 0.31.3：目录动作 `image.translate` 在贴图窗口自己发起时走这里（原地替换）；
+    // 在别的 surface 上发起时，后端以翻译贴图打开并经 __blinkTranslatePin 请求
+    // 本窗口执行同一流程——译文始终由贴图窗口合成。
 
-    /** 菜单项文案跟随状态：未覆盖 → 翻译图片；已覆盖 → 还原原图。 */
-    function updateCtxTranslateLabel() {
-        ctxTranslateBtn.textContent = pinOverlayBusy
-            ? '翻译中…'
-            : (pinOriginalPng ? '还原原图' : '翻译图片');
+    // 宿主的“以翻译贴图打开”请求。请求可能先于、也可能晚于 __blinkResetPin 到达，
+    // 所以只记一个标志，等当前图片解码完成再执行；回收与图片加载失败时作废。
+    window.__blinkTranslatePin = function () {
+        autoTranslateRequested = true;
+        maybeAutoTranslate();
+    };
+
+    function maybeAutoTranslate() {
+        if (!autoTranslateRequested || !pinImageReady) return;
+        autoTranslateRequested = false;
+        translatePinImageOverlay();
     }
 
     /** 把 PNG bytes 解码到离屏 canvas（尺寸即图片像素尺寸）。 */
@@ -1332,7 +1403,7 @@
 
     async function canvasToPngBytes(c) {
         const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/png'));
-        if (!blob) throw new Error('toBlob 失败');
+        if (!blob) throw new Error(t("pin.error.encode_failed"));
         return new Uint8Array(await blob.arrayBuffer());
     }
 
@@ -1342,14 +1413,16 @@
         const generation = pinSessionGeneration;
         const expectedSeq = currentPinImageSeq();
         if (expectedSeq === null) {
-            showPinToast('图片尚未就绪，请稍后重试');
+            showPinToast(t("pin.toast.image_not_ready"));
             return;
         }
         pinOverlayBusy = true;
-        updateCtxTranslateLabel();
         showTranslatingIndicator();
         let overlayOcrHandle = null;
         try {
+            // 刚贴出（以翻译贴图打开）时像素可能还没就绪：等到解码完成再取
+            await whenPinImageReady();
+            if (generation !== pinSessionGeneration) return;
             const originalPng = await pinImageToPng();
             if (generation !== pinSessionGeneration) return;
 
@@ -1370,7 +1443,7 @@
             if (lines.length === 0) {
                 // 无文字：toast 提示，不打断 pin 图（菜单项保持「翻译图片」）
                 console.info('[pin] 翻译覆盖：未识别到文字，跳过');
-                showPinToast('未识别到文字，跳过翻译');
+                showPinToast(t("pin.toast.no_text_skip_translate"));
                 return;
             }
 
@@ -1447,12 +1520,11 @@
             if (generation !== pinSessionGeneration) return;
             const err = normalizeError(e);
             console.error(`[pin] 翻译覆盖失败 [${err.code}] ${err.message}`);
-            showPinToast(`翻译失败：${err.message}`);
+            showPinToast(t("pin.toast.translate_failed", {message: err.message}));
         } finally {
             if (activeOverlayOcrHandle === overlayOcrHandle) activeOverlayOcrHandle = null;
             if (generation === pinSessionGeneration) {
                 pinOverlayBusy = false;
-                updateCtxTranslateLabel();
                 hideTranslatingIndicator();
             }
         }
@@ -1466,7 +1538,6 @@
         if (expectedSeq === null) return;
         const originalPng = pinOriginalPng;
         pinOverlayBusy = true;
-        updateCtxTranslateLabel();
         try {
             await screenshotPinRefreshByLabel(originalPng, myLabel, false, expectedSeq);
             if (generation !== pinSessionGeneration) return;
@@ -1480,22 +1551,12 @@
         } finally {
             if (generation === pinSessionGeneration) {
                 pinOverlayBusy = false;
-                updateCtxTranslateLabel();
             }
         }
     }
 
-    ctxTranslateBtn.addEventListener('click', () => {
-        hideCtxMenu();
-        if (pinOriginalPng) {
-            restorePinOriginal();
-        } else {
-            translatePinImageOverlay();
-        }
-    });
-
     // ── 忙碌指示器（翻译/OCR 共用） ──────────────────────────
-    function showTranslatingIndicator(text = '翻译中') {
+    function showTranslatingIndicator(text = t("pin.indicator.translating")) {
         const el = document.getElementById('pin-translating-indicator');
         if (el) {
             const label = el.querySelector('.pin-translating-text');
@@ -1503,15 +1564,11 @@
             el.classList.remove('hidden');
         }
         updatePinIndicatorPosition();
-        const ctxTranslate = document.getElementById('ctx-translate');
-        if (ctxTranslate) ctxTranslate.disabled = true;
     }
 
     function hideTranslatingIndicator() {
         const el = document.getElementById('pin-translating-indicator');
         if (el) el.classList.add('hidden');
-        const ctxTranslate = document.getElementById('ctx-translate');
-        if (ctxTranslate) ctxTranslate.disabled = false;
     }
 
     function closePin() {

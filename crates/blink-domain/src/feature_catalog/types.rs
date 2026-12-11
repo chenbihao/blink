@@ -203,6 +203,18 @@ pub struct CatalogCapabilityProjection {
     pub description: String,
 }
 
+/// 内容右键菜单里的出现位置（0.31.3 功能目录投影）。
+///
+/// 只读展示，不提供开关：内容动作不落库，出不出随目标能力已有的开关与各动作的
+/// 前置条件（Capability 来源、chord 启停、AI / STT 开关等）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContentActionSummary {
+    /// 目录条目 id（内置如 `image.ocr`，插件如 `plugin.{plugin_id}.{id}`）。
+    pub id: String,
+    /// 条目标题（已按当前语言解析）。
+    pub title: String,
+}
+
 // ── FeatureCatalogItem —— 目录项 ─────────────────────────────────────────────
 
 /// 功能目录项——同一产品功能只有一个目录身份（§5.5 退出条件）。
@@ -224,6 +236,10 @@ pub struct FeatureCatalogItem {
     pub capability_id: Option<String>,
     /// 本地 binding 列表（可能为空——某些 capability 无直接 binding）。
     pub bindings: Vec<BindingSummary>,
+    /// 以该能力为目标的内容动作——内容右键菜单里的出现位置，只读投影（0.31.3）。
+    /// 内置目录与插件贡献的条目都在；Interaction 启动型没有能力可挂，不出现。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_actions: Vec<ContentActionSummary>,
     /// 本地可用性。
     pub local_availability: LocalAvailability,
     /// Capability 投影（如果有）。

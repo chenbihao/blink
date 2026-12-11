@@ -50,8 +50,9 @@ pub use install::{
     UninstallPlan, compare_versions, current_platform_tag,
 };
 pub use manifest::{
-    ArgHint, DatasetDef, HostCompat, LocalizableText, ManifestContextWhen, ManifestSurfaceHint,
-    PageDef, PluginChannel, PluginManifest, PluginTrigger,
+    ArgHint, ContentActionDecl, DatasetDef, HostCompat, LocalizableText, ManifestContextWhen,
+    ManifestSurfaceHint, PageDef, PluginChannel, PluginManifest, PluginTrigger, ToolDef,
+    ToolResultType,
 };
 pub use process::PluginHandle;
 pub use runtime::{PluginRuntimePublisher, PublishReport};
@@ -287,13 +288,17 @@ mod tests {
 
     /// 0.25.20：examples 目录的脚本示例插件（echo-python / echo-node）必须
     /// 可被发现且 manifest 可解析——这是托管解释器链路的 dev 验证载体，
-    /// 示例腐烂（manifest 改名/字段变更）在此处早期暴露。
+    /// 示例腐烂（manifest 改名/字段变更）在此处早期暴露。0.31.3 的
+    /// shout-powershell 同受守卫（插件内容动作的参考实现，PowerShell 系统自带）。
     #[test]
     fn dev_discovers_example_script_plugins() {
         let plugins = load_builtin_plugins(&examples_plugins_dir(), None);
         let mut ids: Vec<_> = plugins.iter().map(|plugin| plugin.id()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["example.echo-node", "example.echo-python"]);
+        assert_eq!(
+            ids,
+            ["example.echo-node", "example.echo-python", "example.shout"]
+        );
     }
 
     /// 0.28.1：纯 tool / 纯页面插件（无 query capability）必须能加载；

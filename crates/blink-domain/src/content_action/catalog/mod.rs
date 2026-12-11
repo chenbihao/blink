@@ -4,7 +4,9 @@
 //! surface、目标（Capability 调用或 Interaction 启动）、绑参函数、前置条件和
 //! 结果策略。它不带执行体：能力调用仍经 `CapabilityRegistry::invoke`（0.21 刚
 //! 删除 Action 双轨，带执行体的目录等于把它请回来）。已并入图片（0.31.0）、
-//! 文本与文件（0.31.1）、音频（0.31.2）。
+//! 文本与文件（0.31.1）、音频（0.31.2）、贴图窗口与翻译贴图（0.31.3）；0.31.3
+//! 起插件可经 manifest 贡献条目（见 [`super::plugin`]），与内置条目过同一套闸、
+//! 走同一条执行路径，排在独立的插件分组。
 //!
 //! **可用性四道闸**（phase 0.31 §3.6）——不满足即不出现、不置灰；列表过滤与
 //! 执行复核共用 [`availability`]：
@@ -42,6 +44,8 @@ pub enum ContentActionGroup {
     Destinations,
     /// 输出（复制、保存到剪贴板、另存为）。
     Output,
+    /// 插件经 manifest 贡献的动作：排在内置条目之后，各自成组。
+    Plugins,
 }
 
 // ── 目标 ─────────────────────────────────────────────────────────────────────
@@ -58,6 +62,15 @@ pub enum ContentTarget {
     /// `SurfacePort::start_content_editor`：端口把 `EditorError` 摊平成无结构的
     /// `Unavailable`，会丢掉 `editor_busy` 等前端按码提示的错误码。
     ContentEditor,
+    /// 从贴图窗口打开图片编辑器：带贴图来源（原窗口与图片版本），编辑结果可
+    /// 原位替换回贴图。通用图片编辑能力不带贴图来源，做不到写回；同
+    /// `ContentEditor` 由应用层直接启动。
+    PinEditor,
+    /// 以翻译贴图打开：贴出原图并显示“翻译中”，翻译覆盖（OCR → 翻译 → 嵌图
+    /// 渲染 → 原地替换）由贴图窗口在自己的会话里完成——图上文字层与译文原地
+    /// 替换是贴图窗口自己的 Interaction 呈现，留在贴图窗口。贴图窗口自身发起
+    /// 时不经这里，由窗口覆盖为原地翻译。
+    PinTranslate,
 }
 
 // ── 绑参 ─────────────────────────────────────────────────────────────────────
@@ -260,12 +273,16 @@ pub struct ContentActionDef {
 // 图片动作都以 PNG 字节为输入，GIF / 动态 WebP 仅预览、不做静态解码。
 const IMAGE_AND_IMAGE_FILE: &[ContentKind] =
     &[ContentKind::Image, ContentKind::File(FileType::Image)];
-const URL_TEXT: &[ContentKind] = &[ContentKind::Text(TextForm::Url)];
-const PATH_TEXT: &[ContentKind] = &[ContentKind::Text(TextForm::FilePath)];
+pub(super) const URL_TEXT: &[ContentKind] = &[ContentKind::Text(TextForm::Url)];
+pub(super) const PATH_TEXT: &[ContentKind] = &[ContentKind::Text(TextForm::FilePath)];
 const TEXT_FILE: &[ContentKind] = &[ContentKind::File(FileType::Text)];
 /// 音频动作适用：转写链路可解的音频文件。音频只来自文件——剪贴板监听不采
 /// 音频，剪贴板里的音频以文件条目出现。
 const AUDIO_FILE: &[ContentKind] = &[ContentKind::File(FileType::Audio)];
+
+/// “编辑图片”在贴图窗口与其余 surface 上是同一条用户可见动作，只是目标不同
+/// （贴图面带贴图来源）：文案只写一处。
+const EDIT_IMAGE_TITLE: (&str, &str) = ("编辑图片", "Edit Image");
 
 fn image_ref(content: &BoundContent) -> Value {
     json!({ "image_ref": content.image().image_ref })
@@ -424,7 +441,7 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
     },
     ContentActionDef {
         id: "image.edit",
-        title: ("编辑图片", "Edit Image"),
+        title: EDIT_IMAGE_TITLE,
         icon: "pencil",
         group: ContentActionGroup::Open,
         kinds: IMAGE_AND_IMAGE_FILE,
@@ -432,10 +449,28 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
         resource_use: Some(ResourceUse::DecodeImage),
         keeps_ref: false,
         shows_target: false,
-        exclude_surfaces: &[],
+        // 贴图窗口的“编辑图片”带贴图来源（`pin.edit`），编辑结果才能替换回贴图。
+        exclude_surfaces: &[ContentSurface::Pin],
         target: ContentTarget::Capability("edit_clipboard_image"),
         bind: Some(image_ref),
         // 通用图片能力，不属于截图功能族，也不设 chord 前置。
+        requires: &[],
+        result: ResultPolicy::Handoff,
+    },
+    ContentActionDef {
+        id: "pin.edit",
+        title: EDIT_IMAGE_TITLE,
+        icon: "pencil",
+        group: ContentActionGroup::Open,
+        kinds: &[ContentKind::Image],
+        input: ContentInput::Image,
+        // Interaction 启动型：不签引用，贴图窗口与图片版本由执行器直接交给宿主。
+        resource_use: None,
+        keeps_ref: false,
+        shows_target: false,
+        exclude_surfaces: &[ContentSurface::Main, ContentSurface::QuickPanel],
+        target: ContentTarget::PinEditor,
+        bind: None,
         requires: &[],
         result: ResultPolicy::Handoff,
     },
@@ -477,6 +512,27 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
             message: ("已识别文字并复制", "Text recognized and copied"),
             extract: TextExtract::OcrJson,
         },
+    },
+    ContentActionDef {
+        id: "image.translate",
+        title: ("翻译图片", "Translate Image"),
+        icon: "languages",
+        group: ContentActionGroup::Transform,
+        kinds: IMAGE_AND_IMAGE_FILE,
+        // 图片字节直接交给贴图窗口（同进程），不签引用。
+        input: ContentInput::Image,
+        resource_use: None,
+        keeps_ref: false,
+        shows_target: false,
+        exclude_surfaces: &[],
+        target: ContentTarget::PinTranslate,
+        bind: None,
+        // 属于截图功能族；翻译由翻译插件完成，插件未启用时无从翻译。
+        requires: &[
+            Precondition::Chord(ChordGate::Explicit("screenshot")),
+            Precondition::Plugin("builtin_translate_translate"),
+        ],
+        result: ResultPolicy::Handoff,
     },
     ContentActionDef {
         id: "text.translate",
@@ -788,7 +844,8 @@ pub enum Unavailable {
     SttDisabled,
     /// 不是本地 STT 模式，或尚未选择本地模型。
     LocalSttNotSelected,
-    Plugin(&'static str),
+    /// 目标是插件能力而它未注册——插件未启用、未安装或已更新掉这个 tool。
+    Plugin(String),
     /// 内容种类不适用。
     Kind,
     /// 条目声明不在该 surface 出现。
@@ -856,33 +913,77 @@ fn chord_disables(
         .map(Unavailable::Chord)
 }
 
+/// 四道闸求值所需的条目信息。
+///
+/// 内置目录的静态条目（[`ContentActionDef`]）与插件经 manifest 贡献的运行时条目
+/// 都实现它——列表过滤与执行复核共用同一个 [`availability`]，不因动作来自哪里
+/// 而分叉出第二套闸。
+pub trait ActionGate {
+    fn id(&self) -> &str;
+    /// 适用种类。
+    fn kinds(&self) -> &[ContentKind];
+    /// 不出现的 surface。
+    fn excluded_on(&self) -> &[ContentSurface];
+    /// 目标能力；Interaction 启动型为 `None`——没有能力可查，前两道闸对它恒
+    /// 通过，领域服务是否可用由执行器在启动时复核。
+    fn capability(&self) -> Option<&str>;
+    /// 目标就是插件能力：未注册的含义是插件未启用，原因更具体。
+    fn plugin_target(&self) -> bool {
+        self.capability()
+            .is_some_and(|capability_id| {
+                self.requires().iter().any(|required| {
+                    matches!(required, Precondition::Plugin(plugin) if *plugin == capability_id)
+                })
+            })
+    }
+    fn requires(&self) -> &[Precondition];
+}
+
+impl ActionGate for ContentActionDef {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn kinds(&self) -> &[ContentKind] {
+        self.kinds
+    }
+    fn excluded_on(&self) -> &[ContentSurface] {
+        self.exclude_surfaces
+    }
+    fn capability(&self) -> Option<&str> {
+        match self.target {
+            ContentTarget::Capability(capability_id) => Some(capability_id),
+            _ => None,
+        }
+    }
+    fn requires(&self) -> &[Precondition] {
+        self.requires
+    }
+}
+
 /// 四道闸求值——列表过滤与执行复核共用的唯一入口。
 ///
 /// `caps` / `chords` 分别是 Capability 与 Chord 注册表；`Plugin` 前置看目标
 /// 插件能力是否已注册（插件禁用时其能力已被撤销）。Interaction 启动型没有
 /// 能力可查：第 1、2 道闸对它恒通过，领域服务是否可用由执行器在启动时复核。
 pub fn availability(
-    action: &ContentActionDef,
+    action: &dyn ActionGate,
     kind: ContentKind,
     surface: ContentSurface,
     snapshot: &PreconditionSnapshot,
     caps: &CapabilityRegistry,
     chords: &ChordRegistry,
 ) -> Result<(), Unavailable> {
-    if action.exclude_surfaces.contains(&surface) {
+    if action.excluded_on().contains(&surface) {
         return Err(Unavailable::Surface);
     }
-    if !action.kinds.contains(&kind) {
+    if !action.kinds().contains(&kind) {
         return Err(Unavailable::Kind);
     }
-    if let ContentTarget::Capability(capability_id) = action.target {
+    if let Some(capability_id) = action.capability() {
         if !callable_from_content_host(caps, capability_id) {
             // 目标就是插件能力时，未注册的含义是插件未启用——给出更具体的原因。
-            let declared_plugin = action.requires.iter().any(|required| {
-                matches!(required, Precondition::Plugin(plugin) if *plugin == capability_id)
-            });
-            return Err(if declared_plugin {
-                Unavailable::Plugin(capability_id)
+            return Err(if action.plugin_target() {
+                Unavailable::Plugin(capability_id.to_string())
             } else {
                 Unavailable::Capability
             });
@@ -895,7 +996,7 @@ pub fn availability(
             return Err(Unavailable::Disabled);
         }
     }
-    for required in action.requires {
+    for required in action.requires() {
         match required {
             Precondition::Chord(gate) => {
                 if let Some(unavailable) =
@@ -912,7 +1013,7 @@ pub fn availability(
                 return Err(Unavailable::LocalSttNotSelected);
             }
             Precondition::Plugin(capability_id) if caps.get(capability_id).is_none() => {
-                return Err(Unavailable::Plugin(capability_id));
+                return Err(Unavailable::Plugin(capability_id.to_string()));
             }
             _ => {}
         }
@@ -923,7 +1024,9 @@ pub fn availability(
 /// 下发给菜单的动作行（已按可用性过滤、按分组与条目先后排序）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContentActionInfo {
-    pub id: &'static str,
+    /// 稳定 id：内置条目如 `image.ocr`，插件条目如 `plugin.{plugin_id}.{id}`；
+    /// 执行时原样回传。
+    pub id: String,
     /// 已按 `language` 解析的标题。
     pub title: String,
     pub icon: &'static str,
@@ -933,10 +1036,11 @@ pub struct ContentActionInfo {
     pub target: Option<String>,
 }
 
-/// 某内容在某 surface 上可用的动作。
+/// 某内容在某 surface 上可用的内置动作。
 ///
 /// `target` 是内容所指的目标（链接、路径），只用于打开类动作行的摘要；
-/// 调用方从存储取内容后给出，菜单协议里只出现有界的摘要。
+/// 调用方从存储取内容后给出，菜单协议里只出现有界的摘要。插件贡献的条目不在
+/// 这里——它们是运行时数据，由 [`super::plugin::plugin_rows`] 按同样的闸追加。
 pub fn actions_for(
     kind: ContentKind,
     surface: ContentSurface,
@@ -948,14 +1052,14 @@ pub fn actions_for(
 ) -> Vec<ContentActionInfo> {
     let mut available: Vec<&ContentActionDef> = CONTENT_ACTIONS
         .iter()
-        .filter(|action| availability(action, kind, surface, snapshot, caps, chords).is_ok())
+        .filter(|action| availability(*action, kind, surface, snapshot, caps, chords).is_ok())
         .collect();
     // 稳定排序：组间按分组声明序，组内保持目录条目先后。
     available.sort_by_key(|action| action.group);
     available
         .into_iter()
         .map(|action| ContentActionInfo {
-            id: action.id,
+            id: action.id.to_string(),
             title: localized(action.title, language),
             icon: action.icon,
             group: action.group,
@@ -992,13 +1096,32 @@ pub enum ContentActionOutcome {
     },
 }
 
-/// 按条目的结果策略把 Capability 结果投影成 outcome。
+/// 按内置条目的结果策略把 Capability 结果投影成 outcome。
 pub fn project_result(
     action: &ContentActionDef,
     result: CapabilityResult,
     language: &str,
 ) -> Result<ContentActionOutcome, CapabilityError> {
-    match action.result {
+    // 让位 / 完成类策略不读目标；文本结果只来自能力调用（单测遍历目录守卫），
+    // Interaction 启动型不会带着文本结果走到这里。
+    let capability_id = match action.target {
+        ContentTarget::Capability(capability_id) => capability_id,
+        _ => "",
+    };
+    project_with(action.result, action.id, capability_id, result, language)
+}
+
+/// 按结果策略把 Capability 结果投影成 outcome——内置条目与插件贡献的条目共用。
+///
+/// `capability_id` 是产出这段文本的能力：轻提示里“编辑”入口的出处记它。
+pub fn project_with(
+    policy: ResultPolicy,
+    action_id: &str,
+    capability_id: &str,
+    result: CapabilityResult,
+    language: &str,
+) -> Result<ContentActionOutcome, CapabilityError> {
+    match policy {
         ResultPolicy::Handoff => Ok(ContentActionOutcome::Handoff),
         ResultPolicy::Done { message } => Ok(ContentActionOutcome::Done {
             message: localized(message, language),
@@ -1014,11 +1137,11 @@ pub fn project_result(
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .ok_or_else(|| CapabilityError::Internal {
-                        detail: format!("内容动作 {} 的结果缺少 text 字段", action.id),
+                        detail: format!("内容动作 {} 的结果缺少 text 字段", action_id),
                     })?,
                 _ => {
                     return Err(CapabilityError::Internal {
-                        detail: format!("内容动作 {} 返回了非文本结果", action.id),
+                        detail: format!("内容动作 {} 返回了非文本结果", action_id),
                     });
                 }
             };
@@ -1047,17 +1170,8 @@ pub fn project_result(
                 text,
                 message: localized(message, language),
                 hint,
-                // 文本结果只由能力调用产出；Interaction 启动型的结果策略不是 Text
-                //（单测遍历目录守卫）。
-                edit_source: match action.target {
-                    ContentTarget::Capability(capability_id) => {
-                        crate::editor::SourceDescriptor::CapabilityResult {
-                            capability_id: capability_id.to_string(),
-                        }
-                    }
-                    ContentTarget::ContentEditor => {
-                        unreachable!("内容动作 {} 声明了文本结果，但目标不是能力", action.id)
-                    }
+                edit_source: crate::editor::SourceDescriptor::CapabilityResult {
+                    capability_id: capability_id.to_string(),
                 },
             })
         }

@@ -1,12 +1,13 @@
-//! 内容动作应用层（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频）：句柄 →
-//! 能力输入的解析器，以及 `content_actions` / `run_content_action` 两个命令。
+//! 内容动作应用层（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频；0.31.3 并入
+//! 贴图窗口与插件贡献的条目）：句柄 → 能力输入的解析器，以及 `content_actions` /
+//! `run_content_action` 两个命令。
 //!
 //! 分工（phase 0.31 §3.3）：目录（domain，纯数据）说明“做什么、绑什么参数”，
 //! 本层只把句柄解析成能力输入——按动作签发只授予所需 `ResourceUse` 的
 //! ResourceStore 引用，内容字节不进 IPC 载荷；Capability 目标经
 //! `CapabilityRegistry::invoke` 执行（来源恒为 `LocalSurface`，origin / runtime
-//! 门禁照常），Interaction 启动型经编辑器领域服务启动。surface 由调用窗口
-//! 标签派生，不接受前端传参。
+//! 门禁照常），Interaction 启动型经编辑器领域服务或贴图窗口宿主启动。surface 由
+//! 调用窗口标签派生，不接受前端传参。
 //!
 //! 引用生命周期：每次执行现签、用完即撤（RAII 守卫覆盖成功 / 失败 / 取消）。
 //! 唯一例外是“问 AI”的附件引用——它要活到对话窗采纳，签给临时 owner
@@ -21,8 +22,9 @@ mod tests;
 use std::sync::Arc;
 
 use blink_domain::content_action::{
-    ContentActionInfo, ContentActionOutcome, ContentSource, ContentSurface, PreconditionSnapshot,
-    find_action,
+    ContentActionInfo, ContentActionOutcome, ContentSource, ContentSurface,
+    PluginContentAction, PreconditionSnapshot, actions_from_manifest, find_action,
+    find_plugin_action,
 };
 use resolve::ResolveError;
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -32,9 +34,13 @@ use crate::app::domain_env::TauriDomainEnv;
 use crate::app::editor::EditorSessionService;
 use crate::domain::capability::CapabilityRegistry;
 use crate::domain::chord::ChordRegistry;
+use crate::domain::event::CapabilityEnv;
+use crate::domain::plugin::{PluginEngine, PluginSettingResolver};
 use crate::infra::data::DbPools;
 
-use execute::{ContentEditorLauncher, Evaluator, Executor, SttPrimer};
+use execute::{
+    ActionConfirmer, ContentEditorLauncher, Evaluator, Executor, PinWindowHost, SttPrimer,
+};
 use resolve::{ContentStore, resolve};
 
 tokio::task_local! {
@@ -74,6 +80,22 @@ impl ContentStore for AppStore<'_> {
                 }
             })
     }
+
+    async fn pin_version(&self, label: &str) -> Option<u64> {
+        crate::infra::platform::window::get_pin_snapshot(label).map(|pin| pin.version)
+    }
+
+    async fn pin_png(&self, _label: &str, version: u64) -> Result<Vec<u8>, ResolveError> {
+        // 取图走贴图协议的同一入口（PNG 缓存 / BGRA 懒编码并缓存），编码大图可达
+        // 上百毫秒，须放在阻塞线程池。
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::infra::platform::window::get_pin_image_png(version)
+        })
+        .await
+        .map_err(|error| ResolveError::Storage(error.to_string()))?
+        .map(|png| (*png).clone())
+        .ok_or(ResolveError::Missing)
+    }
 }
 
 /// 前置条件快照——每次右键现取，设置页保存后下一次右键即生效，目录不缓存。
@@ -110,6 +132,19 @@ fn chord_registry(app: &AppHandle) -> Arc<ChordRegistry> {
         .unwrap_or_else(|| Arc::new(crate::domain::chord::build_default_registry()))
 }
 
+/// 已加载插件（不分启用态）贡献的内容动作，保持加载先后。每次请求现取：插件
+/// 启用 / 更新 / 卸载后下一次右键即生效。
+///
+/// 列表只出启用插件的条目（求值时看启用态）；执行时在全部已加载条目里查——
+/// 菜单打开后插件被禁用，点下去要报“插件不可用”而不是“未知动作”。
+fn plugin_actions(engine: Option<&Arc<PluginEngine>>) -> Vec<PluginContentAction> {
+    engine
+        .into_iter()
+        .flat_map(|engine| engine.all_plugins())
+        .flat_map(|plugin| actions_from_manifest(plugin.manifest()))
+        .collect()
+}
+
 /// 列出内容句柄在调用窗口上可用的动作（phase 0.31 §3.5）。
 ///
 /// 只传身份不传字节；种类由后端读所属存储派生（文本形态、单文件还是多文件、
@@ -135,9 +170,14 @@ pub async fn content_actions(
         Err(ResolveError::Missing) => return Ok(Vec::new()),
         Err(error) => return Err(error.into_command_error()),
     };
+    let env = app.state::<Arc<TauriDomainEnv>>();
+    let engine = env.plugin_engine();
+    let plugins = plugin_actions(engine);
     let evaluator = Evaluator {
         registry: registry.inner().as_ref(),
         chords: chords.as_ref(),
+        plugins: &plugins,
+        plugin_settings: engine.map(|engine| engine.as_ref() as &dyn PluginSettingResolver),
     };
     Ok(evaluator.list(&resolved, surface, &snapshot, &language))
 }
@@ -154,25 +194,33 @@ pub async fn run_content_action(
 ) -> Result<ContentActionOutcome, CommandError> {
     let surface = calling_surface(&window)?;
     let app = window.app_handle();
-    let action = find_action(&action_id).ok_or_else(|| {
-        CommandError::with_detail(
+    let env = app.state::<Arc<TauriDomainEnv>>().inner().clone();
+    // 先在内置目录与已加载插件的条目里认这个 id，再读存储：认不出的不解析内容。
+    let builtin = find_action(&action_id);
+    let engine = env.plugin_engine();
+    let plugins = plugin_actions(engine);
+    let plugin = find_plugin_action(&plugins, &action_id);
+    if builtin.is_none() && plugin.is_none() {
+        return Err(CommandError::with_detail(
             "not_found",
             format!("未知内容动作: {action_id}"),
             false,
             serde_json::json!({ "action": action_id }),
-        )
-    })?;
+        ));
+    }
     let store = AppStore(app);
     let resolved = resolve(&store, &source)
         .await
         .map_err(ResolveError::into_command_error)?;
     let registry = app.state::<Arc<CapabilityRegistry>>().inner().clone();
-    let env = app.state::<Arc<TauriDomainEnv>>().inner().clone();
     let chords = chord_registry(app);
     let executor = Executor {
         evaluator: Evaluator {
             registry: registry.as_ref(),
             chords: chords.as_ref(),
+            plugins: &plugins,
+            plugin_settings: engine
+                .map(|engine| engine.as_ref() as &dyn PluginSettingResolver),
         },
         env: env.as_ref(),
         surface: Some(env.as_ref()),
@@ -181,13 +229,31 @@ pub async fn run_content_action(
             .map(|service| service.inner().as_ref() as &dyn ContentEditorLauncher),
         // 音频的引擎就绪经 EngineManager，GUI 运行时始终可发起（未就绪由它如实报错）。
         stt: Some(app as &dyn SttPrimer),
+        // 贴图来源编辑器与翻译贴图都落到桌面贴图窗口。
+        pin_host: Some(app as &dyn PinWindowHost),
+        // 危险 / 敏感的插件动作在发起窗口上弹原生确认框。
+        confirmer: Some(app as &dyn ActionConfirmer),
     };
     let (snapshot, language) = tokio::join!(precondition_snapshot(app), ui_language(app));
-    // 窗口标签只在本次执行的作用域内可见（另存为对话框取父窗口用）。
+    // 窗口标签只在本次执行的作用域内可见（另存为与确认对话框取父窗口用）。
     CALLER_WINDOW
         .scope(
             window.label().to_string(),
-            executor.run(action, &resolved, surface, &snapshot, &language, &store),
+            async {
+                match (builtin, plugin) {
+                    (Some(action), _) => {
+                        executor
+                            .run(action, &resolved, surface, &snapshot, &language, &store)
+                            .await
+                    }
+                    (None, Some(action)) => {
+                        executor
+                            .run_plugin(action, &resolved, surface, &snapshot, &language)
+                            .await
+                    }
+                    (None, None) => unreachable!("两个目录都认不出的 id 已在前面拒绝"),
+                }
+            },
         )
         .await
 }

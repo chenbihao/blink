@@ -138,11 +138,8 @@ const labels = {
     invalidLayout: ["布局无效，请检查名称和位置。", "Check the name and position."],
     dockPlace: ["Dock · 第 {index} 格", "Dock · slot {index}"],
     gridPlace: ["{area} · 第 {x} 列，第 {y} 行", "{area} · column {x}, row {y}"],
-    stageImage: ["暂存到快捷面板", "Stash in Quick Panel"],
+    // “暂存到快捷面板”的菜单文案由内容动作目录下发；贴图窗口暂存时的提示在 i18n `pin.stage.*`
     imageStaged: ["已暂存钉图", "Image stashed"],
-    stageFailed: ["暂存失败，钉图仍在桌面。请重试。", "Could not stash the image. It is still on the desktop."],
-    imageChanged: ["钉图已更新，请重新暂存。", "The image changed. Stash it again."],
-    stageHideFailed: ["已保存，钉图仍在桌面。可重试收起。", "Saved. The image is still on the desktop. You can retry."],
     viewInPanel: ["在面板查看", "View in Quick Panel"],
     showDesktopImage: ["在桌面显示", "Show on desktop"],
     restoreImageFailed: ["无法显示钉图，请重试。", "Could not show the image. Try again."],

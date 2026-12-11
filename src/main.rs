@@ -2212,10 +2212,8 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::screenshot_pin_get_rect,
         app::commands::pin_work_area,
         app::commands::win32_left_button_down,
-        // 多 Pin N+1 + pin 保存
+        // 多 Pin N+1（贴图的保存 / 另存为 / 编辑自 0.31.3 起走内容动作集）
         app::commands::pin_spare_ready,
-        app::commands::pin_save_clipboard,
-        app::commands::pin_save_as,
         app::commands::screenshot_save,
         app::commands::image_editor_copy,
         app::commands::image_editor_pin,
@@ -2223,8 +2221,6 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::image_editor_cancel,
         // 0.20.x：pin 来源编辑器的勾按钮——编辑结果替换回原 pin 窗口
         app::commands::image_editor_apply_to_pin,
-        // 0.20.4：多来源图片编辑入口
-        app::commands::open_image_editor_from_pin,
         app::commands::screenshot_save_replay_file,
         app::commands::screenshot_set_annotation_mode,
         app::commands::screenshot_window_list,

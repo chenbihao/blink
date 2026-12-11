@@ -3,7 +3,6 @@
 //! 目录（标题 / 图标 / 分组 / 可用性）由后端按内容种类下发，前端不抄一份规则；
 //! 这里只提供取菜单行与执行两个入口，并把结果策略分派给调用 surface 承接。
 //! 主窗、快捷面板、贴图窗口各自把目录行映射成自己的菜单项形状。
-
 import {copyToClipboard, getContentActions, runContentAction} from "./api.js";
 import {t} from "../i18n/index.js";
 import {normalizeError} from "./tauri.js";
@@ -16,6 +15,11 @@ export function clipboardContent(ref) {
 /** 快捷面板右栏图片句柄：会话型来源，执行时后端按版本复核。 */
 export function panelImageContent(image) {
     return {kind: "panel_image", id: image.id, version: image.version};
+}
+
+/** 贴图窗口当前图片句柄：会话型来源，执行时后端按窗口与图片版本复核。 */
+export function pinContent(label, version) {
+    return {kind: "pin", label, version};
 }
 
 /**

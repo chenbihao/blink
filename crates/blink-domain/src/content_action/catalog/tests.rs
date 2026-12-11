@@ -68,7 +68,7 @@ fn ids(
     kind: ContentKind,
     caps: &CapabilityRegistry,
     snapshot: &PreconditionSnapshot,
-) -> Vec<&'static str> {
+) -> Vec<String> {
     let chords = crate::chord::build_default_registry();
     actions_for(
         kind,
@@ -87,6 +87,17 @@ fn ids(
 const IMAGE_ALL: [&str; 7] = [
     "image.edit",
     "image.ocr",
+    "image.pin",
+    "image.stage_quick_panel",
+    "image.ask_ai",
+    "image.save_to_clipboard",
+    "image.save_as",
+];
+/// 翻译插件已启用时的图片菜单：识别文字之后多一个“翻译图片”。
+const IMAGE_ALL_TRANSLATED: [&str; 8] = [
+    "image.edit",
+    "image.ocr",
+    "image.translate",
     "image.pin",
     "image.stage_quick_panel",
     "image.ask_ai",
@@ -117,12 +128,20 @@ fn catalog_is_well_formed() {
             ContentTarget::Capability(_) => {
                 assert!(action.bind.is_some(), "{} 缺少绑参函数", action.id)
             }
-            ContentTarget::ContentEditor => {
+            // Interaction 启动型没有绑参，也没有能力结果可投影：结果只能是让位。
+            ContentTarget::ContentEditor
+            | ContentTarget::PinEditor
+            | ContentTarget::PinTranslate => {
                 assert!(
                     action.bind.is_none(),
                     "{} 是 Interaction 启动型，不应绑参",
                     action.id
-                )
+                );
+                assert!(
+                    matches!(action.result, ResultPolicy::Handoff),
+                    "{} 是 Interaction 启动型，结果只能是让位",
+                    action.id
+                );
             }
         }
         if matches!(action.result, ResultPolicy::Text { .. }) {
@@ -275,12 +294,12 @@ fn file_kinds_inherit_image_actions_except_animated() {
 fn quick_panel_and_pin_surfaces_drop_their_excluded_actions() {
     let chords = crate::chord::build_default_registry();
     let caps = CapabilityRegistry::new();
-    let on = |surface| {
+    let on = |surface, caps: &CapabilityRegistry| {
         actions_for(
             ContentKind::Image,
             surface,
             &enabled(),
-            &caps,
+            caps,
             &chords,
             "zh",
             None,
@@ -290,7 +309,7 @@ fn quick_panel_and_pin_surfaces_drop_their_excluded_actions() {
         .collect::<Vec<_>>()
     };
     assert_eq!(
-        on(ContentSurface::QuickPanel),
+        on(ContentSurface::QuickPanel, &caps),
         [
             "image.edit",
             "image.ocr",
@@ -299,10 +318,11 @@ fn quick_panel_and_pin_surfaces_drop_their_excluded_actions() {
             "image.save_as"
         ]
     );
+    // 贴图窗口不重复钉图；“编辑图片”换成带贴图来源的 `pin.edit`。
     assert_eq!(
-        on(ContentSurface::Pin),
+        on(ContentSurface::Pin, &caps),
         [
-            "image.edit",
+            "pin.edit",
             "image.ocr",
             "image.stage_quick_panel",
             "image.ask_ai",
@@ -310,6 +330,84 @@ fn quick_panel_and_pin_surfaces_drop_their_excluded_actions() {
             "image.save_as"
         ]
     );
+}
+
+/// “翻译图片”是截图功能族的 Interaction：翻译插件未启用时任何 surface 都不出，
+/// 启用后图片、图片文件与贴图窗口都有；它不属于任何能力，前两道闸恒通过。
+#[test]
+fn translate_image_needs_the_translation_plugin_and_the_screenshot_family() {
+    let chords = crate::chord::build_default_registry();
+    let translate = find_action("image.translate").unwrap();
+    assert_eq!(translate.target, ContentTarget::PinTranslate);
+    let without = CapabilityRegistry::new();
+    for surface in [ContentSurface::Main, ContentSurface::QuickPanel, ContentSurface::Pin] {
+        assert_eq!(
+            availability(
+                translate,
+                ContentKind::Image,
+                surface,
+                &enabled(),
+                &without,
+                &chords
+            ),
+            Err(Unavailable::Plugin("builtin_translate_translate".into())),
+            "{surface:?}"
+        );
+    }
+    let caps = with_translation();
+    for kind in [ContentKind::Image, ContentKind::File(FileType::Image)] {
+        assert_eq!(
+            availability(translate, kind, ContentSurface::Pin, &enabled(), &caps, &chords),
+            Ok(()),
+            "{kind:?}"
+        );
+    }
+    // 动图不做静态解码，不提供翻译。
+    assert_eq!(
+        availability(
+            translate,
+            ContentKind::File(FileType::AnimatedImage),
+            ContentSurface::Main,
+            &enabled(),
+            &caps,
+            &chords
+        ),
+        Err(Unavailable::Kind)
+    );
+    let mut snapshot = enabled();
+    snapshot.disabled_chord_actions = vec!["screenshot".into()];
+    assert_eq!(
+        availability(
+            translate,
+            ContentKind::Image,
+            ContentSurface::Pin,
+            &snapshot,
+            &caps,
+            &chords
+        ),
+        Err(Unavailable::Chord("screenshot".into())),
+        "禁用截图条目同收识别文字与翻译图片"
+    );
+    // `pin.edit` 只属于贴图窗口：其余 surface 的“编辑图片”走通用图片编辑能力。
+    let pin_edit = find_action("pin.edit").unwrap();
+    assert_eq!(
+        availability(
+            pin_edit,
+            ContentKind::Image,
+            ContentSurface::Pin,
+            &enabled(),
+            &without,
+            &chords
+        ),
+        Ok(())
+    );
+    for surface in [ContentSurface::Main, ContentSurface::QuickPanel] {
+        assert_eq!(
+            availability(pin_edit, ContentKind::Image, surface, &enabled(), &without, &chords),
+            Err(Unavailable::Surface)
+        );
+    }
+    assert_eq!(pin_edit.title, find_action("image.edit").unwrap().title);
 }
 
 #[test]
@@ -377,7 +475,9 @@ fn edit_sticky_and_chat_chords_gate_their_text_actions() {
         ids(plain, &caps, &snapshot),
         ["text.translate", "text.sticky", "text.ask_ai", "text.copy"]
     );
-    assert_eq!(ids(ContentKind::Image, &caps, &snapshot), IMAGE_ALL);
+    // `edit` 条目管的是内容编辑器，不牵连通用图片能力（图片菜单只多翻译插件
+    // 带来的“翻译图片”）。
+    assert_eq!(ids(ContentKind::Image, &caps, &snapshot), IMAGE_ALL_TRANSLATED);
     snapshot.disabled_chord_actions = vec!["sticky".into()];
     assert_eq!(
         ids(plain, &caps, &snapshot),
@@ -404,6 +504,7 @@ fn ai_switch_gates_every_ask_ai() {
         [
             "image.edit",
             "image.ocr",
+            "image.translate",
             "image.pin",
             "image.stage_quick_panel",
             "image.save_to_clipboard",
@@ -499,6 +600,7 @@ fn disabled_builtin_actions_filter_by_the_target_capability() {
         ids(ContentKind::Image, &caps, &snapshot),
         [
             "image.edit",
+            "image.translate",
             "image.stage_quick_panel",
             "image.ask_ai",
             "image.save_to_clipboard",
@@ -573,7 +675,7 @@ fn unregistered_or_uncallable_target_hides_the_action() {
             &caps,
             &chords
         ),
-        Err(Unavailable::Plugin("builtin_translate_translate"))
+        Err(Unavailable::Plugin("builtin_translate_translate".into()))
     );
 }
 
@@ -834,12 +936,12 @@ fn binds_each_action_to_its_target_arguments() {
 #[test]
 fn menu_wire_matches_the_fixture_shared_with_the_frontend() {
     let chords = crate::chord::build_default_registry();
-    let wire = |surface: ContentSurface, language: &str| {
+    let wire = |surface: ContentSurface, caps: &CapabilityRegistry, language: &str| {
         actions_for(
             ContentKind::Image,
             surface,
             &enabled(),
-            &CapabilityRegistry::new(),
+            caps,
             &chords,
             language,
             None,
@@ -849,14 +951,19 @@ fn menu_wire_matches_the_fixture_shared_with_the_frontend() {
         "../../../../../frontend/js/shared/fixtures/content-actions-image.json"
     ))
     .unwrap();
-    // 主窗与快捷面板的菜单测试各读自己 surface 的那一份。
+    // 主窗、快捷面板与贴图窗口的菜单测试各读自己 surface 的那一份。
     assert_eq!(
         json!({
-            "zh": wire(ContentSurface::Main, "zh"),
-            "en": wire(ContentSurface::Main, "en"),
+            "zh": wire(ContentSurface::Main, &CapabilityRegistry::new(), "zh"),
+            "en": wire(ContentSurface::Main, &CapabilityRegistry::new(), "en"),
             "panel": {
-                "zh": wire(ContentSurface::QuickPanel, "zh"),
-                "en": wire(ContentSurface::QuickPanel, "en"),
+                "zh": wire(ContentSurface::QuickPanel, &CapabilityRegistry::new(), "zh"),
+                "en": wire(ContentSurface::QuickPanel, &CapabilityRegistry::new(), "en"),
+            },
+            // 贴图窗口按翻译插件已启用取：贴图菜单是唯一带“翻译图片”的图片 fixture。
+            "pin": {
+                "zh": wire(ContentSurface::Pin, &with_translation(), "zh"),
+                "en": wire(ContentSurface::Pin, &with_translation(), "en"),
             },
         }),
         fixture,
@@ -996,6 +1103,14 @@ fn outcomes_follow_the_result_policy_and_language() {
         project_result(edit, result.clone(), "zh").unwrap(),
         ContentActionOutcome::Handoff
     );
+    // Interaction 启动型一律让位：结果由被启动的窗口接管。
+    for id in ["pin.edit", "image.translate", "text.edit"] {
+        assert_eq!(
+            project_result(find_action(id).unwrap(), result.clone(), "zh").unwrap(),
+            ContentActionOutcome::Handoff,
+            "{id}"
+        );
+    }
     assert_eq!(
         project_result(done, result.clone(), "en").unwrap(),
         ContentActionOutcome::Done {

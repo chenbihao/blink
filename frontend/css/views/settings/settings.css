@@ -2818,6 +2818,11 @@ input.has-secret-hint::placeholder {
     border-color: var(--accent);
 }
 
+/* 内容右键条目芯片（0.31.3 投影）：虚线——只说明出现在哪些内容右键里，不是触发入口，不可点 */
+.cap-binding-content {
+    border-style: dashed;
+}
+
 /* 风险列：仅非默认态出图标，safe 留空 */
 .cap-risk {
     display: flex;

@@ -6,7 +6,7 @@
 >
 > **读法**:本文只留**最终决策**与**结构骨架**(trait 签名只放声明 + 一句注释)。实现细节、踩坑、验收在 `../phases/`;铁则的"为什么不可妥协"在 `../product.md`。
 >
-> **实施状态提示**：Capability 唯一原子执行入口、`CapabilityPolicy`、调用来源/运行时门禁和统一功能目录已在 [0.21](../phases/0.21-capability-unification-feature-catalog.md) 完成物理迁移并落地。旧 `execution::Action` / `ActionRegistry` / `ActionContext` / `ActionOutcome` / `ExecError` / `ActionSchema` 及双 Registry fallback 已于 0.21.7 全量删除。
+> **实施状态提示**：Capability 唯一原子执行入口、`CapabilityPolicy`、调用来源/运行时门禁和统一功能目录已在 [0.21](../phases/0.21-capability-unification-feature-catalog.md) 完成物理迁移并落地。旧 `execution::Action` / `ActionRegistry` / `ActionContext` / `ActionOutcome` / `ExecError` / `ActionSchema` 及双 Registry fallback 已于 0.21.7 全量删除。内容右键共用的动作目录（描述层）与插件的 `content_actions` 声明见 §A4.1 / §A5.4，由 [0.31](../phases/0.31-content-actions.md) 落地。
 
 ---
 
@@ -231,6 +231,20 @@ Blink 的能力分三层:
 
 > 0.14 的历史边界与迁移背景见 [phases/0.14](../phases/0.14-capability-protocol-refactor.md)；统一执行终态与全量分流见 [0.21](../phases/0.21-capability-unification-feature-catalog.md)（已落地）。
 
+### §A4.1 内容动作目录 —— 描述层，不是第四种执行体系
+
+> 0.31 落地。剪贴板条目、快捷面板图片与贴图的内容右键共用一张动作目录。
+
+目录条目说明“对哪种内容、做什么、参数怎么绑”，把一次点击解析到上表已有的两类落点：绑参后经 `CapabilityRegistry::invoke`（来源 `LocalSurface`），或由应用层启动领域 Interaction（带来源打开编辑器、以翻译贴图打开）。
+
+- **只描述，不执行**：目录是 `blink-domain` 里的纯数据表，不带执行体、不新建 Registry，`ActionTool` 式的双轨不因它复活。需要会话来源或窗口上下文的条目是 Interaction 启动型，结果只能是“已让位”。
+- **句柄只传身份**：前端只传内容句柄（剪贴板条目 / 面板图片 / 贴图 / 路径），内容字节留在所属存储；种类与“此刻能不能做”由后端派生。
+- **可用性四道闸，列表与执行同一个求值函数**：目标能力已注册且本地可调用 → 未被用户禁用 → 前置条件满足 → 内容种类与 surface 匹配。不满足即不出现、不置灰；菜单打开后开关变了，迟到的点击按结构化错误拒绝。
+- **只读各域已有开关**：目录不保存任何开关状态，不落库、不跨设备同步；功能目录对它只做只读投影。
+- **内置条目是编译期常量，插件条目是运行时数据**：后者由 manifest 的 `content_actions` 声明整理而来（§A5.4），每次请求现取，与内置条目过同一套闸、走同一条路径，归入独立的插件分组。插件只提供数据，不取得界面控制权。
+
+> 三层分工、分组与各 surface 的承接见 [0.31](../phases/0.31-content-actions.md)。
+
 ---
 
 ## §A5 Capability 协议分层(插件只吐纯 data)
@@ -305,6 +319,30 @@ manifest 里 `actions` 数组**顺序即优先级**:
 插件作者把最常用动作放第一个。空 `actions` + 纯标量 data 时,主窗口隐式提供 copy(**展示层 fallback,非协议层派生**)。
 
 > 完整协议结构、迁移策略(一次性切换,0.x 插件全自研无兼容层)、选型理由见 [phases/0.14 §三/§四/§十一](../phases/0.14-capability-protocol-refactor.md)。
+
+### §A5.4 内容动作声明（`content_actions`，0.31.3）
+
+插件在 manifest 里声明“把哪个 tool 挂到内容右键”。与投影规则同一原则——**只提供数据**：出不出、文案、分组与执行都由宿主的动作目录（§A4.1）决定。
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 插件内唯一的短 id（1–48 位小写字母、数字、连字符）；对外的动作 id 为 `plugin.{plugin_id}.{id}` |
+| `title` / `icon` | 菜单行标题（可本地化）与 Lucide 图标名；图标不在前端 sprite 里时宿主回退为通用图标 |
+| `when` | 适用条件，复用 Context 触发条件的词汇，因此只适用于文本内容 |
+| `tool` / `input` | 目标 tool 与接收正文的参数名 |
+
+**承接条件**——不满足的声明跳过并只告警一次，不拖垮整个插件：
+
+1. `tool` 是本插件声明的 tool，`input` 是该 tool `parameters` 里的字符串属性；
+2. tool 配了 `projection` 且 `result_shape` 为 `text` 或 `done`：能力按 `projection.result_shape` 规范化结果，`result_type` 只是给 AI 的提示；形态留给运行时推断的 tool 结果不可预期，不予承接；
+3. 正文只交给 `input`，其余必填参数须绑定到插件设置（`setting_bindings`）；
+4. `id` 形态合法且插件内唯一。
+
+**执行与呈现**：目标能力是 `plugin_tool_id(plugin_id, tool)`，经 Registry 调用，来源 `LocalSurface`。`text` 结果写入剪贴板并给带预览与编辑入口的轻提示，`done` 结果只提示。Registry 的确认策略只被 AI 工具适配层消费，所以目标能力声明了危险或敏感时，由内容动作执行器在发起窗口上弹原生确认框；拒绝即取消，不调用能力。插件被禁用后其能力已撤销，条目随之不出现；执行时在全部已加载条目里查找，报“插件不可用”而非“未知动作”。
+
+**依赖方向**：只有 `content_action` 依赖 `plugin`（manifest 与 tool id 映射），插件加载器不反向依赖内容动作——与 `RuleRouter` 经 trait 反转读插件设置是同一原则。
+
+列表型（`items`）结果与图片、文件内容不在承接范围。参考实现见 [`plugins/examples/shout-powershell`](../../plugins/examples/shout-powershell/)；定案与踩坑见 [0.31 §3.14](../phases/0.31-content-actions.md)。
 
 ---
 

@@ -5,7 +5,8 @@
 //! - **名词**（对什么做）：[`ContentSource`] 内容句柄——前端只传身份，内容字节
 //!   留在所属存储（cache 库 / 面板 `images/` / 贴图会话），种类由后端派生。
 //! - **动宾搭配表**：[`catalog`] 动作目录——纯数据表，每条指向一个 Capability
-//!   并说明参数怎么绑；不带执行体，不新建 trait 或 Registry。
+//!   并说明参数怎么绑；不带执行体，不新建 trait 或 Registry。插件经 manifest
+//!   贡献的条目（0.31.3）是运行时数据，见 [`plugin`]。
 //! - **动词**：Capability（`CapabilityRegistry::invoke`），本模块不新增执行体系。
 //!
 //! 目录只读各域已有开关（`disabled_builtin_actions` / `disabled_chord_actions` /
@@ -13,16 +14,21 @@
 //! [`catalog::availability`]。内容动作不落库、不跨设备同步。
 
 pub mod catalog;
+pub mod plugin;
 
 use serde::{Deserialize, Serialize};
 
 use crate::clipboard::history::{ClipboardEntryKind, ClipboardEntryRef};
 
 pub use catalog::{
-    BoundContent, BoundFile, BoundImage, ChordGate, ContentActionDef, ContentActionGroup,
-    ContentActionInfo, ContentActionOutcome, ContentInput, ContentTarget, Precondition,
-    PreconditionSnapshot, ResultPolicy, Unavailable, CONTENT_ACTIONS, actions_for,
-    availability, find_action, project_result,
+    ActionGate, BoundContent, BoundFile, BoundImage, ChordGate, ContentActionDef,
+    ContentActionGroup, ContentActionInfo, ContentActionOutcome, ContentInput, ContentTarget,
+    Precondition, PreconditionSnapshot, ResultPolicy, Unavailable, CONTENT_ACTIONS, actions_for,
+    availability, find_action, project_result, project_with,
+};
+pub use plugin::{
+    PluginContentAction, actions_from_manifest, find_plugin_action, plugin_rows,
+    text_condition_met,
 };
 
 // ── 内容句柄 ─────────────────────────────────────────────────────────────────

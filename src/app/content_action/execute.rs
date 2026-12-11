@@ -1,29 +1,34 @@
-//! 内容动作的求值与执行（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频）：
-//! 列表过滤、执行前复核、Interaction 启动与结果投影。
+//! 内容动作的求值与执行（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频；
+//! 0.31.3 并入贴图窗口、翻译贴图与插件贡献的条目）：列表过滤、执行前复核、
+//! Interaction 启动与结果投影。
 //!
 //! 执行路径按条目目标分两类（phase 0.31 §3.4）：Capability 目标绑参后经
 //! `CapabilityRegistry::invoke`（来源恒为 `LocalSurface`，origin / runtime 门禁
-//! 照常）；Interaction 启动型（带来源打开内容编辑器）经编辑器领域服务启动——
-//! 不走 `SurfacePort::start_content_editor`：端口实现会把 `EditorError` 摊平成
-//! 无结构的 `Unavailable`，丢掉前端按码提示的 `editor_busy`。
+//! 照常）；Interaction 启动型由应用层经领域服务或窗口宿主直接启动——带来源打开
+//! 内容编辑器经 `EditorSessionService`，不走 `SurfacePort::start_content_editor`：
+//! 端口实现会把 `EditorError` 摊平成无结构的 `Unavailable`，丢掉前端按码提示的
+//! `editor_busy`。
 //!
 //! 音频动作在调用能力前多一步引擎前置：`transcribe_audio` 服务侧不启动引擎，
 //! 就绪由这里的可信入口负责（见 [`SttPrimer`]）。
 
 use blink_domain::content_action::{
-    ContentActionDef, ContentActionInfo, ContentActionOutcome, ContentSurface, ContentTarget,
-    PreconditionSnapshot, Unavailable, actions_for, availability, project_result,
+    ActionGate, ContentActionDef, ContentActionInfo, ContentActionOutcome, ContentKind,
+    ContentSurface, ContentTarget, PluginContentAction, PreconditionSnapshot, Unavailable,
+    actions_for, availability, plugin_rows, project_result, project_with, text_condition_met,
 };
 use blink_domain::editor::{OpenEditorRequest, SourceDescriptor};
+use blink_domain::plugin::{PluginSettingResolver, resolve_display_target};
 use blink_domain::resource::ResourceUse;
 
-use super::resolve::{self, ContentStore, Resolved};
+use super::resolve::{self, ContentStore, ResolveError, Resolved};
 use crate::app::command_error::CommandError;
 use crate::app::commands::SttEnsureError;
 use crate::app::editor::EditorSessionService;
 use crate::domain::capability::policy::SurfacePort;
 use crate::domain::capability::{
-    CapabilityError, CapabilityRegistry, InvocationOrigin, InvokeContext, RuntimeCapabilities,
+    CapabilityError, CapabilityRegistry, CapabilityResult, InvocationOrigin, InvokeContext,
+    RuntimeCapabilities,
 };
 use crate::domain::chord::ChordRegistry;
 use crate::domain::event::CapabilityEnv;
@@ -41,23 +46,29 @@ fn localized<'a>(pair: (&'a str, &'a str), language: &str) -> &'a str {
     }
 }
 
-fn unavailable_error(
-    action: &ContentActionDef,
-    unavailable: Unavailable,
-    language: &str,
-) -> CommandError {
+/// 不可用的 IPC 投影：`title` 是已按界面语言解析的动作名。
+fn unavailable_error(action_id: &str, title: &str, unavailable: Unavailable) -> CommandError {
     CommandError::with_detail(
         "action_unavailable",
-        format!("{}当前不可用", localized(action.title, language)),
+        format!("{title}当前不可用"),
         false,
-        serde_json::json!({ "reason": unavailable.as_str(), "action": action.id }),
+        serde_json::json!({ "reason": unavailable.as_str(), "action": action_id }),
     )
+}
+
+/// 内置条目的不可用投影：动作名已按界面语言解析。
+fn builtin_unavailable(
+    action: &ContentActionDef,
+    language: &str,
+    unavailable: Unavailable,
+) -> CommandError {
+    unavailable_error(action.id, localized(action.title, language), unavailable)
 }
 
 /// 采纳遥测（并入 0.26.10 的 `report_clipboard_item_action`）：只记动作 id、
 /// surface 与结果，不记录 URL、路径、原文、条目 id 或文件名。
 fn report(
-    action: &ContentActionDef,
+    action_id: &str,
     surface: ContentSurface,
     outcome: &Result<ContentActionOutcome, CommandError>,
 ) {
@@ -65,14 +76,14 @@ fn report(
         Ok(_) => tracing::info!(
             origin = "ContentAction",
             surface = ?surface,
-            action = action.id,
+            action = action_id,
             outcome = "ok",
             "content action adopted"
         ),
         Err(error) => tracing::warn!(
             origin = "ContentAction",
             surface = ?surface,
-            action = action.id,
+            action = action_id,
             outcome = "error",
             code = %error.code,
             "content action failed"
@@ -84,10 +95,16 @@ fn report(
 pub(crate) struct Evaluator<'a> {
     pub(crate) registry: &'a CapabilityRegistry,
     pub(crate) chords: &'a ChordRegistry,
+    /// 已加载插件贡献的条目（不分启用态）；启用与否在求值时看。
+    pub(crate) plugins: &'a [PluginContentAction],
+    /// 插件启用态与设置（`text_is_non_target_lang` 的目标语言）。没有插件引擎的
+    /// 运行时为 `None`：条目按启用、无设置求值。
+    pub(crate) plugin_settings: Option<&'a dyn PluginSettingResolver>,
 }
 
 impl Evaluator<'_> {
-    /// 某内容在某 surface 上可用的动作。
+    /// 某内容在某 surface 上可用的动作：内置条目在前，插件条目归入插件分组
+    /// 追加在后。
     pub(crate) fn list(
         &self,
         resolved: &Resolved,
@@ -95,7 +112,7 @@ impl Evaluator<'_> {
         snapshot: &PreconditionSnapshot,
         language: &str,
     ) -> Vec<ContentActionInfo> {
-        actions_for(
+        let mut rows = actions_for(
             resolved.kind(),
             surface,
             snapshot,
@@ -103,10 +120,66 @@ impl Evaluator<'_> {
             self.chords,
             language,
             resolved.target(),
-        )
+        );
+        // 插件条目只适用于文本：正文条件在种类之外再看一眼，非文本内容不出。
+        let text = match &resolved.material {
+            resolve::Material::Text(text) => Some(text.as_str()),
+            _ => None,
+        };
+        let applicable = self.plugins.iter().filter(|action| {
+            text.is_some_and(|text| self.plugin_applies(action, text, language).is_ok())
+        });
+        rows.extend(plugin_rows(
+            applicable,
+            resolved.kind(),
+            surface,
+            snapshot,
+            self.registry,
+            self.chords,
+            language,
+        ));
+        rows
     }
 
-    /// 执行前复核——与列表同一个求值函数；菜单打开后开关可能已经变了。
+    /// 插件条目此刻是否适用于这段正文：插件启用，且满足声明的文本条件。四道闸
+    /// 之外的补充——禁用插件时能力被撤销，通常已经报“插件不可用”；能力尚未
+    /// 撤销的窗口期与正文条件不满足在这里分得清原因。
+    fn plugin_applies(
+        &self,
+        action: &PluginContentAction,
+        text: &str,
+        language: &str,
+    ) -> Result<(), Unavailable> {
+        if self
+            .plugin_settings
+            .is_some_and(|settings| !settings.is_enabled(&action.plugin_id))
+        {
+            return Err(Unavailable::Plugin(action.capability_id.clone()));
+        }
+        if !text_condition_met(
+            action,
+            text,
+            &plugin_target_lang(self.plugin_settings, action, language),
+        ) {
+            return Err(Unavailable::Kind);
+        }
+        Ok(())
+    }
+
+    /// 四道闸复核——与列表同一个求值函数；菜单打开后开关可能已经变了。
+    fn recheck(
+        &self,
+        action: &dyn ActionGate,
+        title: &str,
+        kind: ContentKind,
+        surface: ContentSurface,
+        snapshot: &PreconditionSnapshot,
+    ) -> Result<(), CommandError> {
+        availability(action, kind, surface, snapshot, self.registry, self.chords)
+            .map_err(|unavailable| unavailable_error(action.id(), title, unavailable))
+    }
+
+    /// 执行前复核内置条目。
     pub(crate) fn check(
         &self,
         action: &ContentActionDef,
@@ -115,16 +188,49 @@ impl Evaluator<'_> {
         snapshot: &PreconditionSnapshot,
         language: &str,
     ) -> Result<(), CommandError> {
-        availability(
+        self.recheck(
             action,
+            localized(action.title, language),
             resolved.kind(),
             surface,
             snapshot,
-            self.registry,
-            self.chords,
         )
-        .map_err(|unavailable| unavailable_error(action, unavailable, language))
     }
+
+    /// 执行前复核插件条目：四道闸之外再看正文条件。插件在菜单打开后被禁用时，
+    /// 它的能力已撤销——这里报的是“插件不可用”，不是“未知动作”。
+    pub(crate) fn check_plugin(
+        &self,
+        action: &PluginContentAction,
+        resolved: &Resolved,
+        surface: ContentSurface,
+        snapshot: &PreconditionSnapshot,
+        language: &str,
+    ) -> Result<(), CommandError> {
+        self.recheck(
+            action,
+            &action.title(language),
+            resolved.kind(),
+            surface,
+            snapshot,
+        )?;
+        // 条目只适用于文本：四道闸已过，材料必是文本。
+        self.plugin_applies(action, resolved.text(), language).map_err(|unavailable| {
+            unavailable_error(&action.id, &action.title(language), unavailable)
+        })
+    }
+}
+
+/// 插件设置里的 `target_lang`（`auto` / 缺省回退应用语言）——与 Context 触发
+/// 规则同一套解析。
+fn plugin_target_lang(
+    settings: Option<&dyn PluginSettingResolver>,
+    action: &PluginContentAction,
+    app_language: &str,
+) -> String {
+    let saved =
+        settings.and_then(|settings| settings.get_string(&action.plugin_id, "target_lang"));
+    resolve_display_target(None, saved.as_deref(), app_language)
 }
 
 /// Interaction 启动依赖：带来源打开内容编辑器。命令传 `EditorSessionService`
@@ -167,6 +273,99 @@ impl SttPrimer for tauri::AppHandle {
 
     fn prewarm(&self) {
         crate::app::commands::spawn_stt_engine_prewarm(self);
+    }
+}
+
+/// 贴图窗口宿主：两个需要窗口上下文的 Interaction 启动。命令传 Tauri 实现，
+/// 单测传记录桩；没有桌面宿主的运行时按“目标不可用”处理。
+#[async_trait::async_trait]
+pub(crate) trait PinWindowHost: Send + Sync {
+    /// 从贴图窗口打开图片编辑器——带贴图来源，编辑结果可原位替换回贴图。
+    async fn open_pin_editor(&self, pin: (&str, u64)) -> Result<(), CommandError>;
+    /// 以翻译贴图打开：贴出原图并显示“翻译中”，翻译覆盖由贴图窗口自己完成。
+    async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError>;
+}
+
+/// 危险 / 敏感的插件动作执行前确认。Registry 的确认策略只被 AI 工具适配层
+/// 消费，本地 surface 的调用由这里补上同一道确认。
+#[async_trait::async_trait]
+pub(crate) trait ActionConfirmer: Send + Sync {
+    /// 用户是否同意继续；窗口关闭、对话框失败一律按不同意处理。
+    async fn confirm(&self, prompt: ConfirmPrompt) -> bool;
+}
+
+/// 确认对话框的文案，已按界面语言解析。
+#[derive(Debug, Clone)]
+pub(crate) struct ConfirmPrompt {
+    pub(crate) title: String,
+    pub(crate) message: String,
+    pub(crate) confirm: String,
+    pub(crate) cancel: String,
+}
+
+/// 确认对话框的文案：标题是动作名，正文点明内容会交给哪个插件。
+const CONFIRM_MESSAGE: (&str, &str) = (
+    "将把这段内容交给插件「{plugin}」执行“{title}”，是否继续？",
+    "\"{title}\" will send this content to the plugin \"{plugin}\". Continue?",
+);
+const CONFIRM_BUTTONS: ((&str, &str), (&str, &str)) = (("继续", "Continue"), ("取消", "Cancel"));
+
+fn confirm_prompt(action: &PluginContentAction, language: &str) -> ConfirmPrompt {
+    let title = action.title(language);
+    ConfirmPrompt {
+        message: localized(CONFIRM_MESSAGE, language)
+            .replace("{plugin}", &action.plugin_name(language))
+            .replace("{title}", &title),
+        title,
+        confirm: localized(CONFIRM_BUTTONS.0, language).to_string(),
+        cancel: localized(CONFIRM_BUTTONS.1, language).to_string(),
+    }
+}
+
+#[async_trait::async_trait]
+impl ActionConfirmer for tauri::AppHandle {
+    async fn confirm(&self, prompt: ConfirmPrompt) -> bool {
+        use tauri::Manager;
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+        // 父窗口取发起内容动作的窗口（对话框模态于它，焦点随之归还）。
+        let parent = super::CALLER_WINDOW
+            .try_with(Clone::clone)
+            .ok()
+            .and_then(|label| self.get_webview_window(&label));
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut dialog = app
+                .dialog()
+                .message(prompt.message)
+                .title(prompt.title)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    prompt.confirm,
+                    prompt.cancel,
+                ));
+            if let Some(window) = parent {
+                dialog = dialog.parent(&window);
+            }
+            dialog.blocking_show()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "内容动作确认对话框任务失败，按不同意处理");
+            false
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl PinWindowHost for tauri::AppHandle {
+    async fn open_pin_editor(&self, (label, version): (&str, u64)) -> Result<(), CommandError> {
+        crate::app::commands::open_pin_image_editor(self.clone(), label.to_string(), version).await
+    }
+
+    async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError> {
+        crate::app::commands::open_translated_pin(self, png)
+            .map_err(|detail| CommandError::new("internal_error", detail, true))
     }
 }
 
@@ -262,6 +461,9 @@ pub(crate) struct Executor<'a> {
     pub(crate) surface: Option<&'a dyn SurfacePort>,
     pub(crate) editor: Option<&'a dyn ContentEditorLauncher>,
     pub(crate) stt: Option<&'a dyn SttPrimer>,
+    pub(crate) pin_host: Option<&'a dyn PinWindowHost>,
+    /// 危险 / 敏感的插件动作的执行前确认；没有桌面宿主的运行时为 `None`。
+    pub(crate) confirmer: Option<&'a dyn ActionConfirmer>,
 }
 
 impl Executor<'_> {
@@ -279,13 +481,99 @@ impl Executor<'_> {
             .check(action, resolved, surface, snapshot, language)?;
         let outcome = match action.target {
             ContentTarget::ContentEditor => self.start_editor(action, resolved, language).await,
+            ContentTarget::PinEditor => self.start_pin_editor(action, resolved, language).await,
+            ContentTarget::PinTranslate => {
+                self.start_translated_pin(action, resolved, language, store)
+                    .await
+            }
             ContentTarget::Capability(capability_id) => {
                 self.invoke(action, capability_id, resolved, language, store)
                     .await
             }
         };
-        report(action, surface, &outcome);
+        report(action.id, surface, &outcome);
         outcome
+    }
+
+    /// 插件贡献的内容动作（0.31.3）：复核 → 危险 / 敏感时先确认 → 正文绑参交给
+    /// 声明的参数 → Registry 调用 → 按声明的结果形态投影。与内置的 Capability
+    /// 目标走同一条调用路径，不另开执行体系。
+    pub(crate) async fn run_plugin(
+        &self,
+        action: &PluginContentAction,
+        resolved: &Resolved,
+        surface: ContentSurface,
+        snapshot: &PreconditionSnapshot,
+        language: &str,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        self.evaluator
+            .check_plugin(action, resolved, surface, snapshot, language)?;
+        if self.needs_confirmation(action) {
+            // 该确认而没有确认入口：按不可用处理，不静默放行。
+            let Some(confirmer) = self.confirmer else {
+                return Err(unavailable_error(
+                    &action.id,
+                    &action.title(language),
+                    Unavailable::Capability,
+                ));
+            };
+            if !confirmer.confirm(confirm_prompt(action, language)).await {
+                tracing::info!(
+                    origin = "ContentAction",
+                    surface = ?surface,
+                    action = %action.id,
+                    outcome = "cancelled",
+                    "content action declined"
+                );
+                return Err(CapabilityError::Cancelled.into());
+            }
+        }
+        let outcome = self
+            .call(&action.capability_id, action.bind(resolved.text()))
+            .await
+            .and_then(|result| {
+                project_with(
+                    action.result_policy(),
+                    &action.id,
+                    &action.capability_id,
+                    result,
+                    language,
+                )
+            })
+            .map_err(CommandError::from);
+        report(&action.id, surface, &outcome);
+        outcome
+    }
+
+    /// 目标能力声明了危险或敏感：本地 surface 的 Registry 调用没有 AI 工具
+    /// 适配层那道确认，由这里按能力的 policy 补上。
+    fn needs_confirmation(&self, action: &PluginContentAction) -> bool {
+        self.evaluator
+            .registry
+            .get(&action.capability_id)
+            .is_some_and(|capability| capability.policy().requires_confirmation())
+    }
+
+    /// 来源恒为 `LocalSurface` 的能力调用；origin / runtime 门禁照常。
+    async fn call(
+        &self,
+        capability_id: &str,
+        args: serde_json::Value,
+    ) -> Result<CapabilityResult, CapabilityError> {
+        let ctx = InvokeContext {
+            env: self.env,
+            origin: InvocationOrigin::LocalSurface,
+            runtime: RuntimeCapabilities {
+                surface: self.surface,
+                main_process: true,
+                desktop_session: true,
+            },
+            deadline: None,
+        };
+        self.evaluator
+            .registry
+            .invoke(capability_id, args, &ctx)
+            .await
     }
 
     /// 取料签发引用 → 绑参 → Registry 调用 → 按条目的结果策略投影。
@@ -307,20 +595,8 @@ impl Executor<'_> {
         let prepared = resolve::prepare(store, &resources, action, resolved).await?;
         let bind = action.bind.expect("Capability 目标的内容动作必须声明绑参");
         let args = bind(&prepared.bound);
-        let ctx = InvokeContext {
-            env: self.env,
-            origin: InvocationOrigin::LocalSurface,
-            runtime: RuntimeCapabilities {
-                surface: self.surface,
-                main_process: true,
-                desktop_session: true,
-            },
-            deadline: None,
-        };
         let result = self
-            .evaluator
-            .registry
-            .invoke(capability_id, args, &ctx)
+            .call(capability_id, args)
             .await
             .map_err(|error| capability_failure(action, error))?;
         drop(prepared);
@@ -340,7 +616,7 @@ impl Executor<'_> {
         }
         let primer = self
             .stt
-            .ok_or_else(|| unavailable_error(action, Unavailable::Capability, language))?;
+            .ok_or_else(|| builtin_unavailable(action, language, Unavailable::Capability))?;
         if action.keeps_ref {
             primer.prewarm();
             Ok(())
@@ -359,7 +635,11 @@ impl Executor<'_> {
         language: &str,
     ) -> Result<ContentActionOutcome, CommandError> {
         let Some(editor) = self.editor else {
-            return Err(unavailable_error(action, Unavailable::Capability, language));
+            return Err(builtin_unavailable(
+                action,
+                language,
+                Unavailable::Capability,
+            ));
         };
         if let Some(surface) = self.surface {
             surface.hide_main_window(EDITOR_HIDE_REASON);
@@ -382,5 +662,47 @@ impl Executor<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// `pin.edit`：从贴图窗口打开图片编辑器（贴图来源）。贴图窗口自己不收起，
+    /// 编辑完成后由编辑器原位替换回它。
+    async fn start_pin_editor(
+        &self,
+        action: &ContentActionDef,
+        resolved: &Resolved,
+        language: &str,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        let Some(host) = self.pin_host else {
+            return Err(builtin_unavailable(
+                action,
+                language,
+                Unavailable::Capability,
+            ));
+        };
+        host.open_pin_editor(resolved.pin()).await?;
+        Ok(ContentActionOutcome::Handoff)
+    }
+
+    /// `image.translate`：以翻译贴图打开。图片字节直接交给贴图窗口（同进程），
+    /// 不签引用、不经前端；翻译在贴图窗口的会话里进行，这里只确认已贴出。
+    async fn start_translated_pin(
+        &self,
+        action: &ContentActionDef,
+        resolved: &Resolved,
+        language: &str,
+        store: &dyn ContentStore,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        let Some(host) = self.pin_host else {
+            return Err(builtin_unavailable(
+                action,
+                language,
+                Unavailable::Capability,
+            ));
+        };
+        let (png, _) = resolve::load_image(store, &resolved.material)
+            .await
+            .map_err(ResolveError::into_command_error)?;
+        host.open_translated_pin(png).await?;
+        Ok(ContentActionOutcome::Handoff)
     }
 }

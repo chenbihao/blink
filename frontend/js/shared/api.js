@@ -456,30 +456,13 @@ export function imageEditorCancel() {
     return invoke('image_editor_cancel');
 }
 
-// ── 0.20.4：多来源图片编辑入口 ──
-
-/** 0.20.4：从仍显示的 pin 窗口打开编辑器。
- *  @param {string} windowLabel pin 窗口 label
- *  不先覆盖系统剪贴板。pin 图窗口本身不受影响。 */
-export function openImageEditorFromPin(windowLabel) {
-    return invoke('open_image_editor_from_pin', {windowLabel});
-}
+// ── 多 Pin N+1 ──
+// 贴图的编辑 / 保存到剪贴板 / 另存为自 0.31.3 起走内容动作集
+// （shared/content-menu.js），不再有各自的命令封装。
 
 /** 多 Pin N+1：前端 preheat init 完成后调用，将 spare 注册为可用。 */
 export function pinSpareReady() {
     return invoke("pin_spare_ready");
-}
-
-/** 将 pin 窗口图片复制到剪贴板。0.19.14 raw IPC。 */
-export function pinSaveClipboard(pngData) {
-    return invoke("pin_save_clipboard", pngData);
-}
-
-/** 将 pin 窗口图片另存为文件，同时复制到剪贴板。path 可选，不传则弹出保存对话框。0.19.14 raw IPC。 */
-export function pinSaveAs(pngData, path) {
-    const headers = {};
-    if (path) headers["path"] = path;
-    return invoke("pin_save_as", pngData, {headers});
 }
 
 /** 0.15.7-R4：把诊断回放文件写入 Blink 日志目录下的受控子目录。 */

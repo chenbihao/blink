@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "id": "example.shout",
+  "name": { "zh": "Shout (PowerShell)", "en": "Shout (PowerShell)" },
+  "version": "0.1.0",
+  "description": {
+    "zh": "把文本转成大写——插件贡献内容动作（content_actions，0.31.3）的最小参考实现；PowerShell 系统自带，无需安装托管运行时",
+    "en": "Uppercases text — a minimal reference for plugin-contributed content actions (0.31.3); PowerShell ships with Windows, no managed runtime needed"
+  },
+  "builtin": true,
+  "default_enabled": false,
+  "runtime": {
+    "type": "powershell",
+    "protocol": "jsonl",
+    "exec": "./main.ps1",
+    "timeout_ms": 8000,
+    "concurrency": 1
+  },
+  "tools": [
+    {
+      "name": "uppercase",
+      "description": "把文本转成大写。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "description": "要转成大写的文本" }
+        },
+        "required": ["text"]
+      },
+      "result_type": "text",
+      "projection": { "result_shape": "text" }
+    }
+  ],
+  "content_actions": [
+    {
+      "id": "shout",
+      "title": { "zh": "转成大写", "en": "SHOUT (Uppercase)" },
+      "icon": "zap",
+      "when": "selection_non_empty",
+      "tool": "uppercase",
+      "input": "text"
+    }
+  ]
+}

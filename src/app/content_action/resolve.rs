@@ -1,12 +1,12 @@
-//! 句柄解析（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频）：内容句柄 → 内容种类
-//! 与取料材料。
+//! 句柄解析（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频；0.31.3 贴图）：内容句柄
+//! → 内容种类与取料材料。
 //!
 //! 只传身份不传字节。解析器按句柄从所属存储取料：剪贴板条目读四库，面板图片
-//! 读右栏，文件按路径读磁盘——与文件预览同一套受限路径防御、有界 I/O 通道与
-//! magic 白名单，不另开裸读文件的口子。列菜单只取判定种类所需的轻量内容
-//! （条目原文、路径、文件头）；图片字节在执行具体动作时才读取，签成只授予
-//! 该动作所需 `ResourceUse` 的 ResourceStore 引用，能力返回即撤销（问 AI 的
-//! 附件除外，见 [`prepare`]）。
+//! 读右栏，贴图读窗口会话，文件按路径读磁盘——与文件预览同一套受限路径防御、
+//! 有界 I/O 通道与 magic 白名单，不另开裸读文件的口子。列菜单只取判定种类所需
+//! 的轻量内容（条目原文、路径、文件头、贴图版本）；图片字节在执行具体动作时才
+//! 读取，签成只授予该动作所需 `ResourceUse` 的 ResourceStore 引用，能力返回即
+//! 撤销（问 AI 的附件除外，见 [`prepare`]）。
 //!
 //! 音频只来自文件，引用是本地文件腿：列菜单时按引用签发的同一份校验前检
 //! （文件已删、超过上限就不出转写），执行时才签发——转写用一次性授权，发送到
@@ -42,13 +42,11 @@ const CHAT_ATTACHMENT_TTL: Duration = Duration::from_secs(30 * 60);
 /// “文件读不了”）。
 #[derive(Debug)]
 pub(crate) enum ResolveError {
-    /// 尚未接入解析器的来源（贴图；见 phase 0.31 §5.3）。
-    Unsupported,
-    /// 条目已被删除。
+    /// 条目已被删除，或贴图窗口已关闭 / 回收。
     Missing,
-    /// 会话型来源（面板图片）版本已变：不作用于新内容。
+    /// 会话型来源（面板图片、贴图）版本已变：不作用于新内容。
     Changed,
-    /// 内容所在存储读不出来（数据库 / 面板 `images/`）。
+    /// 内容所在存储读不出来（数据库 / 面板 `images/` / 贴图编码失败）。
     Storage(String),
     /// 文件内容读取失败（受限路径、超限、解码失败等）。
     File(FilePreviewError),
@@ -57,9 +55,6 @@ pub(crate) enum ResolveError {
 impl ResolveError {
     pub(crate) fn into_command_error(self) -> CommandError {
         match self {
-            Self::Unsupported => {
-                CommandError::new("invalid_args", "该内容来源暂不支持内容动作", false)
-            }
             Self::Missing => CommandError::with_detail(
                 "not_found",
                 "内容不存在或已删除",
@@ -129,6 +124,12 @@ pub(crate) trait ContentStore: Send + Sync {
 
     /// 快捷面板右栏图片（会话型来源，按版本复核）。
     async fn panel_png(&self, id: u64, version: u64) -> Result<Vec<u8>, ResolveError>;
+
+    /// 贴图窗口当前图片的版本（会话型来源，按版本复核）；窗口已关或已回收为 `None`。
+    async fn pin_version(&self, label: &str) -> Option<u64>;
+
+    /// 贴图窗口当前显示的图片（按版本复核）；BGRA 快路径的贴图编码为 PNG。
+    async fn pin_png(&self, label: &str, version: u64) -> Result<Vec<u8>, ResolveError>;
 }
 
 /// 真实嗅探的结论归类：I/O 通道忙 / 等待超时是“此刻没读到”，归 `Unknown`
@@ -182,7 +183,8 @@ pub(crate) struct Resolved {
     kind: ContentKind,
     /// 打开类动作行附带的目标原文（链接 / 路径）；菜单协议里只出现有界摘要。
     target: Option<String>,
-    material: Material,
+    /// 执行时取料的材料（同模块的取料函数与执行器据此读取）。
+    pub(super) material: Material,
     /// 剪贴板条目 id——编辑器的来源描述符用它记录这段文本的出处。
     item_ref: Option<String>,
 }
@@ -192,6 +194,8 @@ pub(crate) struct Resolved {
 pub(super) enum Material {
     ClipboardImage { id: String },
     PanelImage { id: u64, version: u64 },
+    /// 桌面贴图窗口当前显示的图片：按窗口 label 与图片版本定位。
+    PinImage { label: String, version: u64 },
     FilePath { path: String, display: String },
     Text(String),
     Paths(Vec<String>),
@@ -257,6 +261,14 @@ impl Resolved {
             other => panic!("解析结果形态不符：期待路径列表，得到 {other:?}"),
         }
     }
+
+    /// 贴图窗口 label 与图片版本——带贴图来源启动编辑器用。
+    pub(super) fn pin(&self) -> (&str, u64) {
+        match &self.material {
+            Material::PinImage { label, version } => (label, *version),
+            other => panic!("解析结果形态不符：期待贴图，得到 {other:?}"),
+        }
+    }
 }
 
 /// 把内容句柄解析成种类与取料材料。
@@ -306,7 +318,21 @@ pub(crate) async fn resolve(
             },
             None,
         )),
-        ContentSource::Pin { .. } => Err(ResolveError::Unsupported),
+        ContentSource::Pin { label, version } => {
+            match store.pin_version(label).await {
+                Some(current) if current == *version => Ok(Resolved::image(
+                    Material::PinImage {
+                        label: label.clone(),
+                        version: *version,
+                    },
+                    None,
+                )),
+                // 同一窗口已装载别的图（翻译覆盖、编辑器写回，或回收后被借用）：
+                // 动作不作用于新内容。
+                Some(_) => Err(ResolveError::Changed),
+                None => Err(ResolveError::Missing),
+            }
+        }
         ContentSource::Path { path } => resolve_paths(store, vec![path.clone()], None).await,
         ContentSource::Paths { paths } => resolve_paths(store, paths.clone(), None).await,
     }
@@ -359,7 +385,7 @@ fn file_display_name(path: &str) -> String {
 }
 
 /// 读出图片句柄指向的原始 PNG 与展示名——字节直接进 ResourceStore，不回到前端。
-async fn load_image(
+pub(super) async fn load_image(
     store: &dyn ContentStore,
     material: &Material,
 ) -> Result<(Vec<u8>, String), ResolveError> {
@@ -375,6 +401,10 @@ async fn load_image(
             .panel_png(*id, *version)
             .await
             .map(|png| (png, format!("面板图片-{id}.png"))),
+        Material::PinImage { label, version } => store
+            .pin_png(label, *version)
+            .await
+            .map(|png| (png, format!("贴图-{version}.png"))),
         // 文件条目：转存语义读取（受限路径防御 + 有界 I/O + 解码为 PNG）。
         Material::FilePath { path, display } => {
             let decoded = clipboard_files::read_file_image_path(path)
@@ -386,7 +416,9 @@ async fn load_image(
             Ok((decoded.png, display.clone()))
         }
         // 种类与材料形态由解析器保证一致；文本 / 路径不是图片输入。
-        Material::Text(_) | Material::Paths(_) => Err(ResolveError::Unsupported),
+        Material::Text(_) | Material::Paths(_) => {
+            unreachable!("解析结果形态不符：期待图片，得到 {material:?}")
+        }
     }
 }
 

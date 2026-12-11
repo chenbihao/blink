@@ -93,7 +93,7 @@ Press `Alt+C` in the main window, or type `剪贴板` / `clip` / `jtb`. Find tex
 | Paste out | `Enter` / double-click / `Alt+number` | Text is pasted into the previous input; images and files are copied for manual pasting |
 | Edit / create note | `Alt+E` / `Alt+S` | Send text to the editor or a sticky note |
 | Pin an entry | Right-click → pin for 1 / 3 / 7 days | Keep frequently used content at the top, or unpin it |
-| Image actions | Right-click an image | Edit image, recognize text, pin to desktop, stash in Quick Panel, ask AI, save to clipboard, save as |
+| Image actions | Right-click an image | Edit image, recognize text, translate image, pin to desktop, stash in Quick Panel, ask AI, save to clipboard, save as |
 | Text actions | Right-click text | Copy, edit, pin as a sticky note, ask AI, translate; open links or paths directly |
 | File actions | Right-click a file | Open, reveal in Explorer, copy path, copy file; static image files offer image actions directly, text files support Ask AI, and WAV audio can be transcribed to text or sent to AI chat (set Voice input to local mode with a model selected) |
 | Delete | `Alt+D` / `Delete` with empty input | Delete the selection or current entry; deleting file history keeps the original files |
@@ -180,16 +180,17 @@ Tip: record a smaller region and choose a smaller export size for a lightweight 
 
 ## 5. Pin to desktop
 
-Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "Pin" on a clipboard image. Pin windows are always on top and never appear in the taskbar.
+Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "Pin to desktop" on a clipboard image. Pin windows are always on top and never appear in the taskbar.
 
 | Operation | Trigger | Notes |
 |---|---|---|
 | Move | Drag the image | Extra-tall images switch to a dedicated drag (top edge can leave the screen; the bottom of a long image stays reachable) |
 | Zoom | Wheel (`Ctrl+wheel` for bigger steps) | Resize the pin; a brief overlay shows the zoom level |
 | Shrink to mini | **Double-click** | Shrinks to a small window with a 160px max side; double-click again to restore (wheel or "reset zoom" also restores) |
-| Context menu | Right-click | Edit image / recognize text / translate image / save to clipboard / save as / reset zoom / close (mini state keeps only the last two) |
+| Context menu | Right-click | Three parts: copy selected text (when text is selected), image actions, reset zoom / close; mini state keeps only reset zoom and close |
+| Image actions | Middle of the menu | Edit image / recognize text / translate image / stash in Quick Panel / ask AI / save to clipboard / save as…, the same as a clipboard image except "Pin to desktop"; "Save as…" only saves the file and leaves the clipboard alone |
 | Recognize text | Right-click "Recognize text" | A selectable text layer appears on the image; double-click selects the whole line |
-| Translate & replace | Right-click "Translate image" | The translation renders in place with a selection layer attached; the menu becomes "Restore original" (restorable within this session only) |
+| Translate & replace | Right-click "Translate image" | The translation renders in place with a selection layer attached; the menu becomes "Restore original" (restorable within this session only). Requires the Translate plugin; on a clipboard or Quick Panel image, "Translate image" opens a new pin and translates it |
 
 ### Silky tricks
 
@@ -292,6 +293,7 @@ Browse official plugins under **Settings → Plugins → Plugin Center**.
 | Install / update | Corresponding button in Plugin Center | Download plugins; enabling the offline dictionary starts preparing its databases |
 | Enable / configure | Installed plugin card | Enable the plugin, adjust options, or enter credentials |
 | Run a plugin | Type its trigger in the main window | `Tab` completes keywords; Translate and Dictionary open a window when the bare keyword is submitted |
+| Run from the context menu | Right-click a text entry | Plugins that declare content actions appear as their own group at the end of the menu; clicking runs the tool on that text. Tools marked dangerous or sensitive ask for confirmation first |
 | Open a window | **Open page** on the plugin card | Useful for repeated translations or lookups |
 | Uninstall / restore | Installation row on the plugin card | Keep or clear data; updated bundled plugins can revert to their bundled version |
 

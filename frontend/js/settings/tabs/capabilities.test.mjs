@@ -11,6 +11,7 @@ import {readFile} from "node:fs/promises";
 import {
     applyMcpChanges,
     buildBindingOps,
+    contentActionsOf,
     exitToggleState,
     GROUP_ORDER,
     groupAiOps,
@@ -172,6 +173,34 @@ assert.equal(matchesFilters(feature, {source: "builtin", exit: "ai", query: "链
 const disabledFeature = {...feature, local_availability: "disabled"};
 assert.equal(matchesFilters(disabledFeature, {availability: "unavailable"}), true);
 assert.equal(matchesFilters(disabledFeature, {availability: "available"}), false);
+
+// ── 6b. 内容右键投影（0.31.3）：只读，搜索按菜单条目名命中背后的能力 ─────────
+
+// 后端对空投影不下发字段；非数组按空处理
+assert.deepEqual(contentActionsOf({}), []);
+assert.deepEqual(contentActionsOf({content_actions: null}), []);
+assert.deepEqual(contentActionsOf({content_actions: [{id: "image.ocr", title: "识别文字"}]}), [
+    {id: "image.ocr", title: "识别文字"},
+]);
+
+const ocrOnly = {
+    feature_id: "blink.ocr_image",
+    title: "图片识别文字",
+    source: "builtin_capability",
+    capability_id: "ocr_image",
+    local_availability: "available",
+    bindings: [], // 只有内容右键这一处本地入口
+    content_actions: [{id: "image.ocr", title: "识别文字"}],
+};
+assert.equal(matchesFilters(ocrOnly, {query: "识别文字"}), true);
+assert.equal(matchesFilters(ocrOnly, {query: "不存在的条目"}), false);
+
+// 只读：内容右键不构成可启停的本地 binding，本地列仍是 "—"（不出开关），
+// 组级批量与恢复推荐也不把它算进去
+assert.deepEqual(localToggleState(ocrOnly), {kind: "dash", reason: "no_binding"});
+assert.deepEqual(groupExitState([ocrOnly], "local"), {kind: "none"});
+assert.deepEqual(groupLocalOps([ocrOnly], true), []);
+assert.equal(recommendedExitState(ocrOnly, "local"), null);
 
 // ── 7. 组级三出口状态 / 批量 ops（0.21.9 组头按列开关） ──────────────────────
 
@@ -359,6 +388,7 @@ assert.equal(postureSummary(null).aiTotal, 0);
 
 const settingsHtml = await readFile(new URL("../../../settings.html", import.meta.url), "utf8");
 const capsSource = await readFile(new URL("./capabilities.js", import.meta.url), "utf8");
+const settingsCss = await readFile(new URL("../../../css/views/settings/settings.css", import.meta.url), "utf8");
 const zh = await readFile(new URL("../../i18n/zh.js", import.meta.url), "utf8");
 const en = await readFile(new URL("../../i18n/en.js", import.meta.url), "utf8");
 
@@ -436,6 +466,24 @@ assert.doesNotMatch(en, /capabilities\.group\.enable_all/);
 // 死 key 清理：jump_to_chord 已随 0.21.10 跳转样式统一移除
 assert.doesNotMatch(zh, /capabilities\.action\.jump_to_chord/);
 assert.doesNotMatch(en, /capabilities\.action\.jump_to_chord/);
+
+// 0.31.3 内容右键投影：芯片提示 / 详情行 / 仅内容右键入口时的 "—" 说明，双语言齐备
+for (const key of [
+    "capabilities.binding.content_hint",
+    "capabilities.details.content_actions",
+    "capabilities.status.no_binding_content_hint",
+]) {
+    assert.ok(zh.includes(`"${key}"`), `zh 缺少 ${key}`);
+    assert.ok(en.includes(`"${key}"`), `en 缺少 ${key}`);
+}
+// 芯片是只读 span（不是 button / label，不带开关），虚线样式由视图层 CSS 提供
+const contentChip = capsSource.match(/function renderContentActionChip[\s\S]*?\n}/);
+assert.ok(contentChip, "应有内容右键条目芯片的渲染函数");
+assert.match(contentChip[0], /<span class="cap-binding cap-binding-content"/);
+assert.doesNotMatch(contentChip[0], /<button|<label|cap-toggle/);
+assert.match(capsSource, /contentActionsOf\(feature\)\.length > 0[\s\S]{0,80}no_binding_content_hint/);
+// 与可点的触发芯片（chord 链接）区分：虚线边框
+assert.match(settingsCss, /\.cap-binding-content\s*\{[^}]*border-style:\s*dashed/);
 
 // 组块矩阵契约：组块 / 组级悬浮批量开关 / 姿态摘要 / 风险列由 JS 渲染
 assert.match(capsSource, /cap-group-block/);

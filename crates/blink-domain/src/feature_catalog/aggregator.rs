@@ -10,6 +10,8 @@
 //! 2. Chord binding 按 capability_id 关联到已有 item（补充 binding），或独立成项。
 //! 3. CapabilityRegistry 中未被 descriptor/chord 覆盖的 capability 独立成项。
 //! 4. 未知/已移除 id 保留为残留项，标记 `SourceUnavailable`。
+//! 5. 内容动作（0.31.3）按目标能力挂到对应 item 上，只读展示它出现在哪些内容
+//!    右键里——不提供开关，出不出随目标能力已有的开关与各动作的前置条件。
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +22,7 @@ use crate::capability::{
     RuntimeRequirement,
 };
 use crate::chord::{ChordRegistry, ChordTarget};
+use crate::content_action::{ContentTarget, CONTENT_ACTIONS};
 use crate::plugin::PluginEngine;
 use crate::search::{list_builtin_actions, list_builtin_context_bindings};
 
@@ -188,6 +191,7 @@ impl FeatureCatalogAggregator {
                 source: FeatureSource::Builtin,
                 capability_id: Some(cap_id.clone()),
                 bindings,
+                content_actions: Vec::new(),
                 local_availability,
                 capability_projection: cap_projection,
                 unavailable_reason,
@@ -275,6 +279,7 @@ impl FeatureCatalogAggregator {
                     source: FeatureSource::Chord,
                     capability_id: Some(cap_id.clone()),
                     bindings: vec![binding_summary],
+                    content_actions: Vec::new(),
                     local_availability: if !enabled {
                         LocalAvailability::Disabled
                     } else {
@@ -308,6 +313,7 @@ impl FeatureCatalogAggregator {
                     source: FeatureSource::Chord,
                     capability_id: None,
                     bindings: vec![binding_summary],
+                    content_actions: Vec::new(),
                     local_availability: if !enabled {
                         LocalAvailability::Disabled
                     } else {
@@ -428,13 +434,56 @@ impl FeatureCatalogAggregator {
                 source,
                 capability_id: Some(cap_id.clone()),
                 bindings: Vec::new(),
+                content_actions: Vec::new(),
                 local_availability,
                 capability_projection: Some(cap_projection),
                 unavailable_reason,
             });
         }
 
-        // ── Step 4: 排序——组升序 → 组内 Chord > 插件 > 普通 → title 升序 ──
+        // ── Step 4: 内容右键投影（0.31.3）──────────────────────────────
+        // 以能力为目标的目录条目挂到对应功能上：内置目录 + 已加载插件贡献的条目
+        // （不分启用态——禁用的插件能力在目录里本身标着“插件已禁用”）。
+        // Interaction 启动型没有能力可挂，不投影。
+        let mut menus_by_capability: HashMap<String, Vec<ContentActionSummary>> = HashMap::new();
+        for action in CONTENT_ACTIONS {
+            if let ContentTarget::Capability(capability_id) = action.target {
+                menus_by_capability
+                    .entry(capability_id.to_string())
+                    .or_default()
+                    .push(ContentActionSummary {
+                        id: action.id.to_string(),
+                        title: if use_en {
+                            action.title.1
+                        } else {
+                            action.title.0
+                        }
+                        .to_string(),
+                    });
+            }
+        }
+        if let Some(engine) = plugin_engine {
+            for plugin in engine.all_plugins() {
+                for action in crate::content_action::actions_from_manifest(plugin.manifest()) {
+                    menus_by_capability
+                        .entry(action.capability_id.clone())
+                        .or_default()
+                        .push(ContentActionSummary {
+                            id: action.id.clone(),
+                            title: action.title(language),
+                        });
+                }
+            }
+        }
+        for item in &mut items {
+            if let Some(capability_id) = item.capability_id.as_deref()
+                && let Some(actions) = menus_by_capability.get(capability_id)
+            {
+                item.content_actions = actions.clone();
+            }
+        }
+
+        // ── Step 5: 排序——组升序 → 组内 Chord > 插件 > 普通 → title 升序 ──
         // （Chord/插件是用户显式配置的入口，排在组内前部更易定位）
         items.sort_by(|a, b| {
             a.group
@@ -1968,6 +2017,89 @@ mod tests {
             .as_ref()
             .expect("应有 capability projection");
         assert_eq!(proj.mcp_status, CatalogExitStatus::Enabled);
+    }
+
+    /// 0.31.3 功能目录投影：内容动作按目标能力挂到对应功能上（双语标题），
+    /// Interaction 启动型没有能力可挂；不带内容动作的功能该字段为空，wire 上
+    /// 不出该字段。
+    #[test]
+    fn content_actions_project_onto_their_target_capabilities() {
+        let cap_reg = CapabilityRegistry::default();
+        let chord_reg = ChordRegistry::default();
+        let items = FeatureCatalogAggregator::aggregate(
+            &[],
+            &[],
+            &[],
+            "zh",
+            &cap_reg,
+            &chord_reg,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        let menu_of = |capability_id: &str| {
+            items
+                .iter()
+                .find(|i| i.capability_id.as_deref() == Some(capability_id))
+                .unwrap_or_else(|| panic!("目录里应有 {capability_id}"))
+                .content_actions
+                .clone()
+        };
+        assert_eq!(
+            menu_of("ocr_image"),
+            [ContentActionSummary {
+                id: "image.ocr".into(),
+                title: "识别文字".into()
+            }]
+        );
+        assert_eq!(
+            menu_of("write_clipboard"),
+            [
+                ContentActionSummary {
+                    id: "image.save_to_clipboard".into(),
+                    title: "保存到剪贴板".into()
+                },
+                ContentActionSummary {
+                    id: "text.copy".into(),
+                    title: "复制".into()
+                }
+            ],
+            "同一能力是多条动作的目标时按目录先后都列出"
+        );
+        // Interaction 启动型没有能力可挂：不出现在任何功能上。
+        for item in &items {
+            assert!(
+                item.content_actions.iter().all(|action| {
+                    !matches!(action.id.as_str(), "pin.edit" | "image.translate" | "text.edit")
+                }),
+                "{}",
+                item.feature_id
+            );
+        }
+        let without = items
+            .iter()
+            .find(|i| i.content_actions.is_empty())
+            .expect("有功能不带内容动作");
+        let wire = serde_json::to_value(without).unwrap();
+        assert!(wire.get("content_actions").is_none(), "空投影不进 wire");
+        assert!(serde_json::to_value(&items[0]).is_ok());
+
+        let en = FeatureCatalogAggregator::aggregate(
+            &[],
+            &[],
+            &[],
+            "en",
+            &cap_reg,
+            &chord_reg,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        let ocr_en = en
+            .iter()
+            .find(|i| i.capability_id.as_deref() == Some("ocr_image"))
+            .unwrap();
+        assert_eq!(ocr_en.content_actions[0].title, "Recognize Text");
     }
 
     #[test]

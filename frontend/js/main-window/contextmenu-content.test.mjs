@@ -313,6 +313,12 @@ test('contentMenuRows：组间分隔、组内保持先后、非数组按空目�
     ];
     const result = rows(input);
     assert.deepEqual(plain(result.map(row => row.separator ? '|' : row.action.id)), ['a', '|', 'b', 'c', '|', 'd']);
+    // 插件分组由后端追加在内置分组之后：同样按组变化插分隔线，前端不识别分组名。
+    const withPlugins = [...input, {id: 'plugin.acme.tools.summarize', group: 'plugins'}, {id: 'plugin.acme.tools.publish', group: 'plugins'}];
+    assert.deepEqual(
+        plain(rows(withPlugins).map(row => row.separator ? '|' : row.action.id)),
+        ['a', '|', 'b', 'c', '|', 'd', '|', 'plugin.acme.tools.summarize', 'plugin.acme.tools.publish'],
+    );
     assert.deepEqual(plain(rows([])), []);
     assert.deepEqual(plain(rows(null)), []);
 });

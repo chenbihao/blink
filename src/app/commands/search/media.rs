@@ -615,31 +615,52 @@ pub(crate) fn begin_and_show(
     Ok(())
 }
 
-/// 0.20.4：从仍显示的 pin 窗口打开编辑器。
+/// 0.20.4：从仍显示的贴图窗口打开编辑器。
 ///
-/// 前端传 pin 窗口 label，后端取得图片及其版本快照。
+/// 0.31.3：内容动作 `pin.edit` 的宿主实现（原 `open_image_editor_from_pin` 命令随
+/// 贴图菜单由目录驱动而删除）。贴图来源携带原窗口与图片版本，供编辑完成后原位
+/// 替换；`expected_version` 是句柄里的图片版本——窗口在此期间装载了别的图
+///（翻译覆盖、编辑器写回）就不作用于新内容。
+///
 /// PinImage 可能是 PNG 或 BGRA：BGRA 在 `spawn_blocking` 中编码为 PNG。
 /// 不先覆盖系统剪贴板（§5.5 第 7 条）。
-#[tauri::command]
-pub async fn open_image_editor_from_pin(
+pub(crate) async fn open_pin_image_editor(
     app: tauri::AppHandle,
     window_label: String,
+    expected_version: u64,
 ) -> Result<(), MediaError> {
     use crate::infra::platform::window::{PinImage, get_pin_snapshot};
 
-    check_already_active(&app, "open_image_editor_from_pin")
-        .map_err(OpenImageEditorError::into_command_error)?;
+    // 已有活跃会话：现有编辑器已激活，与通用图片编辑能力同一语义——如实当作
+    // “已交给用户”，不报成错误。
+    if let Err(OpenImageEditorError::AlreadyActive) = check_already_active(&app, "pin.edit") {
+        return Ok(());
+    }
 
     // 从 pin registry 获取图片
     let pin = get_pin_snapshot(&window_label).ok_or_else(|| {
-        tracing::debug!(window_label = %window_label, "open_image_editor_from_pin: pin 图片不存在或窗口已关闭");
+        tracing::debug!(window_label = %window_label, "pin.edit: 贴图图片不存在或窗口已关闭");
         MediaError::with_detail(
             "not_found",
-            "Pin 图片不存在或窗口已关闭",
+            "贴图不存在或窗口已关闭",
             false,
-            serde_json::json!({ "reason": "pin_image", "window_label": window_label }),
+            serde_json::json!({ "reason": "content_missing", "window_label": window_label }),
         )
     })?;
+    if pin.version != expected_version {
+        tracing::debug!(
+            window_label = %window_label,
+            expected = expected_version,
+            current = pin.version,
+            "pin.edit: 贴图图片已变化"
+        );
+        return Err(MediaError::with_detail(
+            "conflict",
+            "内容已变化，未执行",
+            true,
+            serde_json::json!({ "reason": "content_changed" }),
+        ));
+    }
 
     // BGRA 需要 spawn_blocking 编码为 PNG；PNG 直接使用
     let png_data = match pin.image {
@@ -665,7 +686,7 @@ pub async fn open_image_editor_from_pin(
                 w,
                 h,
                 elapsed_ms = t_encode.elapsed().as_millis() as u64,
-                "open_image_editor_from_pin: BGRA→PNG 编码完成"
+                "pin.edit: BGRA→PNG 编码完成"
             );
             png
         }
@@ -677,7 +698,7 @@ pub async fn open_image_editor_from_pin(
         png_data,
         "pin",
         Some((&window_label, pin.version)),
-        "open_image_editor_from_pin",
+        "pin.edit",
     )
     .map_err(OpenImageEditorError::into_command_error)
 }
@@ -863,49 +884,35 @@ pub fn pin_work_area(app: tauri::AppHandle, label: String) -> Option<serde_json:
         .map(|(x, y, w, h)| serde_json::json!({ "x": x, "y": y, "w": w, "h": h }))
 }
 
-/// 将 pin 窗口图片复制到剪贴板。
+/// 0.31.3：以翻译贴图打开——内容动作 `image.translate` 在非贴图面上的宿主实现。
 ///
-/// 0.29.7：改回贴分流（`write_png_repost_or_new`）——同内容已在库时保留原
-/// 条目真实来源并顶置；不在库（截图钉住、标注后的新内容等）以入库语义写回，
-/// 剪贴板管理器可收录。旧版（0.25.27）无条件 `HistoryRepost` skip，钉住的
-/// 新图永远进不了剪贴板历史（实测漏记）。
-#[tauri::command]
-pub async fn pin_save_clipboard(
-    app: tauri::AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<(), String> {
-    let png_data = extract_png_from_request(&request)?;
-    let pools = app.state::<crate::infra::data::DbPools>();
-    crate::domain::clipboard::write_png_repost_or_new(&pools.cache, png_data)
-        .await
-        .map_err(|e| e.to_string())?;
-    tracing::info!("pin 图已复制到剪贴板");
+/// 先按原尺寸把原图贴到光标所在显示器的工作区中心（与 `pin_image` 能力的兜底
+/// 落点一致），窗口显示“翻译中”；页面就绪后请求贴图窗口在自己的会话里执行翻译
+/// 覆盖（OCR → 翻译 → 嵌图渲染 → 原地替换）。译文由贴图窗口合成，这里只确认
+/// 已贴出。
+pub(crate) fn open_translated_pin(app: &tauri::AppHandle, png: Vec<u8>) -> Result<(), String> {
+    let (width, height) = crate::infra::platform::screenshot::parse_png_size(&png)
+        .and_then(|(width, height)| {
+            Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
+        })
+        .unwrap_or((400, 300));
+    let (x, y) = crate::infra::platform::window::get_primary_monitor_center(width, height);
+    let label = crate::infra::platform::window::show_pin_window(
+        app,
+        crate::infra::platform::window::PinImage::Png(std::sync::Arc::new(png)),
+        x,
+        y,
+        true,
+    )?;
+    // 借用预热 spare 时页面已就绪、复位脚本已投递；冷建窗时等页面 Ready 再投递。
+    // 请求与复位脚本的先后不影响结果：贴图窗口记下请求，等图片加载完成再执行。
+    crate::infra::platform::window::eval_when_window_ready(
+        app,
+        &label,
+        "if (window.__blinkTranslatePin) window.__blinkTranslatePin();".to_string(),
+    )?;
+    tracing::info!(label = %label, "翻译贴图已打开");
     Ok(())
-}
-
-/// 将 pin 窗口图片另存为文件，同时复制到剪贴板方便流转。
-///
-/// `path=None` 弹出保存对话框；用户取消时返回 Err。
-/// 写剪贴板走 0.29.7 回贴分流（同 `pin_save_clipboard`）。
-#[tauri::command]
-pub async fn pin_save_as(
-    app: tauri::AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<String, String> {
-    let png_data = extract_png_from_request(&request)?;
-    let path = header_opt_string(request.headers(), "path");
-    // 先写剪贴板（方便流转）；0.29.7：回贴分流（已在库 skip 顶置 / 不在库入库）
-    let png_clone = png_data.clone();
-    {
-        let pools = app.state::<crate::infra::data::DbPools>();
-        crate::domain::clipboard::write_png_repost_or_new(&pools.cache, png_clone)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    // 再保存文件
-    let file_path = save_editor_png(&app, &png_data, path, "钉图")?;
-    tracing::info!(path = %file_path, "pin 图已另存为文件并复制到剪贴板");
-    Ok(file_path)
 }
 
 /// 0.11.7-c：OCR 识别图片中的文字，返回 `{text, lines}`。

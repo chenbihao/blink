@@ -305,6 +305,7 @@ mod tests {
             pages: vec![],
             datasets: vec![],
             args: None,
+            content_actions: Vec::new(),
             channel: Default::default(),
         }
     }

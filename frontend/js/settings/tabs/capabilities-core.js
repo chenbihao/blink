@@ -6,9 +6,12 @@
  *
  * 数据契约对齐 src/domain/feature_catalog/types.rs（serde snake_case）：
  * - FeatureCatalogItem { feature_id, title, description, group, source,
- *   capability_id, bindings[], local_availability, capability_projection, unavailable_reason }
+ *   capability_id, bindings[], content_actions[], local_availability,
+ *   capability_projection, unavailable_reason }
  * - BindingSummary { binding_id, kind: "search_keyword"|"context_binding"|"chord_key",
  *   enabled, trigger_label }
+ * - ContentActionSummary { id, title }——以该能力为目标的内容动作（0.31.3 投影），
+ *   只读：不出开关，出不出随本地开关与各动作的前置条件；为空时后端不下发该字段
  * - CatalogCapabilityProjection { capability_id, danger: "safe"|"dangerous", sensitive,
  *   ai_status / mcp_status: "enabled"|"disabled"|"code_forbidden"|"not_applicable", ... }
  * - LocalAvailability: "available"|"disabled"|"source_unavailable"
@@ -37,6 +40,11 @@ export function sourceClassOf(feature) {
     if (feature.source === "plugin") return "plugin";
     if (feature.source === "chord") return "chord";
     return "builtin";
+}
+
+/** 以该能力为目标的内容动作（0.31.3 投影）；后端对空投影不下发字段 */
+export function contentActionsOf(feature) {
+    return Array.isArray(feature?.content_actions) ? feature.content_actions : [];
 }
 
 /** 风险归类：dangerous > sensitive > safe；无投影（Interaction-only）按 safe */
@@ -111,8 +119,9 @@ export function applyMcpChanges(current, changes) {
 }
 
 /**
- * 组合过滤：搜索词（标题/描述/feature_id/capability_id）+ 来源 + 风险 + 可用性 + 出口。
- * 全部条件 AND 组合；"all" 值跳过对应维度。
+ * 组合过滤：搜索词（标题/描述/feature_id/capability_id/内容右键条目）+ 来源 + 风险 +
+ * 可用性 + 出口。全部条件 AND 组合；"all" 值跳过对应维度。
+ * 搜索词覆盖内容右键条目：按菜单里看到的名字（“识别文字”）能找到它背后的能力。
  */
 export function matchesFilters(feature, filters) {
     const {
@@ -147,6 +156,7 @@ export function matchesFilters(feature, filters) {
                 feature.description,
                 feature.feature_id,
                 feature.capability_id,
+                ...contentActionsOf(feature).map((action) => action.title),
             ]
                 .filter(Boolean)
                 .join("\n")

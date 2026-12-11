@@ -85,6 +85,14 @@ pub struct PluginManifest {
     /// （`ip r` → 影子补全 refresh）。未声明（老 manifest）为 None，行为不变。
     #[serde(default)]
     pub args: Option<ArgsSpec>,
+    /// 插件贡献的内容动作（0.31.3）：把本插件的一个 tool 挂到内容右键菜单里。
+    ///
+    /// 只声明数据——适用于哪种文本（复用 `triggers` 的 `context.when` 词汇）、
+    /// 标题、图标、目标 tool 与接收正文的参数名；出不出、怎么执行由宿主的内容
+    /// 动作目录与 Capability 注册表决定，插件不取得界面控制权。单条解析失败只
+    /// 跳过该条（同 `triggers`），新增的 `when` 取值不会让旧版宿主拒载整个插件。
+    #[serde(default, deserialize_with = "deserialize_content_actions_lenient")]
+    pub content_actions: Vec<ContentActionDecl>,
     /// 发布通道（0.28.12 目录展示元数据）：目录条目据此显示稳定度徽标。
     /// 纯展示字段，不参与安装/加载判定；缺省 stable（老 manifest 零迁移）。
     #[serde(default)]
@@ -490,6 +498,77 @@ where
                     raw_type = %raw_type,
                     error = %e,
                     "triggers[{}] 解析失败，跳过该条（未知 type/when/surface 或字段缺失）",
+                    idx,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ── 内容动作声明（0.31.3，phase 0.31 §5.4）──────────────────────────────────
+
+/// manifest 侧的内容动作声明：把本插件的一个 tool 挂到内容右键菜单里。
+///
+/// manifest 示例:
+/// ```jsonc
+/// "content_actions": [{
+///   "id": "lookup",
+///   "title": {"zh": "查词典", "en": "Look up"},
+///   "icon": "book-open",
+///   "when": "selection_non_empty",
+///   "tool": "dictionary_lookup",
+///   "input": "word"
+/// }]
+/// ```
+///
+/// 这里只做解析；能否承接由 `content_action::plugin` 在并入目录时校验：`tool`
+/// 须是本插件声明的、结果形态（`projection.result_shape`）为 `text` / `done`
+/// 的 tool；`input` 须是该 tool 的字符串参数；其余必填参数须绑定到插件设置。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContentActionDecl {
+    /// 插件内唯一的短 id（小写字母、数字、连字符）；对外的动作 id 由宿主拼成
+    /// `plugin.{plugin_id}.{id}`。
+    pub id: String,
+    /// 菜单行标题，可本地化（同 `name` 的 `LocalizableText` 模式）。
+    pub title: LocalizableText,
+    /// Lucide 图标名；不在前端 sprite 里的名字由宿主回退为插件的通用图标。
+    pub icon: String,
+    /// 适用的文本形态——复用 Context 触发条件的词汇（[`ManifestContextWhen`]）：
+    /// 链接、文件路径、非空文本、非目标语言的文本。
+    pub when: ManifestContextWhen,
+    /// 目标 tool 的名字——必须是本插件 `tools` 里声明过的。
+    pub tool: String,
+    /// 接收内容正文的参数名——必须是该 tool `parameters` 里声明的字符串属性。
+    pub input: String,
+}
+
+/// 容错反序列化 `content_actions`（同 `deserialize_triggers_lenient`）。
+///
+/// 逐条尝试解析：单条失败只 `warn!` 后跳过，保留其余条目——`when` 取值随宿主
+/// 演进，旧版宿主遇到新取值不应因此拒载整个插件。
+fn deserialize_content_actions_lenient<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ContentActionDecl>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = Vec::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.into_iter().enumerate() {
+        let raw_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<missing>")
+            .to_string();
+        match serde_json::from_value::<ContentActionDecl>(item) {
+            Ok(decl) => out.push(decl),
+            Err(e) => {
+                tracing::warn!(
+                    index = idx,
+                    raw_id = %raw_id,
+                    error = %e,
+                    "content_actions[{}] 解析失败，跳过该条（缺字段或未知 when 取值）",
                     idx,
                 );
             }
@@ -1211,6 +1290,62 @@ mod tests {
         assert!(
             matches!(&m.triggers[0], PluginTrigger::Keyword { keyword, .. } if keyword == "ok")
         );
+    }
+
+    #[test]
+    fn content_actions_default_to_empty_for_old_manifests() {
+        let json =
+            r#"{"schema_version":1,"id":"x","name":"X","version":"0","runtime":{"exec":"x.exe"}}"#;
+        let m: PluginManifest = serde_json::from_str(json).unwrap();
+        assert!(m.content_actions.is_empty());
+    }
+
+    #[test]
+    fn content_actions_parse_titles_icons_and_conditions() {
+        let json = r#"{
+            "schema_version": 1, "id": "x", "name": "X", "version": "0",
+            "content_actions": [
+                {
+                    "id": "lookup",
+                    "title": {"zh": "查词典", "en": "Look up"},
+                    "icon": "book-open",
+                    "when": "clipboard_is_url",
+                    "tool": "fetch",
+                    "input": "url"
+                },
+                {"id": "shorten", "title": "Shorten", "icon": "link", "when": "selection_non_empty",
+                 "tool": "shorten", "input": "text"}
+            ]
+        }"#;
+        let m: PluginManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(m.content_actions.len(), 2);
+        let lookup = &m.content_actions[0];
+        assert_eq!(lookup.id, "lookup");
+        assert_eq!(lookup.title.resolve("en"), "Look up");
+        assert_eq!(lookup.title.resolve("zh"), "查词典");
+        assert_eq!(lookup.icon, "book-open");
+        assert_eq!(lookup.when, ManifestContextWhen::ClipboardIsUrl);
+        assert_eq!((lookup.tool.as_str(), lookup.input.as_str()), ("fetch", "url"));
+        // 纯字符串标题原样返回
+        assert_eq!(m.content_actions[1].title.resolve("en"), "Shorten");
+    }
+
+    #[test]
+    fn content_actions_are_lenient_about_bad_entries() {
+        // 未知 when 取值 / 缺字段 → 只跳过该条，其余保留
+        let json = r#"{
+            "schema_version": 1, "id": "x", "name": "X", "version": "0",
+            "content_actions": [
+                {"id": "ok", "title": "OK", "icon": "sparkles", "when": "selection_non_empty",
+                 "tool": "t", "input": "text"},
+                {"id": "future", "title": "Future", "icon": "sparkles", "when": "some_future_condition",
+                 "tool": "t", "input": "text"},
+                {"id": "no_tool", "title": "No tool", "icon": "sparkles", "when": "selection_non_empty"}
+            ]
+        }"#;
+        let m: PluginManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(m.content_actions.len(), 1);
+        assert_eq!(m.content_actions[0].id, "ok");
     }
 
     #[cfg(windows)]
