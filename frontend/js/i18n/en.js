@@ -1857,6 +1857,7 @@ export const en = {
     "content.failed": "Couldn't load actions",
     "content.no_text": "No text was recognized",
     "content.copy_failed": "Couldn't copy to the clipboard",
+    "content.transcribing": "Transcribing…",
     "menu.content_target": "{action} \"{text}\"",
     "clipboard.merged_title": "Edit merged selection",
     "clipboard.hint_mixed": "{count} selected ({text} text, {image} images) · Right-click for actions · Esc to deselect",

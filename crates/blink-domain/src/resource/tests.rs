@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::ResourceErrorKind;
-use super::store::{DefaultResourceStore, ResourceStoreConfig};
+use super::store::{DefaultResourceStore, ResourceStoreConfig, precheck_local_file};
 use super::types::{ResourceGrantSpec, ResourceRef, ResourceUse, ResourceUseSet, ReusePolicy};
 
 // ── 测试辅助 ───────────────────────────────────────────────────────────────
@@ -698,6 +698,37 @@ fn local_single_file_exceeding_max_returns_error() {
         result.unwrap_err().kind,
         ResourceErrorKind::ResourceBudgetExceeded
     );
+}
+
+/// 签发前检与签发共用校验：同一路径两处结论一致，且前检不签发、不占配额。
+#[test]
+fn precheck_agrees_with_issuance_without_issuing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DefaultResourceStore::new(config_with(|c| c.local.max_single_bytes = 100));
+    let max = 100;
+
+    let wav = make_test_file(dir.path(), "a.wav", &make_wav_bytes(64));
+    precheck_local_file(&wav, max).unwrap();
+    store.issue_local_file(&wav, audio_spec("test")).unwrap();
+    assert_eq!(store.stats().local_entries, 1, "前检自己不签发引用");
+
+    // 过不了签发校验的路径，前检给出同一种失败原因。
+    let gone = dir.path().join("gone.wav");
+    let big = make_test_file(dir.path(), "big.wav", &make_wav_bytes(200));
+    for (path, kind) in [
+        (gone.as_path(), ResourceErrorKind::NotRegularFile),
+        (dir.path(), ResourceErrorKind::NotRegularFile),
+        (Path::new("relative/a.wav"), ResourceErrorKind::NotRegularFile),
+        (big.as_path(), ResourceErrorKind::ResourceBudgetExceeded),
+    ] {
+        assert_eq!(precheck_local_file(path, max).unwrap_err().kind, kind);
+        assert_eq!(
+            store.issue_local_file(path, audio_spec("test")).unwrap_err().kind,
+            kind,
+            "{path:?}"
+        );
+    }
+    assert_eq!(store.stats().local_entries, 1);
 }
 
 #[test]

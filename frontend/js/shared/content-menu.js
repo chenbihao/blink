@@ -51,12 +51,14 @@ export function contentFailedLabel() {
  * - `done(message)`：完成即轻提示；
  * - `text({message, text, hint, editSource, copied})`：识别出的文本已写入剪贴板，
  *   带预览与“编辑”入口的提示；`copied=false` 表示没有识别到文字、未写剪贴板；
- * - `failed(error, fallback)`：执行或写剪贴板失败，`fallback` 为该场景的兜底文案。
+ * - `failed(error, fallback)`：执行或写剪贴板失败，`fallback` 为该场景的兜底文案；
+ * - `cancelled()`（可选）：用户取消，没有结果反馈来接替——点击后挂了持续提示的
+ *   surface 在这里收场。
  *
- * 用户取消（如关掉另存为对话框）静默返回，不算失败。
+ * 用户取消（如关掉另存为对话框）不算失败。
  * @param {object} source 内容句柄
  * @param {string} actionId 目录条目 id
- * @param {object} surface 调用面的四种承接方式
+ * @param {object} surface 调用面的承接方式
  */
 export async function runContentActionOn(source, actionId, surface) {
     let outcome;
@@ -64,7 +66,7 @@ export async function runContentActionOn(source, actionId, surface) {
         outcome = await runContentAction(source, actionId);
     } catch (error) {
         const failure = normalizeError(error);
-        if (failure.code === "cancelled") return;
+        if (failure.code === "cancelled") return surface.cancelled?.();
         return surface.failed(failure);
     }
     if (outcome?.kind === "handoff") return surface.handoff();

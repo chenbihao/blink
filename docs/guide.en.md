@@ -95,7 +95,7 @@ Press `Alt+C` in the main window, or type `剪贴板` / `clip` / `jtb`. Find tex
 | Pin an entry | Right-click → pin for 1 / 3 / 7 days | Keep frequently used content at the top, or unpin it |
 | Image actions | Right-click an image | Edit image, recognize text, pin to desktop, stash in Quick Panel, ask AI, save to clipboard, save as |
 | Text actions | Right-click text | Copy, edit, pin as a sticky note, ask AI, translate; open links or paths directly |
-| File actions | Right-click a file | Open, reveal in Explorer, copy path, copy file; static image files offer image actions directly, and text files support Ask AI |
+| File actions | Right-click a file | Open, reveal in Explorer, copy path, copy file; static image files offer image actions directly, text files support Ask AI, and WAV audio can be transcribed to text or sent to AI chat (set Voice input to local mode with a model selected) |
 | Delete | `Alt+D` / `Delete` with empty input | Delete the selection or current entry; deleting file history keeps the original files |
 
 ### Multi-select and batch actions
@@ -265,7 +265,7 @@ Manage reusable instructions under **Settings → AI Chat Settings → Prompt Li
 
 - The **Thinking** button shows the toggle or effort levels available for your model; **Default** follows the service.
 - Keep typing while generating, then stop generation before sending your next message.
-- Right-click clipboard text, an image, or a text file and choose **Ask AI** to bring the content along.
+- Right-click clipboard text, an image, or a text file and choose **Ask AI**, or right-click WAV audio and choose **Send to AI Chat**, to bring the content along. To let the AI transcribe audio, first allow AI to invoke **Transcribe Audio** in **Capability Manager**.
 - Unfinished history turns collapse into summary bars; click **Expand** to read the full text.
 
 ---

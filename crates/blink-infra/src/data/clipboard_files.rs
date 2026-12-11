@@ -16,8 +16,8 @@ use crate::platform::clipboard::dropfiles;
 
 mod preview;
 pub use preview::{
-    DecodedFileImage, FileImagePreview, FilePreviewError, ImageHeader, encode_full_png,
-    encode_thumbnail_png, get_file_preview_by_id, get_file_size_by_id,
+    DecodedFileImage, FileImagePreview, FilePreviewError, ImageHeader, bounded_file_check,
+    encode_full_png, encode_thumbnail_png, get_file_preview_by_id, get_file_size_by_id,
     make_thumbnail_from_png_bytes, probe_file_entry_status, read_file_image_path,
     sniff_image_header,
 };

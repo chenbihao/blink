@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use blink_infra::platform::file_identity::{self};
+use blink_infra::platform::file_identity::{self, FileIdentity};
 
 use super::error::{ResourceError, ResourceErrorKind};
 use super::types::{
@@ -223,27 +223,9 @@ impl DefaultResourceStore {
         abs_path: &Path,
         spec: ResourceGrantSpec,
     ) -> Result<ResourceRef, ResourceError> {
-        if !abs_path.is_absolute() {
-            return Err(ResourceError::with_detail(
-                ResourceErrorKind::NotRegularFile,
-                "path is not absolute",
-            ));
-        }
-        if !file_identity::is_regular_file(abs_path) {
-            return Err(ResourceError::new(ResourceErrorKind::NotRegularFile));
-        }
-        // 打开并取 identity（先打开再校验，避免校验路径后重开的 TOCTOU）
+        // 先打开再校验，避免校验路径后重开的 TOCTOU；校验与 precheck 共用一份。
         let (_file, identity) =
-            file_identity::open_file_for_identity(abs_path).map_err(ResourceError::from_io)?;
-        if identity.size > self.config.local.max_single_bytes {
-            return Err(ResourceError::with_detail(
-                ResourceErrorKind::ResourceBudgetExceeded,
-                format!(
-                    "single file size {} exceeds max {}",
-                    identity.size, self.config.local.max_single_bytes
-                ),
-            ));
-        }
+            check_local_file(abs_path, self.config.local.max_single_bytes)?;
         let canonical_path = abs_path
             .canonicalize()
             .unwrap_or_else(|_| abs_path.to_path_buf());
@@ -754,6 +736,52 @@ fn remove_oldest_of_leg(entries: &mut HashMap<String, StoreEntry>, leg: Leg) -> 
         Some(key) => entries.remove(&key).is_some(),
         None => false,
     }
+}
+
+/// 本地文件引用的签发校验——签发（[`DefaultResourceStore::issue_local_file`]）与
+/// 签发前检（[`precheck_local_file`]）共用这一份，两处的通过条件不会漂移：
+/// 绝对路径、常规文件、此刻可打开并取得身份，且不超过本地腿单项上限。
+///
+/// 成功返回已打开的只读句柄与身份：签发方直接用它冻结身份，不在校验后重开。
+/// 同步文件 I/O，调用方在 blocking pool 中调用。
+fn check_local_file(
+    abs_path: &Path,
+    max_single_bytes: u64,
+) -> Result<(std::fs::File, FileIdentity), ResourceError> {
+    if !abs_path.is_absolute() {
+        return Err(ResourceError::with_detail(
+            ResourceErrorKind::NotRegularFile,
+            "path is not absolute",
+        ));
+    }
+    if !file_identity::is_regular_file(abs_path) {
+        return Err(ResourceError::new(ResourceErrorKind::NotRegularFile));
+    }
+    let opened = file_identity::open_file_for_identity(abs_path).map_err(ResourceError::from_io)?;
+    if opened.1.size > max_single_bytes {
+        return Err(ResourceError::with_detail(
+            ResourceErrorKind::ResourceBudgetExceeded,
+            format!(
+                "single file size {} exceeds max {}",
+                opened.1.size, max_single_bytes
+            ),
+        ));
+    }
+    Ok(opened)
+}
+
+/// 本地文件引用的签发前检（不签发、不占配额）：只回答“此刻能否为这个文件签发
+/// 本地文件引用”。内容动作集列菜单时据此决定按文件签发引用的动作（转写、发送
+/// 到 AI 聊天）是否出现，不靠签发再撤销来试探。
+///
+/// `max_single_bytes` 取签发所用 store 的本地腿单项上限（生产 store 即
+/// [`ResourceStoreConfig::production`]）。同步文件 I/O，调用方在 blocking pool 中
+/// 调用；前检通过不保证稍后签发仍通过，签发时会重检。
+pub fn precheck_local_file(
+    abs_path: &Path,
+    max_single_bytes: u64,
+) -> Result<(), ResourceError> {
+    check_local_file(abs_path, max_single_bytes).map(|_| ())
 }
 
 /// hex 编码（16 字节仅此一处，不引入 hex crate）。

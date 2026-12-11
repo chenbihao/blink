@@ -1,5 +1,5 @@
 //! 内容动作集（0.31）：把图片、文本、音频、文件路径上可做的操作收敛为
-//! 一张按内容种类组织的动作目录（0.31.0 图片；0.31.1 文本与文件）。
+//! 一张按内容种类组织的动作目录（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频）。
 //!
 //! 三层分工（phase 0.31 §3.1）：
 //! - **名词**（对什么做）：[`ContentSource`] 内容句柄——前端只传身份，内容字节
@@ -100,15 +100,16 @@ pub const ANY_PATHS: &[ContentKind] = &[
     ContentKind::Files,
 ];
 
-/// 文件类型。先按扩展名判定（[`file_type_of`]），图片类再用有界文件头嗅探
-/// 复核（[`refine_file_type`]）——扩展名可能名不副实，动态 WebP 也只有读
-/// 文件头才能识别。
+/// 文件类型。先按扩展名判定（[`file_type_of`]），图片与音频类再经列表时的
+/// 有界前检复核（[`refine_file_type`]）——扩展名可能名不副实，动态 WebP 只有读
+/// 文件头才能识别，音频则要确认文件此刻还在、且没超出引用上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
     /// 静态图片（PNG / JPEG / WebP）：继承图片动作集。
     Image,
     /// 动图（GIF / 动态 WebP）：仅预览，不提供需要静态解码的图片动作。
     AnimatedImage,
+    /// 转写链路可解的音频（RIFF/WAVE）：继承音频动作集。
     Audio,
     Text,
     Other,
@@ -117,7 +118,7 @@ pub enum FileType {
 impl ContentSource {
     /// 不读存储即可知的种类；`None` 表示要读存储才能判定（文本的形态、
     /// 剪贴板文件条目是单路径还是多路径）。`Path` 只按扩展名判定，是否为
-    /// 动图由调用方嗅探文件头后经 [`refine_file_type`] 复核。
+    /// 动图 / 此刻可转写由调用方前检后经 [`refine_file_type`] 复核。
     pub fn classify(&self) -> Option<ContentKind> {
         match self {
             Self::Clipboard { entry } => match entry.kind {
@@ -136,7 +137,8 @@ impl ContentSource {
 ///
 /// 只认内容链路支持的格式：图片预览与转存的 magic 白名单是 PNG / JPEG /
 /// GIF / WebP，BMP 不在其中，按图片判定只会给出必然失败的动作。GIF 一律
-/// 归动图（GIF 仅预览，不转静态图入库）。
+/// 归动图（GIF 仅预览，不转静态图入库）。音频同理：文件转写只解 RIFF/WAVE
+/// （PCM / 浮点采样），MP3 等压缩格式按音频判定只会给出必然失败的动作。
 pub fn file_type_of(path: &str) -> FileType {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
     let extension = name
@@ -145,7 +147,7 @@ pub fn file_type_of(path: &str) -> FileType {
     match extension.as_deref() {
         Some("png" | "jpg" | "jpeg" | "webp") => FileType::Image,
         Some("gif") => FileType::AnimatedImage,
-        Some("mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma") => FileType::Audio,
+        Some("wav") => FileType::Audio,
         Some(
             "txt" | "md" | "json" | "toml" | "yaml" | "yml" | "csv" | "log" | "ini" | "xml"
             | "rs" | "py" | "js" | "ts" | "html" | "css",
@@ -154,28 +156,31 @@ pub fn file_type_of(path: &str) -> FileType {
     }
 }
 
-/// 文件头嗅探结论——列表时有界读取文件头得到，不完整解码。
+/// 内容前检结论——列表时有界检查文件得到，不完整解码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderSniff {
     /// 受支持的静态图片。
     Static,
     /// 动图（GIF / 动态 WebP）。
     Animated,
-    /// 不是受支持的图片，或按策略不读取其内容（受限路径、超限）。
+    /// 此刻可转写的音频（常规文件、可读、未超引用上限）。
+    Audio,
+    /// 不是受支持的内容，或按策略不读取其内容（受限路径、已删除、超限）。
     NotReadable,
-    /// 本次没能读到文件头（I/O 通道忙、等待超时）。
+    /// 本次没能完成检查（I/O 通道忙、等待超时）。
     Unknown,
 }
 
-/// 用文件头嗅探结论复核扩展名判定的文件类型。
+/// 用前检结论复核扩展名判定的文件类型。
 ///
-/// 明确读不到可用的图片内容时归 `Other`——菜单只提供此刻能执行的动作，而不是
-/// 先给出图片动作、点击后才报错。只有 `Unknown`（瞬时的忙 / 超时）回退扩展名，
-/// 真实性留给执行时的读取重检。
+/// 明确读不到可用的内容时归 `Other`——菜单只提供此刻能执行的动作，而不是
+/// 先给出图片 / 音频动作、点击后才报错。只有 `Unknown`（瞬时的忙 / 超时）回退
+/// 扩展名，真实性留给执行时的重检。
 pub fn refine_file_type(by_extension: FileType, sniff: HeaderSniff) -> FileType {
     match sniff {
         HeaderSniff::Static => FileType::Image,
         HeaderSniff::Animated => FileType::AnimatedImage,
+        HeaderSniff::Audio => FileType::Audio,
         HeaderSniff::NotReadable => FileType::Other,
         HeaderSniff::Unknown => by_extension,
     }
@@ -318,11 +323,15 @@ mod tests {
             (r"C:\pics\photo.Jpeg", FileType::Image),
             ("relative/pic.webp", FileType::Image),
             ("clip.GIF", FileType::AnimatedImage),
-            ("song.MP3", FileType::Audio),
+            ("recording.WAV", FileType::Audio),
             ("notes/README.md", FileType::Text),
             ("config.toml", FileType::Text),
             // 内容链路不支持 BMP：按图片判定只会给出必然失败的动作。
             ("scan.bmp", FileType::Other),
+            // 转写链路只解 RIFF/WAVE：压缩音频同理，不按音频判定。
+            ("song.MP3", FileType::Other),
+            ("album.flac", FileType::Other),
+            ("podcast.m4a", FileType::Other),
             ("app.exe", FileType::Other),
             ("noextension", FileType::Other),
             (r"C:\dir.dotted\file", FileType::Other),
@@ -355,6 +364,11 @@ mod tests {
             refine_file_type(file_type_of("clip.gif"), HeaderSniff::Unknown),
             FileType::AnimatedImage
         );
+        // 音频同构：文件已删、读不出或超过引用上限时不给转写与发送到 AI 聊天。
+        let audio = file_type_of("note.wav");
+        assert_eq!(refine_file_type(audio, HeaderSniff::Audio), FileType::Audio);
+        assert_eq!(refine_file_type(audio, HeaderSniff::NotReadable), FileType::Other);
+        assert_eq!(refine_file_type(audio, HeaderSniff::Unknown), FileType::Audio);
     }
 
     /// 0.26.10 打开类派生的判定行为（原 `item_actions` 测试迁移保留）。

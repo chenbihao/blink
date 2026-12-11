@@ -1,7 +1,7 @@
 //! 内容动作应用层单测：句柄解析、取料签发、求值执行与 Interaction 启动。
 //!
 //! 全部用内存库与临时目录，不触碰真实剪贴板历史与系统剪贴板（目标能力由
-//! 记录桩顶替）。
+//! 记录桩顶替；音频的引擎就绪由记录桩顶替，不启动真实引擎）。
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ use blink_infra::platform::fs_guard::DenyReason;
 use sqlx::sqlite::SqlitePoolOptions;
 
 use super::CALLER_WINDOW;
-use super::execute::{ContentEditorLauncher, Evaluator, Executor};
+use super::execute::{ContentEditorLauncher, Evaluator, Executor, SttPrimer};
 use super::resolve::{Material, ResolveError, prepare, resolve};
 use crate::app::command_error::CommandError;
 use crate::app::domain_env::test_support::FakeDomainEnv;
@@ -37,11 +37,13 @@ use serde_json::{Value, json};
 
 // ── 测试替身 ─────────────────────────────────────────────────────────────────
 
-/// 内存四库 + 可控的文件头结论与面板图片。
+/// 内存四库 + 可控的文件头结论、音频前检结论与面板图片。
 struct FakeStore {
     pools: DbPools,
     /// `Some` 强制文件头结论（不读磁盘）；`None` 走真实嗅探。
     sniff: Mutex<Option<HeaderSniff>>,
+    /// `Some` 强制音频前检结论；`None` 走真实的签发前检。
+    audio_probe: Mutex<Option<HeaderSniff>>,
     panel_png: Mutex<Option<Vec<u8>>>,
 }
 
@@ -67,12 +69,18 @@ impl FakeStore {
                 cache: pool,
             },
             sniff: Mutex::new(None),
+            audio_probe: Mutex::new(None),
             panel_png: Mutex::new(None),
         }
     }
 
     fn forcing(self, sniff: HeaderSniff) -> Self {
         *self.sniff.lock().unwrap() = Some(sniff);
+        self
+    }
+
+    fn forcing_audio(self, probe: HeaderSniff) -> Self {
+        *self.audio_probe.lock().unwrap() = Some(probe);
         self
     }
 
@@ -147,6 +155,14 @@ impl super::resolve::ContentStore for FakeStore {
         }
     }
 
+    async fn probe_audio(&self, path: &str) -> HeaderSniff {
+        let forced = *self.audio_probe.lock().unwrap();
+        match forced {
+            Some(probe) => probe,
+            None => super::resolve::probe_audio_path(path).await,
+        }
+    }
+
     async fn panel_png(&self, _id: u64, _version: u64) -> Result<Vec<u8>, ResolveError> {
         self.panel_png
             .lock()
@@ -193,6 +209,11 @@ fn png_bytes(width: u32, height: u32) -> Vec<u8> {
     bytes.into_inner()
 }
 
+/// 合法的单声道 WAV（16kHz，0.1 秒静音）：转写链路可解的音频文件。
+fn wav_bytes() -> Vec<u8> {
+    crate::domain::stt::wav::pcm_to_wav(&vec![0.0f32; 1600], 16000, 1)
+}
+
 /// 顶替目录里目标能力的假能力：执行期间按声明的用途打开引用（证明签发
 /// 授予正确），记下最终参数。
 struct RecordingCapability {
@@ -229,10 +250,11 @@ impl Capability for RecordingCapability {
         args: Value,
         _ctx: &InvokeContext<'_>,
     ) -> Result<CapabilityResult, CapabilityError> {
-        // 图片 / 附件动作只带引用；文本、路径动作带取料结果本身。
+        // 图片 / 附件 / 音频动作只带引用；文本、路径动作带取料结果本身。
         if let Some(token) = args["image_ref"]
             .as_str()
             .or_else(|| args["attachments"][0]["ref"].as_str())
+            .or_else(|| args["audio_ref"].as_str())
         {
             self.store
                 .open(&ResourceRef::from_token(token), self.use_)
@@ -242,6 +264,68 @@ impl Capability for RecordingCapability {
         }
         self.calls.lock().unwrap().push((self.id.to_string(), args));
         Ok((self.result)())
+    }
+}
+
+/// 不消费引用、直接失败的假能力：证明能力没走到消费那一步时守卫仍会撤销引用，
+/// 以及失败如何投影给调用面。
+struct RefusingCapability {
+    id: &'static str,
+    error: CapabilityError,
+}
+
+#[async_trait::async_trait]
+impl Capability for RefusingCapability {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn schema(&self) -> CapabilitySchema {
+        CapabilitySchema {
+            name: self.id.into(),
+            ..Default::default()
+        }
+    }
+    fn policy(&self) -> CapabilityPolicy {
+        CapabilityPolicy {
+            allowed_origins: OriginSet::ALL_LOCAL,
+            danger: DangerClass::Safe,
+            ai_default: AiDefault::On,
+            mcp_default: McpDefault::Forbidden,
+            confirmation: ConfirmationPolicy::safe(),
+            ..Default::default()
+        }
+    }
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: &InvokeContext<'_>,
+    ) -> Result<CapabilityResult, CapabilityError> {
+        Err(self.error.clone())
+    }
+}
+
+/// 引擎就绪桩：记下每次前置调用发生时能力已被调用的次数——证明“先就绪、
+/// 后调用”；按预设结果返回。
+struct RecordingPrimer {
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    events: Mutex<Vec<(&'static str, usize)>>,
+    error: Mutex<Option<CommandError>>,
+}
+
+#[async_trait::async_trait]
+impl SttPrimer for RecordingPrimer {
+    async fn ensure_ready(&self) -> Result<(), CommandError> {
+        let called = self.calls.lock().unwrap().len();
+        self.events.lock().unwrap().push(("ensure", called));
+        match self.error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn prewarm(&self) {
+        let called = self.calls.lock().unwrap().len();
+        self.events.lock().unwrap().push(("prewarm", called));
     }
 }
 
@@ -389,6 +473,7 @@ struct Harness {
     content: FakeStore,
     surface: RecordingSurface,
     windows: Arc<WindowLog>,
+    primer: RecordingPrimer,
 }
 
 impl Harness {
@@ -407,10 +492,28 @@ impl Harness {
                 }) as Arc<dyn Capability>
             })
             .collect();
+        Self::assemble(entries, store, calls).await
+    }
+
+    async fn with_capabilities(entries: Vec<Arc<dyn Capability>>) -> Self {
+        Self::assemble(
+            entries,
+            Arc::new(DefaultResourceStore::default()),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .await
+    }
+
+    /// 资源库与调用日志先建好再注入——能力桩与夹具必须看到同一份。
+    async fn assemble(
+        entries: Vec<Arc<dyn Capability>>,
+        store: Arc<DefaultResourceStore>,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+    ) -> Self {
         let windows = Arc::new(WindowLog::default());
         Self {
             store,
-            calls,
+            calls: calls.clone(),
             registry: Arc::new(CapabilityRegistry::try_from_entries(entries).unwrap()),
             chords: Arc::new(build_default_registry()),
             content: FakeStore::new().await,
@@ -418,6 +521,11 @@ impl Harness {
                 log: windows.clone(),
             },
             windows,
+            primer: RecordingPrimer {
+                calls,
+                events: Mutex::new(Vec::new()),
+                error: Mutex::new(None),
+            },
         }
     }
 
@@ -427,6 +535,16 @@ impl Harness {
 
     fn refs(&self) -> usize {
         self.store.stats().memory_entries
+    }
+
+    /// 本地文件腿的残留引用数（文本附件、音频）。
+    fn local_refs(&self) -> usize {
+        self.store.stats().local_entries
+    }
+
+    /// 引擎前置调用：`(方式, 调用时能力已被调用的次数)`。
+    fn primed(&self) -> Vec<(&'static str, usize)> {
+        self.primer.events.lock().unwrap().clone()
     }
 
     async fn run(
@@ -446,6 +564,7 @@ impl Harness {
             env: &env,
             surface: Some(&self.surface),
             editor,
+            stt: Some(&self.primer),
         }
         .run(
             find_action(action_id).unwrap(),
@@ -481,6 +600,16 @@ const AI_ON: PreconditionSnapshot = PreconditionSnapshot {
     disabled_chord_actions: Vec::new(),
     ai_enabled: true,
     stt_enabled: false,
+    local_stt_selected: false,
+};
+
+/// AI、STT 与本地模型齐备——音频动作集全部可用的开关快照。
+const STT_ON: PreconditionSnapshot = PreconditionSnapshot {
+    disabled_builtin_actions: Vec::new(),
+    disabled_chord_actions: Vec::new(),
+    ai_enabled: true,
+    stt_enabled: true,
+    local_stt_selected: true,
 };
 
 // ── 解析器 ───────────────────────────────────────────────────────────────────
@@ -715,7 +844,7 @@ async fn prepare_binds_text_and_paths_without_issuing_refs() {
         .unwrap();
     let bound = prepared.bound.file();
     assert_eq!(bound.path, r"C:\notes.md");
-    assert_eq!(bound.attachment_ref, None);
+    assert_eq!(bound.file_ref, None);
     assert_eq!(resources.stats().memory_entries, 0);
 }
 
@@ -1311,4 +1440,447 @@ async fn caller_window_is_scoped_to_a_single_run() {
         .await;
     assert_eq!(seen.unwrap(), "quick-panel");
     assert!(CALLER_WINDOW.try_with(Clone::clone).is_err());
+}
+
+// ── 音频（0.31.2）────────────────────────────────────────────────────────────
+
+/// 音频条目按引用签发的校验前检：文件还在才继承音频动作；已删、不是常规文件的
+/// 路径过不了签发校验，不按音频判定。
+#[tokio::test]
+async fn audio_entries_resolve_by_the_issuance_precheck() {
+    let dir = TempDir::new("audio-resolve");
+    let wav = dir.write("note.wav", &wav_bytes());
+    let gone = dir.write("gone.wav", &wav_bytes());
+    std::fs::remove_file(&gone).unwrap();
+    let store = FakeStore::new().await;
+    store.save_files("note", &[&wav]).await;
+    store.save_files("gone", &[&gone]).await;
+    store.save_files("dir", &[&dir.0.to_string_lossy()]).await;
+    store.save_files("mp3", &[r"C:\music\song.mp3"]).await;
+
+    let note = resolve_entry(&store, ClipboardEntryKind::File, "note")
+        .await
+        .unwrap();
+    assert_eq!(note.kind(), ContentKind::File(FileType::Audio));
+    assert_eq!(note.target(), Some(wav.as_str()));
+
+    for id in ["gone", "dir"] {
+        let unreadable = resolve_entry(&store, ClipboardEntryKind::File, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            unreadable.kind(),
+            ContentKind::File(FileType::Other),
+            "{id}: 文件已删或是目录，不给转写与发送到 AI 聊天"
+        );
+    }
+
+    // 压缩音频不在转写链路里：按扩展名就是“其他”，不做前检。
+    let forcing = FakeStore::new().await.forcing_audio(HeaderSniff::Audio);
+    forcing.save_files("mp3", &[r"C:\music\song.mp3"]).await;
+    let mp3 = resolve_entry(&forcing, ClipboardEntryKind::File, "mp3")
+        .await
+        .unwrap();
+    assert_eq!(mp3.kind(), ContentKind::File(FileType::Other));
+}
+
+/// 列菜单时前检的三种结论：能签发 → 音频；过不了校验 → 其他（不给必然失败的
+/// 动作）；通道忙 / 超时 → 回退扩展名，真实性留给执行时的签发重检。
+#[tokio::test]
+async fn audio_precheck_conclusions_map_onto_the_file_type() {
+    for (probe, expected) in [
+        (HeaderSniff::Audio, FileType::Audio),
+        (HeaderSniff::NotReadable, FileType::Other),
+        (HeaderSniff::Unknown, FileType::Audio),
+    ] {
+        let store = FakeStore::new().await.forcing_audio(probe);
+        store.save_files("f1", &[r"C:\recordings\note.wav"]).await;
+        let resolved = resolve_entry(&store, ClipboardEntryKind::File, "f1")
+            .await
+            .unwrap();
+        assert_eq!(resolved.kind(), ContentKind::File(expected), "{probe:?}");
+    }
+}
+
+/// 不支持的扩展名不出转写：MP3 等压缩音频不在转写链路里，即便 STT 齐备、目标
+/// 能力已注册，菜单里也没有转写——同一份目录下只有 WAV 出。
+#[tokio::test]
+async fn unsupported_audio_extensions_list_no_audio_actions() {
+    let harness = Harness::new(vec![(
+        "transcribe_audio",
+        ResourceUse::TranscribeAudio,
+        transcribed,
+    )])
+    .await;
+    *harness.content.audio_probe.lock().unwrap() = Some(HeaderSniff::Audio);
+    harness.content.save_files("mp3", &[r"C:\music\song.mp3"]).await;
+    harness
+        .content
+        .save_files("flac", &[r"C:\music\album.FLAC"])
+        .await;
+    harness
+        .content
+        .save_files("wav", &[r"C:\recordings\note.wav"])
+        .await;
+    let evaluator = Evaluator {
+        registry: &harness.registry,
+        chords: &harness.chords,
+    };
+    let mut listed: Vec<Vec<&str>> = Vec::new();
+    for id in ["mp3", "flac", "wav"] {
+        let resolved = resolve_entry(&harness.content, ClipboardEntryKind::File, id)
+            .await
+            .unwrap();
+        listed.push(
+            evaluator
+                .list(&resolved, ContentSurface::Main, &STT_ON, "zh")
+                .into_iter()
+                .map(|action| action.id)
+                .collect(),
+        );
+    }
+    // 运行时只注册了转写能力：MP3 / FLAC 条目什么都不出，WAV 条目出转写。
+    assert_eq!(listed, [vec![], vec![], vec!["audio.transcribe"]]);
+}
+
+/// `transcribe_audio` 的返回形态：单项 Items，正文在 `data.text`。
+fn transcribed() -> CapabilityResult {
+    CapabilityResult::Items {
+        items: vec![crate::domain::capability::ItemResult {
+            data: json!({
+                "text": "转写出的第一句。\n第二句。",
+                "duration_ms": 1800,
+                "engine_id": "funasr",
+                "no_speech": false,
+            }),
+            desc: None,
+            actions: Vec::new(),
+        }],
+    }
+}
+
+async fn audio_entry(harness: &Harness, dir: &TempDir) -> super::resolve::Resolved {
+    let wav = dir.write("note.wav", &wav_bytes());
+    harness.content.save_files("f1", &[&wav]).await;
+    let resolved = resolve_entry(&harness.content, ClipboardEntryKind::File, "f1")
+        .await
+        .unwrap();
+    assert_eq!(resolved.kind(), ContentKind::File(FileType::Audio));
+    resolved
+}
+
+/// “转写为文字”：先确保引擎就绪，再签发一次性本地文件引用调 `transcribe_audio`；
+/// 结果投影为文本，引用只授 `TranscribeAudio`、用后即失效。
+#[tokio::test]
+async fn transcribe_primes_the_engine_then_consumes_a_one_shot_ref() {
+    let harness = Harness::new(vec![(
+        "transcribe_audio",
+        ResourceUse::TranscribeAudio,
+        transcribed,
+    )])
+    .await;
+    let dir = TempDir::new("audio-transcribe");
+    let resolved = audio_entry(&harness, &dir).await;
+
+    assert_eq!(
+        harness
+            .run("audio.transcribe", &resolved, &STT_ON, None)
+            .await
+            .unwrap(),
+        ContentActionOutcome::Text {
+            text: "转写出的第一句。\n第二句。".into(),
+            message: "已转写并复制".into(),
+            hint: None,
+            edit_source: SourceDescriptor::CapabilityResult {
+                capability_id: "transcribe_audio".into(),
+            },
+        }
+    );
+
+    // 先就绪、后调用；绑参只带引用，不带路径。
+    assert_eq!(harness.primed(), vec![("ensure", 0)]);
+    let calls = harness.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "transcribe_audio");
+    let reference = calls[0].1["audio_ref"].as_str().unwrap().to_string();
+    assert!(reference.starts_with("rref_"), "{}", calls[0].1);
+    assert_eq!(calls[0].1.as_object().map(|map| map.len()), Some(1));
+    // 本地文件腿的一次性授权：转写已消费，执行后不残留。
+    assert_eq!(harness.local_refs(), 0);
+    assert!(harness.store.list_by_owner("content_action").is_empty());
+    assert!(
+        harness
+            .store
+            .open(&ResourceRef::from_token(reference), ResourceUse::TranscribeAudio)
+            .is_err(),
+        "一次性引用用后不能再次打开"
+    );
+}
+
+/// 能力没走到消费就失败：守卫照样撤销一次性引用，不留到 TTL。
+#[tokio::test]
+async fn unconsumed_transcribe_ref_is_revoked_when_the_capability_fails() {
+    let harness = Harness::with_capabilities(vec![Arc::new(RefusingCapability {
+        id: "transcribe_audio",
+        error: CapabilityError::Internal {
+            detail: "boom".into(),
+        },
+    })])
+    .await;
+    let dir = TempDir::new("audio-refuse");
+    let resolved = audio_entry(&harness, &dir).await;
+
+    let error = harness
+        .run("audio.transcribe", &resolved, &STT_ON, None)
+        .await
+        .err()
+        .expect("能力失败应报错");
+    assert_eq!(error.code, "internal_error");
+    assert_eq!(harness.primed(), vec![("ensure", 0)]);
+    assert_eq!(harness.local_refs(), 0);
+}
+
+/// 引擎起不来（模型未安装、启动失败等）：不签引用、不调能力，原因原样透出。
+#[tokio::test]
+async fn transcribe_stops_when_the_engine_cannot_be_ready() {
+    let harness = Harness::new(vec![(
+        "transcribe_audio",
+        ResourceUse::TranscribeAudio,
+        transcribed,
+    )])
+    .await;
+    let dir = TempDir::new("audio-engine");
+    let resolved = audio_entry(&harness, &dir).await;
+    *harness.primer.error.lock().unwrap() = Some(CommandError::new(
+        "model_not_available",
+        "所选语音模型未安装，请先在设置页的引擎页下载",
+        false,
+    ));
+
+    let error = harness
+        .run("audio.transcribe", &resolved, &STT_ON, None)
+        .await
+        .err()
+        .expect("引擎未就绪应报错");
+    assert_eq!(error.code, "model_not_available");
+    assert_eq!(harness.primed(), vec![("ensure", 0)]);
+    assert!(harness.calls().is_empty(), "引擎没就绪就不调转写能力");
+    assert_eq!(harness.local_refs(), 0);
+}
+
+/// “发送到 AI 聊天”：音频附件引用留给对话窗采纳（Reusable、带 TTL、只授转写
+/// 用途），引擎只后台预热——转写发生在对话里，不在这里等。
+#[tokio::test]
+async fn audio_ask_ai_keeps_an_audio_attachment_and_only_prewarms() {
+    let harness = Harness::new(vec![("open_chat", ResourceUse::TranscribeAudio, done)]).await;
+    let dir = TempDir::new("audio-ask-ai");
+    let resolved = audio_entry(&harness, &dir).await;
+
+    assert_eq!(
+        harness
+            .run("audio.ask_ai", &resolved, &STT_ON, None)
+            .await
+            .unwrap(),
+        ContentActionOutcome::Handoff
+    );
+    assert_eq!(harness.primed(), vec![("prewarm", 0)]);
+    let calls = harness.calls();
+    let reference = calls[0].1["attachments"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "prefill": "",
+            "attachments": [{"kind": "audio", "ref": reference, "display": "note.wav"}],
+        })
+    );
+
+    let kept = harness.store.list_by_owner("chat_prefill");
+    assert_eq!(kept.len(), 1, "附件引用不在本次执行后撤销");
+    assert_eq!(kept[0].uses, vec!["transcribe_audio".to_string()]);
+    assert_eq!(kept[0].label.as_deref(), Some("note.wav"));
+    assert!(
+        kept[0].expires_in_seconds > 5 * 60,
+        "带 TTL：对齐对话窗音频附件的 30 分钟，而不是本地腿默认的 5 分钟"
+    );
+    assert!(
+        harness
+            .store
+            .open(&ResourceRef::from_token(reference.clone()), ResourceUse::PreviewAudio)
+            .is_err(),
+        "只授予转写用途"
+    );
+    for _ in 0..2 {
+        harness
+            .store
+            .open(&ResourceRef::from_token(reference.clone()), ResourceUse::TranscribeAudio)
+            .expect("Reusable：转写重试不烧引用");
+    }
+}
+
+/// 执行前复核与列表同源：菜单打开后关掉 STT、切到云端或取消选择模型，迟到的
+/// 点击被结构化错误拒绝，不启动引擎、不调能力。
+#[tokio::test]
+async fn audio_recheck_rejects_late_clicks_without_priming() {
+    let harness = Harness::new(vec![(
+        "transcribe_audio",
+        ResourceUse::TranscribeAudio,
+        transcribed,
+    )])
+    .await;
+    let dir = TempDir::new("audio-recheck");
+    let resolved = audio_entry(&harness, &dir).await;
+
+    for (snapshot, reason) in [
+        (
+            PreconditionSnapshot {
+                stt_enabled: false,
+                ..STT_ON
+            },
+            "stt_disabled",
+        ),
+        (
+            PreconditionSnapshot {
+                local_stt_selected: false,
+                ..STT_ON
+            },
+            "local_stt_not_selected",
+        ),
+    ] {
+        let error = harness
+            .run("audio.transcribe", &resolved, &snapshot, None)
+            .await
+            .err()
+            .expect("不可用应报错");
+        assert_eq!(error.code, "action_unavailable");
+        assert_eq!(error.detail.unwrap()["reason"], reason);
+    }
+    assert!(harness.primed().is_empty());
+    assert!(harness.calls().is_empty());
+    assert_eq!(harness.local_refs(), 0);
+}
+
+/// 转写失败按稳定分类换成能据以行动的说明：错误码沿用服务侧分类——前端会给
+/// `invalid_data` / `conflict` 这类通用码套固定前缀（“数据无效：”“内容已变更，
+/// 请重试：”），对转写失败是错位的。没列到的分类保持通用投影。
+#[tokio::test]
+async fn transcribe_failures_are_explained_in_user_terms() {
+    let dir = TempDir::new("audio-failures");
+    let wav = dir.write("note.wav", &wav_bytes());
+    let cases = vec![
+        (
+            CapabilityError::InvalidData {
+                reason: "unsupported_audio_format".into(),
+                detail: "not a valid RIFF/WAVE file".into(),
+            },
+            "unsupported_audio_format",
+            "不是受支持的 WAV 音频",
+            false,
+        ),
+        (
+            CapabilityError::InvalidData {
+                reason: "malformed_audio".into(),
+                detail: "malformed WAV structure".into(),
+            },
+            "malformed_audio",
+            "不是受支持的 WAV 音频",
+            false,
+        ),
+        (
+            CapabilityError::InvalidData {
+                reason: "audio_budget_exceeded".into(),
+                detail: "duration 1800.0s exceeds max 600s".into(),
+            },
+            "audio_budget_exceeded",
+            "音频时长或大小超过上限",
+            false,
+        ),
+        (
+            CapabilityError::InvalidData {
+                reason: "stale_audio_ref".into(),
+                detail: "audio reference expired".into(),
+            },
+            "stale_audio_ref",
+            "音频文件已变化或不可用，请重试",
+            true,
+        ),
+        (
+            CapabilityError::InvalidState {
+                detail: "stt not configured".into(),
+            },
+            "stt_not_configured",
+            "语音输入未配置本地模型",
+            false,
+        ),
+        (
+            CapabilityError::Backend {
+                category: "stt_backend_unavailable".into(),
+                message: "local STT engine not running".into(),
+                detail: None,
+                retryable: true,
+            },
+            "stt_backend_unavailable",
+            "语音识别引擎未就绪，请稍后重试",
+            true,
+        ),
+        (
+            CapabilityError::Conflict {
+                detail: "stt engine busy".into(),
+            },
+            "stt_busy",
+            "语音识别引擎忙，请稍后重试",
+            true,
+        ),
+    ];
+    for (error, code, message, retryable) in cases {
+        let harness = Harness::with_capabilities(vec![Arc::new(RefusingCapability {
+            id: "transcribe_audio",
+            error,
+        })])
+        .await;
+        harness.content.save_files("f1", &[&wav]).await;
+        let resolved = resolve_entry(&harness.content, ClipboardEntryKind::File, "f1")
+            .await
+            .unwrap();
+        let projected = harness
+            .run("audio.transcribe", &resolved, &STT_ON, None)
+            .await
+            .err()
+            .expect("转写失败应报错");
+        assert_eq!(projected.code, code);
+        assert_eq!(projected.retryable, retryable);
+        assert_eq!(projected.detail.unwrap()["category"], code);
+        assert!(
+            projected.message.contains(message),
+            "{} 应包含 {message:?}",
+            projected.message
+        );
+        assert_eq!(harness.local_refs(), 0);
+    }
+
+    // 没列到的分类保持通用投影：结构化字段原样保留。
+    let novel = CapabilityError::InvalidData {
+        reason: "something_new".into(),
+        detail: "raw detail".into(),
+    };
+    let generic: CommandError = novel.clone().into();
+    let harness = Harness::with_capabilities(vec![Arc::new(RefusingCapability {
+        id: "transcribe_audio",
+        error: novel,
+    })])
+    .await;
+    harness.content.save_files("f1", &[&wav]).await;
+    let resolved = resolve_entry(&harness.content, ClipboardEntryKind::File, "f1")
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .run("audio.transcribe", &resolved, &STT_ON, None)
+            .await
+            .err()
+            .unwrap(),
+        generic
+    );
 }

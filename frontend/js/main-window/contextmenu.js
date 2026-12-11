@@ -34,7 +34,7 @@ import {retrigger} from "./search.js";
 import * as ghost from "./ghost.js";
 import {getLang, t} from "../i18n/index.js";
 import {showActionError} from "./action-error.js";
-import {show as showFeedback} from "./transient-feedback.js";
+import {show as showFeedback, dismiss as dismissFeedback} from "./transient-feedback.js";
 import {normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
 import {parse as parseColor} from "../shared/color.js";
@@ -333,13 +333,16 @@ function showItemsPopup(items) {
     showPopupWindow(estimatedWidth, estimatedHeight, items);
 }
 
-// ── 内容动作目录（0.31.0 图片；0.31.1 文本与文件）：目录组异步插入菜单顶部 ──
+// ── 内容动作目录（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频）：目录组异步插入菜单顶部 ──
 
 /** 打开类目录行目标摘要的截断长度（与 SuggestionBar OPEN_TARGET_PREVIEW_MAX 对齐）。 */
 const TARGET_PREVIEW = 40;
-/** 识别 / 翻译出的文本在轻提示里的单行预览长度。 */
+/** 识别 / 翻译 / 转写出的文本在轻提示里的单行预览长度。 */
 const CONTENT_PREVIEW = 60;
-/** 目录协议已支持的条目类型；未来新类型（如 audio）等后端目录接入后再放开。 */
+/**
+ * 目录协议已支持的条目类型。音频在剪贴板里是文件条目（0.31 不采集剪贴板音频），
+ * 已随后端目录接入；未来新增的条目类型等后端目录接入后再放开。
+ */
 const CATALOG_KINDS = new Set(["text", "file", "image"]);
 
 /**
@@ -353,6 +356,14 @@ const SHORTCUTS = {
     "text.copy": {clipboard: "Ctrl+C"},
     "file.copy": {clipboard: "Ctrl+C"},
     "image.save_to_clipboard": {image: "Ctrl+C"},
+};
+
+/**
+ * 执行时间不可忽略的动作：点击后先给持续提示（引擎启动 + 识别要等一会儿），
+ * 由结果反馈接替。毫秒级的本地动作不列——闪烁比空白更差。
+ */
+const PENDING_LABELS = {
+    "audio.transcribe": () => t("content.transcribing"),
 };
 
 /**
@@ -406,9 +417,9 @@ async function updateDerivedActions(session) {
 }
 
 /**
- * 内容动作组：目录行 → 主窗菜单项（图片、文本、文件共用）。主窗菜单保持纯文本
- * 不带图标；标注的快捷键与键盘实际行为一致（菜单即契约）；打开类动作行附作用
- * 对象摘要（将要打开的链接 / 路径）。
+ * 内容动作组：目录行 → 主窗菜单项（图片、文本、文件共用，音频以文件条目出现）。
+ * 主窗菜单保持纯文本不带图标；标注的快捷键与键盘实际行为一致（菜单即契约）；
+ * 打开类动作行附作用对象摘要（将要打开的链接 / 路径）。
  * 执行与结果承接走 shared/content-menu.js，这里只提供主窗的承接方式。
  */
 function contentMenuItems(actions, session) {
@@ -430,28 +441,38 @@ function contentMenuItems(actions, session) {
                 if (id === "text.copy") {
                     recordClipboardHit(ref.id).catch((e) => console.warn("record_clipboard_hit failed:", e));
                 }
+                // 转写要等引擎与识别：先给持续提示，由结果反馈接替。
+                const pending = PENDING_LABELS[id];
+                if (pending) showFeedback(pending(), {durationMs: 0});
                 runContentActionOn(clipboardContent(ref), id, {
                     // 结果在别的窗口或桌面：主窗让位；执行期间选择已变则不隐藏后来的内容。
-                    handoff: () => { if (isDerivedSessionCurrent(session, false)) hideWindow(); },
+                    // 没有结果提示来接替时，持续提示在这里收场。
+                    handoff: () => {
+                        if (pending) dismissFeedback();
+                        if (isDerivedSessionCurrent(session, false)) hideWindow();
+                    },
                     done: message => {
                         if (message) showFeedback(message, {type: "success"});
+                        else if (pending) dismissFeedback();
                         // 这两个动作会把内容顶到列表最前；其余动作不改列表。
                         if (inClipboard && (id === "image.save_to_clipboard" || id === "file.copy_paths")) {
                             clipboardMode.reloadList({force: true});
                         }
                     },
+                    // 文本结果与错误提示自己接替持续提示。
                     text: result => recognizedFeedback(result, inClipboard),
                     failed: (error, fallback) => {
                         if (fallback) showFeedback(fallback, {type: "error"});
                         else showActionError(id, error);
                     },
+                    cancelled: () => { if (pending) dismissFeedback(); },
                 });
             },
         }];
     });
 }
 
-/** 识别 / 翻译出的文本已进剪贴板：带单行预览的成功提示，附“编辑”入口（带来源打开编辑器）。 */
+/** 识别 / 翻译 / 转写出的文本已进剪贴板：带单行预览的成功提示，附“编辑”入口（带来源打开编辑器）。 */
 function recognizedFeedback({message, text, hint, editSource, copied}, inClipboard) {
     if (!copied) return showFeedback(message, {type: "info"});
     // 产出的文本作为新条目进入历史，刷新列表让它可见。

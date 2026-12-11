@@ -1850,6 +1850,7 @@ export const zh = {
     "content.failed": "操作加载失败",
     "content.no_text": "没有识别到文字",
     "content.copy_failed": "写入剪贴板失败",
+    "content.transcribing": "正在转写…",
     "menu.content_target": "{action} “{text}”",
     "clipboard.merged_title": "合并编辑选中的内容",
     "clipboard.hint_mixed": "已选 {count} 项（文本 {text}、图片 {image}） · 右键操作 · Esc 取消选择",

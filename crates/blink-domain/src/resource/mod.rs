@@ -47,7 +47,9 @@ pub use error::{ResourceError, ResourceErrorKind};
 // 协议完整表面——bin crate 对暂无生产消费方的 pub 项告警，此处显式豁免
 //（LegQuota/Config/Stats 等由测试与后续消费方使用）。
 #[allow(unused_imports)]
-pub use store::{DefaultResourceStore, LegQuota, ResourceStoreConfig, ResourceStoreStats};
+pub use store::{
+    DefaultResourceStore, LegQuota, ResourceStoreConfig, ResourceStoreStats, precheck_local_file,
+};
 #[allow(unused_imports)]
 pub use types::{
     BACKING_KIND_LOCAL_FILE, BACKING_KIND_MEMORY, BACKING_KIND_REMOTE, FrozenLocalFile,

@@ -1,5 +1,5 @@
-//! 内容动作应用层（0.31.0；0.31.1 并入文本与文件）：句柄 → 能力输入的
-//! 解析器，以及 `content_actions` / `run_content_action` 两个命令。
+//! 内容动作应用层（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频）：句柄 →
+//! 能力输入的解析器，以及 `content_actions` / `run_content_action` 两个命令。
 //!
 //! 分工（phase 0.31 §3.3）：目录（domain，纯数据）说明“做什么、绑什么参数”，
 //! 本层只把句柄解析成能力输入——按动作签发只授予所需 `ResourceUse` 的
@@ -34,7 +34,7 @@ use crate::domain::capability::CapabilityRegistry;
 use crate::domain::chord::ChordRegistry;
 use crate::infra::data::DbPools;
 
-use execute::{ContentEditorLauncher, Evaluator, Executor};
+use execute::{ContentEditorLauncher, Evaluator, Executor, SttPrimer};
 use resolve::{ContentStore, resolve};
 
 tokio::task_local! {
@@ -79,6 +79,7 @@ impl ContentStore for AppStore<'_> {
 /// 前置条件快照——每次右键现取，设置页保存后下一次右键即生效，目录不缓存。
 async fn precondition_snapshot(app: &AppHandle) -> PreconditionSnapshot {
     let pool = &app.state::<DbPools>().config;
+    let stt = crate::app::stt_config::get_stt_config();
     PreconditionSnapshot {
         disabled_builtin_actions: app
             .try_state::<Arc<crate::domain::search::SearchService>>()
@@ -86,7 +87,10 @@ async fn precondition_snapshot(app: &AppHandle) -> PreconditionSnapshot {
             .unwrap_or_default(),
         disabled_chord_actions: crate::app::config::get_disabled_chord_actions(pool).await,
         ai_enabled: crate::app::ai_config::get_ai_config().enabled,
-        stt_enabled: crate::app::stt_config::get_stt_config().enabled,
+        stt_enabled: stt.enabled,
+        // 文件转写只走本地引擎：云端文件转写尚未实现，未选模型也无从启动。
+        local_stt_selected: stt.mode == crate::app::stt_config::SttMode::Local
+            && stt.local_stt_selection.is_some(),
     }
 }
 
@@ -175,6 +179,8 @@ pub async fn run_content_action(
         editor: app
             .try_state::<Arc<EditorSessionService>>()
             .map(|service| service.inner().as_ref() as &dyn ContentEditorLauncher),
+        // 音频的引擎就绪经 EngineManager，GUI 运行时始终可发起（未就绪由它如实报错）。
+        stt: Some(app as &dyn SttPrimer),
     };
     let (snapshot, language) = tokio::join!(precondition_snapshot(app), ui_language(app));
     // 窗口标签只在本次执行的作用域内可见（另存为对话框取父窗口用）。

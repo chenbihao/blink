@@ -16,18 +16,27 @@
 //! **0.23.12 revoke_group 真实调用方**：每次成功 pick 分配新撤销组并撤销
 //! 上一次 pick 组的未消费 ref——「一次选择 = 一个调试会话」，防止累积占用
 //! 配额（旧机制只能等 TTL 过期）。
+//!
+//! **0.31.2 可信入口的复用面**：对话窗音频附件与内容动作集的“发送到 AI 聊天”
+//! 经 [`sign_chat_audio_attachment`] 签发；引擎就绪（[`ensure_stt_engine`] /
+//! [`spawn_stt_engine_prewarm`]）由发起转写的可信入口负责，内容动作集的“转写”
+//! 执行前等到就绪。
 
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::app::stt_config::{LocalSttSelection, SttConfig, SttMode};
 use crate::domain::capability::{
     CapabilityRegistry, InvocationOrigin, InvokeContext, RuntimeCapabilities,
 };
 use crate::domain::event_names::EventNames;
+use crate::domain::local_engine::LocalEngineError;
 use crate::domain::resource::{
-    DefaultResourceStore, ResourceGrantSpec, ResourceRef, ResourceUse, ResourceUseSet, ReusePolicy,
+    DefaultResourceStore, ResourceError, ResourceGrantSpec, ResourceRef, ResourceUse,
+    ResourceUseSet, ReusePolicy,
 };
 
 /// 设置页音频 pick 的会话状态——记录上一次 pick 的撤销组，
@@ -165,7 +174,8 @@ fn safe_audio_display_name(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod vad_debug_picker_tests {
-    use super::safe_audio_display_name;
+    use super::{safe_audio_display_name, stt_ensure_target};
+    use crate::app::stt_config::{LocalSttSelection, SttConfig, SttMode};
 
     #[test]
     fn display_name_contains_only_safe_basename() {
@@ -173,6 +183,26 @@ mod vad_debug_picker_tests {
         assert_eq!(safe_audio_display_name(path), "测试录音.wav");
         let noisy = std::path::Path::new("private/audio/name\n.wav");
         assert_eq!(safe_audio_display_name(noisy), "name.wav");
+    }
+
+    /// 文件转写只走本地引擎：未启用、云端模式或未选模型时没有就绪目标，
+    /// 预热与“转写”前的引擎就绪都据此直接跳过。
+    #[test]
+    fn ensure_target_requires_enabled_local_selection() {
+        let mut config = SttConfig::default();
+        assert!(
+            stt_ensure_target(&config).is_none(),
+            "默认未启用，且云端模式没有文件转写"
+        );
+        config.enabled = true;
+        assert!(stt_ensure_target(&config).is_none(), "云端模式没有文件转写");
+        config.mode = SttMode::Local;
+        assert!(stt_ensure_target(&config).is_none(), "未选择本地模型");
+        config.local_stt_selection = Some(LocalSttSelection::new("funasr", "sensevoice-small"));
+        assert_eq!(
+            stt_ensure_target(&config).map(|selection| selection.model_id.as_str()),
+            Some("sensevoice-small")
+        );
     }
 }
 
@@ -297,13 +327,40 @@ pub async fn clone_audio_ref_for_vad_debug(
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAudioAttachment {
-    audio_ref: String,
-    display_name: String,
+    pub(crate) audio_ref: String,
+    pub(crate) display_name: String,
 }
 
 /// chat 附件 grant TTL：一轮对话常超过 LocalFile 默认 5 分钟，
 /// Reusable + 会话结束 revoke 场景放宽到 30 分钟（0.23 §8.2 实现期补充定案）。
 const CHAT_ATTACHMENT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 签发对话窗音频附件引用（可信入口通用路径）：对话窗的音频选择器与内容动作集的
+/// “发送到 AI 聊天”共用——`use={TranscribeAudio}`、**Reusable**（转写失败重试不烧
+/// ref）、带 TTL 与展示名。`owner` 区分会话附件（`chat_attach:<id>`）与跨窗口草稿
+/// （`chat_prefill`，由对话窗采纳时转移归属）。
+///
+/// 路径须来自可信入口（native picker、主窗右键的条目）；常规文件、大小与身份由
+/// store 校验。
+pub(crate) fn sign_chat_audio_attachment(
+    store: &Arc<DefaultResourceStore>,
+    path: &Path,
+    owner: &str,
+) -> Result<ChatAudioAttachment, ResourceError> {
+    let display_name = safe_audio_display_name(path);
+    let spec = ResourceGrantSpec::new(
+        ResourceUseSet::single(ResourceUse::TranscribeAudio),
+        ReusePolicy::Reusable,
+        owner,
+    )
+    .with_ttl(CHAT_ATTACHMENT_TTL)
+    .with_label(display_name.clone());
+    let audio_ref = store.issue_local_file(path, spec)?;
+    Ok(ChatAudioAttachment {
+        audio_ref: audio_ref.as_str().to_string(),
+        display_name,
+    })
+}
 
 /// `pick_chat_audio_attachment` — 对话窗口附加本地 WAV 附件。
 ///
@@ -362,24 +419,12 @@ pub async fn pick_chat_audio_attachment(
     };
 
     let owner = format!("chat_attach:{conversation_id}");
-    let display_name = safe_audio_display_name(&path);
-    let spec = ResourceGrantSpec::new(
-        ResourceUseSet::single(ResourceUse::TranscribeAudio),
-        ReusePolicy::Reusable,
-        owner,
-    )
-    .with_ttl(CHAT_ATTACHMENT_TTL)
-    .with_label(display_name.clone());
-
-    match store.issue_local_file(&path, spec) {
-        Ok(audio_ref) => {
+    match sign_chat_audio_attachment(&store, &path, &owner) {
+        Ok(attachment) => {
             tracing::debug!("pick_chat_audio_attachment: audio_ref issued");
             // 附件签发时后台预热引擎（best-effort，不阻塞附件）
             spawn_stt_engine_prewarm(&app);
-            Ok(Some(ChatAudioAttachment {
-                audio_ref: audio_ref.as_str().to_string(),
-                display_name,
-            }))
+            Ok(Some(attachment))
         }
         Err(e) => {
             tracing::warn!(error = %e, "pick_chat_audio_attachment: 无法签发 audio_ref");
@@ -424,77 +469,109 @@ pub async fn revoke_chat_audio_attachments(
     Ok(revoked)
 }
 
-/// 后台预热本地 STT 引擎（best-effort，0.23 §8.2 决策 11）。
+/// 本地 STT 引擎的就绪目标（纯判定）：STT 已启用、本地模式且已选择模型时给出
+/// 所选模型；其余情况文件转写无从执行（云端文件转写尚未实现），不启动。
+fn stt_ensure_target(config: &SttConfig) -> Option<&LocalSttSelection> {
+    if !config.enabled || config.mode != SttMode::Local {
+        return None;
+    }
+    config.local_stt_selection.as_ref()
+}
+
+/// 引擎就绪失败的原因（结构化；日志与 IPC 投影都按它分类）。
+#[derive(Debug)]
+pub(crate) enum SttEnsureError {
+    /// STT 未启用、非本地模式或未选择模型。
+    NotConfigured,
+    /// 所选模型的 `engine_id` 不是合法引擎 id。
+    InvalidEngine(String),
+    /// 引擎管理服务未注册。
+    ManagerUnavailable,
+    /// 所选模型未安装（不自动下载）。
+    ModelNotInstalled(String),
+    /// 查询引擎运行状态失败。
+    Status(LocalEngineError),
+    /// 启动失败（环境未就绪、健康检查超时等，`action_hint` 带可行动说明）。
+    Start(LocalEngineError),
+}
+
+/// 确保本地 STT 引擎已运行——可信入口的 ensure 责任（0.23 §8.2 决策 11）。
 ///
-/// ensure 责任在可信入口（picker 签发时），capability 保持纯粹——
-/// `transcribe_audio` 服务侧维持「不启动、不安装、不切换」。
-/// 未启用/云端模式/未选择模型/未安装 → 静默跳过；启动失败只记 warn，
-/// 不阻塞附件（转写时返回结构化 `SttBackendUnavailable`）。
-fn spawn_stt_engine_prewarm(app: &tauri::AppHandle) {
+/// `transcribe_audio` 服务侧维持「不启动、不安装、不切换」，启动由发起转写的
+/// 可信入口负责：设置页选文件与对话窗音频附件走 [`spawn_stt_engine_prewarm`]
+/// （后台、不等待），内容动作集的“转写”在这里等到就绪。
+///
+/// 已在运行返回 `Ok(false)`；否则在所选模型已安装的前提下启动，
+/// `EngineManager::start` 通过 ready 握手才返回 `Ok(true)`。未启用 / 非本地
+/// 模式 / 未选模型 / 未安装一律不启动，也不自动下载。
+pub(crate) async fn ensure_stt_engine(
+    app: &tauri::AppHandle,
+) -> Result<bool, SttEnsureError> {
     use crate::domain::local_engine::ModelInstallState;
 
+    let config = crate::app::stt_config::get_stt_config();
+    let selection =
+        stt_ensure_target(&config).ok_or(SttEnsureError::NotConfigured)?;
+    let engine_id = crate::infra::local_engine::runtime::EngineId::new(&selection.engine_id)
+        .map_err(|_| SttEnsureError::InvalidEngine(selection.engine_id.clone()))?;
+    let manager = app
+        .try_state::<Arc<crate::app::local_engine::EngineManager>>()
+        .map(|manager| manager.inner().clone())
+        .ok_or(SttEnsureError::ManagerUnavailable)?;
+
+    // 已在运行 → 无需启动
+    match manager.get_connection(&engine_id).await {
+        Ok(Some(_)) => return Ok(false),
+        Ok(None) => {}
+        Err(error) => return Err(SttEnsureError::Status(error)),
+    }
+
+    let installed = manager
+        .list_models(&engine_id)
+        .await
+        .into_iter()
+        .any(|model| {
+            model.model_id == selection.model_id
+                && model.install_state == ModelInstallState::Installed
+        });
+    if !installed {
+        return Err(SttEnsureError::ModelNotInstalled(
+            selection.model_id.clone(),
+        ));
+    }
+
+    let mut adapter_config = crate::app::local_engine::config_source::funasr_adapter_config();
+    adapter_config.engine_config["funasr_model"] =
+        serde_json::Value::String(selection.model_id.clone());
+    tracing::info!(
+        model_id = %selection.model_id,
+        "stt ensure: 本地 STT 引擎未运行，启动中"
+    );
+    manager
+        .start(&engine_id, adapter_config)
+        .await
+        .map_err(SttEnsureError::Start)?;
+    Ok(true)
+}
+
+/// 后台预热本地 STT 引擎（best-effort，0.23 §8.2 决策 11）。
+///
+/// 附件签发、选文件这类“转写稍后才发生”的入口用它：不阻塞当前操作，启动失败
+/// 只记 warn，转写时返回结构化错误。
+pub(crate) fn spawn_stt_engine_prewarm(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let config = crate::domain::config::stt_config::get_stt_config();
-        if !config.enabled {
-            tracing::debug!("stt prewarm: STT 未启用，跳过");
-            return;
-        }
-        if config.mode != crate::domain::config::stt_config::SttMode::Local {
-            tracing::debug!("stt prewarm: 非本地模式，跳过（云端文件转写 Unsupported）");
-            return;
-        }
-        let Some(selection) = config.local_stt_selection.clone() else {
-            tracing::debug!("stt prewarm: 未选择本地 STT 模型，跳过");
-            return;
-        };
-        let Ok(engine_id) =
-            crate::infra::local_engine::runtime::EngineId::new(&selection.engine_id)
-        else {
-            tracing::warn!("stt prewarm: engine_id 无效，跳过");
-            return;
-        };
-
-        let manager = app
-            .state::<std::sync::Arc<crate::app::local_engine::EngineManager>>()
-            .inner()
-            .clone();
-
-        // 已在运行 → 无需预热
-        match manager.get_connection(&engine_id).await {
-            Ok(Some(_)) => {
-                tracing::debug!("stt prewarm: 引擎已运行，跳过");
-                return;
+        match ensure_stt_engine(&app).await {
+            Ok(true) => tracing::info!("stt prewarm: 引擎已预热"),
+            Ok(false) => tracing::debug!("stt prewarm: 引擎已运行，跳过"),
+            Err(SttEnsureError::NotConfigured) => {
+                tracing::debug!("stt prewarm: STT 未启用、非本地模式或未选择模型，跳过")
             }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, "stt prewarm: 查询引擎状态失败，跳过预热");
-                return;
-            }
-        }
-
-        let installed = manager
-            .list_models(&engine_id)
-            .await
-            .into_iter()
-            .any(|model| {
-                model.model_id == selection.model_id
-                    && model.install_state == ModelInstallState::Installed
-            });
-        if !installed {
-            tracing::debug!("stt prewarm: 所选模型未安装，跳过（不自动下载）");
-            return;
-        }
-
-        let mut adapter_config = crate::app::local_engine::config_source::funasr_adapter_config();
-        adapter_config.engine_config["funasr_model"] =
-            serde_json::Value::String(selection.model_id.clone());
-        match manager.start(&engine_id, adapter_config).await {
-            Ok(()) => {
-                tracing::info!(model_id = %selection.model_id, "stt prewarm: 引擎已预热");
+            Err(SttEnsureError::ModelNotInstalled(_)) => {
+                tracing::debug!("stt prewarm: 所选模型未安装，跳过（不自动下载）")
             }
             Err(error) => {
-                tracing::warn!(%error, "stt prewarm: 引擎预热失败（转写时将返回结构化错误）");
+                tracing::warn!(?error, "stt prewarm: 引擎预热失败（转写时将返回结构化错误）")
             }
         }
     });

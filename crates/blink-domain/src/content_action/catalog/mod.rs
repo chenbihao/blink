@@ -3,7 +3,8 @@
 //! 每条动作含稳定 id、中英文标题、Lucide 图标名、分组、适用种类、不适用的
 //! surface、目标（Capability 调用或 Interaction 启动）、绑参函数、前置条件和
 //! 结果策略。它不带执行体：能力调用仍经 `CapabilityRegistry::invoke`（0.21 刚
-//! 删除 Action 双轨，带执行体的目录等于把它请回来）。
+//! 删除 Action 双轨，带执行体的目录等于把它请回来）。已并入图片（0.31.0）、
+//! 文本与文件（0.31.1）、音频（0.31.2）。
 //!
 //! **可用性四道闸**（phase 0.31 §3.6）——不满足即不出现、不置灰；列表过滤与
 //! 执行复核共用 [`availability`]：
@@ -37,7 +38,7 @@ pub enum ContentActionGroup {
     Open,
     /// 识别与转换。
     Transform,
-    /// 去处（钉图、暂存、问 AI）。
+    /// 去处（钉图、暂存、问 AI、发送到 AI 聊天）。
     Destinations,
     /// 输出（复制、保存到剪贴板、另存为）。
     Output,
@@ -88,8 +89,9 @@ pub struct BoundFile {
     pub path: String,
     /// 文件名（附件展示名）。
     pub display: String,
-    /// 已签发的文本附件引用——只有“问 AI”签发，其余动作为 `None`。
-    pub attachment_ref: Option<String>,
+    /// 已按条目声明的用途签发的本地文件引用——文本附件（“问 AI”）、一次性
+    /// 转写引用与音频附件（音频动作集）；无需引用的动作为 `None`。
+    pub file_ref: Option<String>,
 }
 
 impl BoundContent {
@@ -125,6 +127,14 @@ impl BoundContent {
             Self::File(file) => file,
             other => panic!("内容动作绑参形态不符：期待 file，得到 {}", other.shape()),
         }
+    }
+
+    /// 已签发的本地文件引用（条目的 `resource_use` 已保证签发，缺失属目录编写
+    /// 错误）。
+    pub fn file_ref(&self) -> &str {
+        self.file().file_ref.as_deref().unwrap_or_else(|| {
+            panic!("内容动作绑参形态不符：期待已签发的文件引用，得到 {}", self.shape())
+        })
     }
 
     /// 路径列表输入。
@@ -164,6 +174,9 @@ pub enum Precondition {
     Chord(ChordGate),
     AiEnabled,
     SttEnabled,
+    /// 本地 STT 模式且已选择模型——文件转写只走本地引擎，云端文件转写尚未
+    /// 实现（`transcribe_audio` 返回 `Unsupported`）。
+    LocalSttSelected,
     Plugin(&'static str),
 }
 
@@ -175,6 +188,7 @@ pub struct PreconditionSnapshot {
     pub disabled_chord_actions: Vec<String>,
     pub ai_enabled: bool,
     pub stt_enabled: bool,
+    pub local_stt_selected: bool,
 }
 
 // ── 结果策略 ─────────────────────────────────────────────────────────────────
@@ -182,11 +196,14 @@ pub struct PreconditionSnapshot {
 /// 文本结果里正文的取法——按条目声明，不靠猜。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextExtract {
-    /// 能力返回的整段内容即正文（翻译、转写）。
+    /// 能力返回的整段内容即正文（翻译）。
     Plain,
     /// 能力以 JSON 对象承载正文：取 `text`，另有引擎降级提示
     /// `backend_degrade_hint`（`ocr_image`）；不是 JSON 对象时整段即正文。
     OcrJson,
+    /// 能力以单项 `Items` 承载正文：取首项 `data.text`（`transcribe_audio`——
+    /// 同项还带时长、引擎等诊断字段，菜单只要正文）。
+    ItemText,
 }
 
 /// 目录条目声明的结果策略（phase 0.31 §3.8）；提示文案随条目下发。
@@ -246,6 +263,9 @@ const IMAGE_AND_IMAGE_FILE: &[ContentKind] =
 const URL_TEXT: &[ContentKind] = &[ContentKind::Text(TextForm::Url)];
 const PATH_TEXT: &[ContentKind] = &[ContentKind::Text(TextForm::FilePath)];
 const TEXT_FILE: &[ContentKind] = &[ContentKind::File(FileType::Text)];
+/// 音频动作适用：转写链路可解的音频文件。音频只来自文件——剪贴板监听不采
+/// 音频，剪贴板里的音频以文件条目出现。
+const AUDIO_FILE: &[ContentKind] = &[ContentKind::File(FileType::Audio)];
 
 fn image_ref(content: &BoundContent) -> Value {
     json!({ "image_ref": content.image().image_ref })
@@ -296,14 +316,26 @@ fn bind_paths(content: &BoundContent) -> Value {
 
 fn bind_file_ask_ai(content: &BoundContent) -> Value {
     let file = content.file();
-    debug_assert!(file.attachment_ref.is_some(), "问 AI 须先签发文本附件引用");
     json!({
         "prefill": "",
         "attachments": [{
             "kind": "text_file",
-            "ref": file.attachment_ref.clone().unwrap_or_default(),
+            "ref": content.file_ref(),
             "display": file.display,
         }],
+    })
+}
+
+fn bind_audio_transcribe(content: &BoundContent) -> Value {
+    json!({ "audio_ref": content.file_ref() })
+}
+
+fn bind_audio_ask_ai(content: &BoundContent) -> Value {
+    let file = content.file();
+    // 草稿事务：音频以附件带入对话窗，由模型经 transcribe_audio 转写；不自动发送。
+    json!({
+        "prefill": "",
+        "attachments": [{"kind": "audio", "ref": content.file_ref(), "display": file.display}],
     })
 }
 
@@ -466,6 +498,26 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
             extract: TextExtract::Plain,
         },
     },
+    ContentActionDef {
+        id: "audio.transcribe",
+        title: ("转写为文字", "Transcribe to Text"),
+        icon: "audio-lines",
+        group: ContentActionGroup::Transform,
+        kinds: AUDIO_FILE,
+        input: ContentInput::File,
+        resource_use: Some(ResourceUse::TranscribeAudio),
+        // 一次性授权：转写消费后即失效，能力返回再由守卫撤销。
+        keeps_ref: false,
+        shows_target: false,
+        exclude_surfaces: &[],
+        target: ContentTarget::Capability("transcribe_audio"),
+        bind: Some(bind_audio_transcribe),
+        requires: &[Precondition::SttEnabled, Precondition::LocalSttSelected],
+        result: ResultPolicy::Text {
+            message: ("已转写并复制", "Transcription copied"),
+            extract: TextExtract::ItemText,
+        },
+    },
     // ── 去处 ──
     ContentActionDef {
         id: "image.pin",
@@ -579,6 +631,28 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
         requires: &[
             Precondition::Chord(ChordGate::Follows("open_chat")),
             Precondition::AiEnabled,
+        ],
+        result: ResultPolicy::Handoff,
+    },
+    ContentActionDef {
+        id: "audio.ask_ai",
+        title: ("发送到 AI 聊天", "Send to AI Chat"),
+        icon: "sparkles",
+        group: ContentActionGroup::Destinations,
+        kinds: AUDIO_FILE,
+        input: ContentInput::File,
+        resource_use: Some(ResourceUse::TranscribeAudio),
+        // 音频附件引用留给对话窗采纳；转写由模型在对话里经 transcribe_audio 完成。
+        keeps_ref: true,
+        shows_target: false,
+        exclude_surfaces: &[],
+        target: ContentTarget::Capability("open_chat"),
+        bind: Some(bind_audio_ask_ai),
+        requires: &[
+            Precondition::Chord(ChordGate::Follows("open_chat")),
+            Precondition::AiEnabled,
+            Precondition::SttEnabled,
+            Precondition::LocalSttSelected,
         ],
         result: ResultPolicy::Handoff,
     },
@@ -712,6 +786,8 @@ pub enum Unavailable {
     Chord(String),
     AiDisabled,
     SttDisabled,
+    /// 不是本地 STT 模式，或尚未选择本地模型。
+    LocalSttNotSelected,
     Plugin(&'static str),
     /// 内容种类不适用。
     Kind,
@@ -728,6 +804,7 @@ impl Unavailable {
             Self::Chord(_) => "chord_disabled",
             Self::AiDisabled => "ai_disabled",
             Self::SttDisabled => "stt_disabled",
+            Self::LocalSttNotSelected => "local_stt_not_selected",
             Self::Plugin(_) => "plugin_unavailable",
             Self::Kind => "kind_mismatch",
             Self::Surface => "surface_excluded",
@@ -831,6 +908,9 @@ pub fn availability(
             Precondition::SttEnabled if !snapshot.stt_enabled => {
                 return Err(Unavailable::SttDisabled);
             }
+            Precondition::LocalSttSelected if !snapshot.local_stt_selected => {
+                return Err(Unavailable::LocalSttNotSelected);
+            }
             Precondition::Plugin(capability_id) if caps.get(capability_id).is_none() => {
                 return Err(Unavailable::Plugin(capability_id));
             }
@@ -924,13 +1004,26 @@ pub fn project_result(
             message: localized(message, language),
         }),
         ResultPolicy::Text { message, extract } => {
-            let CapabilityResult::Text { content, .. } = result else {
-                return Err(CapabilityError::Internal {
-                    detail: format!("内容动作 {} 返回了非文本结果", action.id),
-                });
+            // 正文按条目声明的取法从结果里取：`Text` 的整段内容，或单项 `Items`
+            // 的首项字段。
+            let content = match (result, extract) {
+                (CapabilityResult::Text { content, .. }, _) => content,
+                (CapabilityResult::Items { items }, TextExtract::ItemText) => items
+                    .first()
+                    .and_then(|item| item.data.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| CapabilityError::Internal {
+                        detail: format!("内容动作 {} 的结果缺少 text 字段", action.id),
+                    })?,
+                _ => {
+                    return Err(CapabilityError::Internal {
+                        detail: format!("内容动作 {} 返回了非文本结果", action.id),
+                    });
+                }
             };
             let (text, hint) = match extract {
-                TextExtract::Plain => (content, None),
+                TextExtract::Plain | TextExtract::ItemText => (content, None),
                 TextExtract::OcrJson => {
                     // 能力以 JSON 对象承载正文时取 `text`；否则整段即正文。
                     let parsed: Option<Value> = serde_json::from_str(&content).ok();

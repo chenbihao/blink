@@ -21,6 +21,7 @@ fn enabled() -> PreconditionSnapshot {
     PreconditionSnapshot {
         ai_enabled: true,
         stt_enabled: true,
+        local_stt_selected: true,
         ..Default::default()
     }
 }
@@ -131,6 +132,28 @@ fn catalog_is_well_formed() {
                 action.id
             );
         }
+        // 文件输入的条目只认这三种引用用途——解析器按用途决定签发路径，声明了
+        // 别的用途会在执行时才失败。
+        if action.input == ContentInput::File {
+            assert!(
+                matches!(
+                    action.resource_use,
+                    None
+                        | Some(ResourceUse::AttachmentText)
+                        | Some(ResourceUse::TranscribeAudio)
+                ),
+                "{} 的文件输入不支持所声明的用途 {:?}",
+                action.id,
+                action.resource_use
+            );
+            // 文本附件签给 chat_prefill 且不在执行后撤销：只能用于留给对话窗的动作，
+            // 否则引用会挂到 TTL 才回收。
+            assert!(
+                action.resource_use != Some(ResourceUse::AttachmentText) || action.keeps_ref,
+                "{} 签发了文本附件却不在执行后撤销",
+                action.id
+            );
+        }
     }
 }
 
@@ -190,8 +213,8 @@ fn text_menu_follows_the_text_form() {
     );
 }
 
-/// 文件按类型继承：静态图片一步到位；动图不提供需要静态解码的动作；音频在
-/// 0.31.2 之前只有文件动作；多文件只提供整体动作。
+/// 文件按类型继承：静态图片一步到位；动图不提供需要静态解码的动作；音频继承
+/// 转写与发送到 AI 聊天；多文件只提供整体动作。
 #[test]
 fn file_kinds_inherit_image_actions_except_animated() {
     let caps = CapabilityRegistry::new();
@@ -220,8 +243,15 @@ fn file_kinds_inherit_image_actions_except_animated() {
     );
     assert_eq!(
         file(FileType::Audio),
-        FILE_BASE,
-        "音频动作集在 0.31.2 接入之前只有文件动作"
+        [
+            "file.open",
+            "file.reveal",
+            "audio.transcribe",
+            "audio.ask_ai",
+            "file.copy_paths",
+            "file.copy",
+        ],
+        "音频文件继承转写与发送到 AI 聊天"
     );
     assert_eq!(
         file(FileType::Text),
@@ -388,6 +418,69 @@ fn ai_switch_gates_every_ask_ai() {
         ids(ContentKind::File(FileType::Text), &caps, &snapshot),
         FILE_BASE
     );
+    // 音频的“发送到 AI 聊天”同受 AI 开关约束，转写不受影响。
+    assert_eq!(
+        ids(ContentKind::File(FileType::Audio), &caps, &snapshot),
+        [
+            "file.open",
+            "file.reveal",
+            "audio.transcribe",
+            "file.copy_paths",
+            "file.copy"
+        ]
+    );
+}
+
+/// 音频动作集受 STT 两道前置约束：总开关关闭，或不在本地模式 / 未选本地模型
+/// （云端文件转写尚未实现），转写与发送到 AI 聊天都不出现。
+#[test]
+fn stt_switches_gate_the_whole_audio_set() {
+    let caps = with_translation();
+    let audio = ContentKind::File(FileType::Audio);
+    let mut snapshot = enabled();
+    snapshot.stt_enabled = false;
+    assert_eq!(ids(audio, &caps, &snapshot), FILE_BASE);
+    assert_eq!(
+        availability(
+            find_action("audio.transcribe").unwrap(),
+            audio,
+            ContentSurface::Main,
+            &snapshot,
+            &caps,
+            &crate::chord::build_default_registry()
+        ),
+        Err(Unavailable::SttDisabled)
+    );
+    snapshot = enabled();
+    snapshot.local_stt_selected = false;
+    assert_eq!(ids(audio, &caps, &snapshot), FILE_BASE);
+    // 两个音频动作都不属于截图族，也不跟随 chord：禁用无关条目不影响。
+    snapshot = enabled();
+    snapshot.disabled_chord_actions = vec!["screenshot".into(), "sticky".into()];
+    assert_eq!(
+        ids(audio, &caps, &snapshot),
+        [
+            "file.open",
+            "file.reveal",
+            "audio.transcribe",
+            "audio.ask_ai",
+            "file.copy_paths",
+            "file.copy"
+        ]
+    );
+    // 用户禁用转写能力（按目标能力 id 判定）只收掉转写。
+    snapshot = enabled();
+    snapshot.disabled_builtin_actions = vec!["transcribe_audio".into()];
+    assert_eq!(
+        ids(audio, &caps, &snapshot),
+        [
+            "file.open",
+            "file.reveal",
+            "audio.ask_ai",
+            "file.copy_paths",
+            "file.copy"
+        ]
+    );
 }
 
 #[test]
@@ -520,6 +613,28 @@ fn recheck_reports_a_stable_reason_for_each_failed_gate() {
         check(ask, ContentKind::Image, ContentSurface::Main, &snapshot),
         "ai_disabled"
     );
+    snapshot.ai_enabled = true;
+    snapshot.stt_enabled = false;
+    assert_eq!(
+        check(
+            find_action("audio.transcribe").unwrap(),
+            ContentKind::File(FileType::Audio),
+            ContentSurface::Main,
+            &snapshot
+        ),
+        "stt_disabled"
+    );
+    snapshot = enabled();
+    snapshot.local_stt_selected = false;
+    assert_eq!(
+        check(
+            find_action("audio.transcribe").unwrap(),
+            ContentKind::File(FileType::Audio),
+            ContentSurface::Main,
+            &snapshot
+        ),
+        "local_stt_not_selected"
+    );
     let enabled = enabled();
     assert_eq!(
         check(
@@ -565,7 +680,7 @@ fn binds_every_action_with_its_declared_input() {
             BoundContent::File(BoundFile {
                 path: r"C:\pics\a.png".into(),
                 display: "a.png".into(),
-                attachment_ref: Some("rref_att".into()),
+                file_ref: Some("rref_att".into()),
             }),
         ),
         (
@@ -594,7 +709,7 @@ fn binds_each_action_to_its_target_arguments() {
     let file = BoundContent::File(BoundFile {
         path: r"C:\pics\a.png".into(),
         display: "a.png".into(),
-        attachment_ref: Some("rref_att".into()),
+        file_ref: Some("rref_att".into()),
     });
     let paths = BoundContent::Paths(vec![r"C:\a.png".into(), r"C:\b.png".into()]);
     let bound = |id, content: &BoundContent| {
@@ -690,6 +805,26 @@ fn binds_each_action_to_its_target_arguments() {
             })
         )
     );
+    // 音频：转写只带一次性引用；发送到 AI 聊天以音频附件带入草稿，不自动发送。
+    let audio = BoundContent::File(BoundFile {
+        path: r"C:\recordings\note.wav".into(),
+        display: "note.wav".into(),
+        file_ref: Some("rref_audio".into()),
+    });
+    assert_eq!(
+        bound("audio.transcribe", &audio),
+        ("transcribe_audio", json!({"audio_ref": "rref_audio"}))
+    );
+    assert_eq!(
+        bound("audio.ask_ai", &audio),
+        (
+            "open_chat",
+            json!({
+                "prefill": "",
+                "attachments": [{"kind": "audio", "ref": "rref_audio", "display": "note.wav"}],
+            })
+        )
+    );
     // 编辑是 Interaction 启动型：没有绑参，正文与来源由执行器直接读绑参输入。
     let edit = find_action("text.edit").unwrap();
     assert_eq!(edit.target, ContentTarget::ContentEditor);
@@ -765,6 +900,11 @@ fn text_and_file_wire_matches_the_fixture_shared_with_the_frontend() {
             "file_text",
             ContentKind::File(FileType::Text),
             Some(r"C:\notes\a.md"),
+        ),
+        (
+            "file_audio",
+            ContentKind::File(FileType::Audio),
+            Some(r"C:\recordings\note.wav"),
         ),
         ("files", ContentKind::Files, Some(r"C:\pics\photo.png")),
     ] {
@@ -960,6 +1100,79 @@ fn outcomes_follow_the_result_policy_and_language() {
             edit_source: editor_source("builtin_translate_translate"),
         }
     );
+}
+
+/// 转写：能力以单项 Items 返回，正文取 `data.text`；诊断字段（时长、引擎）不进提示。
+#[test]
+fn transcription_is_projected_from_the_single_item() {
+    use crate::capability::ItemResult;
+
+    let item = |data: Value| CapabilityResult::Items {
+        items: vec![ItemResult {
+            data,
+            desc: None,
+            actions: Vec::new(),
+        }],
+    };
+    let transcribe = find_action("audio.transcribe").unwrap();
+    assert_eq!(
+        project_result(
+            transcribe,
+            item(json!({
+                "text": "第一句。\n第二句。",
+                "duration_ms": 4200,
+                "engine_id": "funasr",
+                "model_id": "sensevoice-small",
+                "no_speech": false,
+            })),
+            "zh"
+        )
+        .unwrap(),
+        ContentActionOutcome::Text {
+            text: "第一句。\n第二句。".into(),
+            message: "已转写并复制".into(),
+            hint: None,
+            edit_source: editor_source("transcribe_audio"),
+        }
+    );
+    // 未检测到语音：正文为空串，照常投影（由调用面给“没有识别到文字”提示）。
+    assert_eq!(
+        project_result(
+            transcribe,
+            item(json!({ "text": "", "duration_ms": 3000, "no_speech": true })),
+            "en"
+        )
+        .unwrap(),
+        ContentActionOutcome::Text {
+            text: String::new(),
+            message: "Transcription copied".into(),
+            hint: None,
+            edit_source: editor_source("transcribe_audio"),
+        }
+    );
+    // Items 形态不对（空列表、缺 text）或能力返回了别的变体，都是结构化错误，
+    // 不会被当成“没识别到”。
+    for malformed in [
+        CapabilityResult::Items { items: Vec::new() },
+        item(json!({ "duration_ms": 1 })),
+        CapabilityResult::Done {
+            summary: "ok".into(),
+        },
+    ] {
+        assert!(matches!(
+            project_result(transcribe, malformed, "zh"),
+            Err(CapabilityError::Internal { .. })
+        ));
+    }
+    // 声明整段即正文的条目拿到 Items 同样报错——取法不靠猜。
+    assert!(matches!(
+        project_result(
+            find_action("text.translate").unwrap(),
+            CapabilityResult::Items { items: Vec::new() },
+            "zh"
+        ),
+        Err(CapabilityError::Internal { .. })
+    ));
 }
 
 #[test]

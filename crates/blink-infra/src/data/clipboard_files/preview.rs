@@ -1,5 +1,5 @@
 //! 文件条目内容读取服务（0.26.9 §5.10 悬浮预览；0.31.1 内容动作集按句柄取图
-//! 与文件头嗅探）。
+//! 与文件头嗅探；0.31.2 音频引用的签发前检借用同一 I/O 通道）。
 //!
 //! **额度模型**：
 //! - 文件 I/O（打开、属性探测、magic 嗅探、读取）走独立有界通道
@@ -184,6 +184,16 @@ fn read_header(path: &str) -> Result<ImageHeader, FilePreviewError> {
         .read_to_end(&mut bytes)
         .map_err(|_| FilePreviewError::Decode("read failed".into()))?;
     formats::sniff(&bytes)
+}
+
+/// 在文件 I/O 有界通道上执行一次同步检查（0.31.2 音频引用的签发前检：只开文件、
+/// 取属性，不读内容）。与预览、文件头嗅探共享同一通道与等待上限，慢盘或断连的
+/// 网络路径不拖住菜单。通道忙或等待超时返回 `Busy` / `Timeout`，由调用方决定
+/// 如何回退；检查自身的结论放在 `T` 里，不经过 [`FilePreviewError`]。
+pub async fn bounded_file_check<T: Send + 'static>(
+    check: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, FilePreviewError> {
+    file_io(&FILE_IO_WORKERS, IO_WAIT_TIMEOUT, move || Ok(check())).await
 }
 
 /// 按路径读取文件并转存为 PNG（内容动作集的图片继承）：剪贴板文件条目与

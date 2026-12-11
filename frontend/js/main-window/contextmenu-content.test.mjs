@@ -1,5 +1,5 @@
-//! 内容动作集的主窗接入回归（0.31.0 图片；0.31.1 文本与文件）：带条目身份的结果
-//! 右键由后端目录驱动。菜单内容与 Rust 序列化 wire fixture 共用同一份核对；IPC 只传
+//! 内容动作集的主窗接入回归（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频）：带条目身份的
+//! 结果右键由后端目录驱动。菜单内容与 Rust 序列化 wire fixture 共用同一份核对；IPC 只传
 //! 身份不传字节；结果策略（handoff / done / text）与竞态（旧代次点击、迟到结果、
 //! 选择变化）按约定承接。
 import {test} from 'node:test';
@@ -91,6 +91,7 @@ async function setup(options = {}) {
         activateItem: () => calls.push({id: 'activate'}),
         hideWindow: () => calls.push({id: 'hide'}),
         showFeedback: (message, options) => calls.push({id: 'feedback', message, options}),
+        dismissFeedback: () => calls.push({id: 'dismiss'}),
         showActionError: (action, error) => calls.push({id: 'error', action, error}),
         console, Promise, Math, Date, JSON, setTimeout, clearTimeout,
         ...overrides,
@@ -130,6 +131,8 @@ async function setup(options = {}) {
 const plain = value => JSON.parse(JSON.stringify(value));
 const labels = items => items.filter(item => !item.separator).map(item => item.label);
 const runArgs = h => plain(h.ipc.find(call => call.command === 'run_content_action')?.args);
+/** 文本结果“编辑”入口的来源描述符：带来源打开编辑器。 */
+const capabilitySource = capabilityId => ({kind: 'capability_result', capabilityId});
 
 // ── 图片（0.31.0）────────────────────────────────────────────────────────────
 
@@ -550,4 +553,82 @@ test('文本文件的“问 AI”经 run_content_action 带附件引用打开对
     await h.choose('问 AI');
     assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'file.ask_ai'});
     assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+});
+
+// ── 音频（0.31.2）────────────────────────────────────────────────────────────
+// 音频在剪贴板里是文件条目：菜单仍走文件条目的目录会话，只是目录多出转写与发送到 AI 聊天。
+
+const audioCatalog = textFileCatalog.file_audio.zh;
+
+test('音频文件条目的菜单由目录驱动：转写为文字、发送到 AI 聊天各成一组', async () => {
+    const h = await setup({ref: fileRef, actions: audioCatalog});
+    h.open();
+    await h.settle();
+    const menu = h.items();
+    assert.deepEqual(labels(menu), [
+        'menu.content_target:打开:C:\\recordings\\note.wav',
+        'menu.content_target:资源管理器定位:C:\\recordings\\note.wav',
+        '转写为文字', '发送到 AI 聊天', '复制路径', '复制文件', ...PIN_AND_DELETE]);
+    const index = label => menu.findIndex(item => item.label === label);
+    for (const [previous, next] of [['资源管理器定位', '转写为文字'], ['转写为文字', '发送到 AI 聊天'], ['发送到 AI 聊天', '复制路径']]) {
+        assert.ok(menu.slice(index(previous) + 1, index(next)).some(item => item.separator), `${previous} | ${next}`);
+    }
+    assert.ok(menu.every(item => item.icon === undefined), '主窗菜单项不带图标');
+    assert.deepEqual(plain(h.ipc.find(call => call.command === 'content_actions').args),
+        {source: {kind: 'clipboard', entry: fileRef}}, 'IPC 只传文件条目身份');
+});
+
+test('转写为文字：点击先给持续提示，转写文本写入剪贴板后由结果提示接替', async () => {
+    const editSource = capabilitySource('transcribe_audio');
+    const h = await setup({ref: fileRef, actions: audioCatalog,
+        outcome: {kind: 'text', text: '  第一句。\n第二句。  ', message: '已转写并复制', edit_source: editSource}});
+    await h.choose('转写为文字');
+    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'audio.transcribe'});
+    assert.deepEqual(plain(h.ipc.find(call => call.command === 'copy_to_clipboard').args),
+        {text: '  第一句。\n第二句。  '}, '写入的是完整转写文本');
+    const feedback = h.calls.filter(call => call.id === 'feedback');
+    assert.deepEqual(plain(feedback[0]), {id: 'feedback', message: 'content.transcribing', options: {durationMs: 0}},
+        '等待引擎与识别期间持续显示');
+    assert.equal(feedback.at(-1).message, '已转写并复制：第一句。 第二句。');
+    assert.deepEqual(plain(h.calls.find(call => call.id === 'reload').options), {force: true}, '转写文本进入历史后刷新列表');
+    feedback.at(-1).options.actions[0].run();
+    await h.settle();
+    assert.deepEqual(plain(h.calls.find(call => call.id === 'editor').request),
+        {body: '  第一句。\n第二句。  ', source: editSource});
+    assert.ok(!h.calls.some(call => call.id === 'dismiss'), '结果提示直接接替持续提示');
+});
+
+test('转写失败、被取消或没有识别到语音时，持续提示都有收场', async () => {
+    const failed = await setup({ref: fileRef, actions: audioCatalog,
+        failure: {code: 'unsupported_audio_format', message: '不是受支持的 WAV 音频（需为 PCM 或 32 位浮点采样）', retryable: false}});
+    await failed.choose('转写为文字');
+    const error = failed.calls.at(-1);
+    assert.equal(error.id, 'error');
+    assert.equal(error.action, 'audio.transcribe');
+    assert.equal(error.error.message, '不是受支持的 WAV 音频（需为 PCM 或 32 位浮点采样）', '后端已按动作给出能据以行动的说明');
+
+    // 取消没有结果提示来接替：显式收场，不留悬挂的“正在转写…”。
+    const cancelled = await setup({ref: fileRef, actions: audioCatalog,
+        failure: {code: 'cancelled', message: '操作已取消', retryable: false}});
+    await cancelled.choose('转写为文字');
+    assert.deepEqual(cancelled.calls.map(call => call.id), ['feedback', 'dismiss']);
+
+    const silent = await setup({ref: fileRef, actions: audioCatalog,
+        outcome: {kind: 'text', text: ' \n ', message: '已转写并复制', edit_source: capabilitySource('transcribe_audio')}});
+    await silent.choose('转写为文字');
+    assert.ok(!silent.ipc.some(call => call.command === 'copy_to_clipboard'), '没有识别到语音不写剪贴板');
+    assert.deepEqual(plain(silent.calls), [
+        {id: 'feedback', message: 'content.transcribing', options: {durationMs: 0}},
+        {id: 'feedback', message: 'content.no_text', options: {type: 'info'}},
+    ]);
+});
+
+test('音频的“发送到 AI 聊天”经 run_content_action 带音频附件打开对话窗，主窗让位', async () => {
+    const h = await setup({ref: fileRef, actions: audioCatalog});
+    await h.choose('发送到 AI 聊天');
+    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'audio.ask_ai'});
+    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+    assert.deepEqual([...new Set(h.ipc.map(call => call.command))].sort(),
+        ['content_actions', 'run_content_action', 'show_context_menu'],
+        '音频附件引用由后端在执行时签发，前端不再调专用签发命令');
 });

@@ -123,6 +123,24 @@
       {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
     ]
   },
+  "file_audio": {
+    "zh": [
+      {"id": "file.open", "title": "打开", "icon": "external-link", "group": "open", "target": "C:\\recordings\\note.wav"},
+      {"id": "file.reveal", "title": "资源管理器定位", "icon": "folder-search", "group": "open", "target": "C:\\recordings\\note.wav"},
+      {"id": "audio.transcribe", "title": "转写为文字", "icon": "audio-lines", "group": "transform"},
+      {"id": "audio.ask_ai", "title": "发送到 AI 聊天", "icon": "sparkles", "group": "destinations"},
+      {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "复制文件", "icon": "copy", "group": "output"}
+    ],
+    "en": [
+      {"id": "file.open", "title": "Open", "icon": "external-link", "group": "open", "target": "C:\\recordings\\note.wav"},
+      {"id": "file.reveal", "title": "Reveal in Explorer", "icon": "folder-search", "group": "open", "target": "C:\\recordings\\note.wav"},
+      {"id": "audio.transcribe", "title": "Transcribe to Text", "icon": "audio-lines", "group": "transform"},
+      {"id": "audio.ask_ai", "title": "Send to AI Chat", "icon": "sparkles", "group": "destinations"},
+      {"id": "file.copy_paths", "title": "Copy Path", "icon": "list", "group": "output"},
+      {"id": "file.copy", "title": "Copy File", "icon": "copy", "group": "output"}
+    ]
+  },
   "files": {
     "zh": [
       {"id": "file.copy_paths", "title": "复制路径", "icon": "list", "group": "output"},
