@@ -139,6 +139,29 @@ impl ContentSource {
     }
 }
 
+/// 按扩展名判定的文本文件：文档、配置、数据与常见源码。决定单文件条目是否出「问 AI」
+///（文本附件）——签发路径另会校验 UTF-8 与大小，这里只管“像不像文本”，不含可能带
+/// 密钥的 `.env*`。
+const TEXT_EXTENSIONS: &[&str] = &[
+    // 文档与数据
+    "txt", "md", "csv", "log", "json", "toml", "yaml", "yml", "ini", "xml", "svg", "tex", "bib",
+    "ipynb", "lock",
+    // 配置惯例
+    "cfg", "conf", "properties", "gradle", "cmake", "mk", "nix", "editorconfig", "gitignore",
+    "gitattributes",
+    // 源码：Rust / 脚本 / Web / 系统
+    "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "html", "css", "vue",
+    "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "cs", "go", "java", "kt", "kts", "swift", "m", "mm",
+    "rb", "php", "lua", "pl", "r", "scala", "sql",
+    "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1",
+];
+
+/// 没有扩展名但按惯例是纯文本的文件名（小写比较）。
+const TEXT_FILE_NAMES: &[&str] = &[
+    "dockerfile", "makefile", "readme", "license", "changelog", "authors", "notice", "gemfile",
+    "rakefile", "justfile",
+];
+
 /// 按扩展名判定文件类型（大小写不敏感；无扩展名或未知扩展名归 `Other`）。
 ///
 /// 只认内容链路支持的格式：图片预览与转存的 magic 白名单是 PNG / JPEG /
@@ -146,7 +169,11 @@ impl ContentSource {
 /// 归动图（GIF 仅预览，不转静态图入库）。音频同理：文件转写只解 RIFF/WAVE
 /// （PCM / 浮点采样），MP3 等压缩格式按音频判定只会给出必然失败的动作。
 pub fn file_type_of(path: &str) -> FileType {
-    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    let name_lower = name.to_ascii_lowercase();
+    if TEXT_FILE_NAMES.contains(&name_lower.as_str()) {
+        return FileType::Text;
+    }
     let extension = name
         .rsplit_once('.')
         .map(|(_, extension)| extension.to_ascii_lowercase());
@@ -154,10 +181,7 @@ pub fn file_type_of(path: &str) -> FileType {
         Some("png" | "jpg" | "jpeg" | "webp") => FileType::Image,
         Some("gif") => FileType::AnimatedImage,
         Some("wav") => FileType::Audio,
-        Some(
-            "txt" | "md" | "json" | "toml" | "yaml" | "yml" | "csv" | "log" | "ini" | "xml"
-            | "rs" | "py" | "js" | "ts" | "html" | "css",
-        ) => FileType::Text,
+        Some(extension) if TEXT_EXTENSIONS.contains(&extension) => FileType::Text,
         _ => FileType::Other,
     }
 }
@@ -332,6 +356,14 @@ mod tests {
             ("recording.WAV", FileType::Audio),
             ("notes/README.md", FileType::Text),
             ("config.toml", FileType::Text),
+            // 0.31.x 放宽的文本扩展名：常见源码 / 脚本 / 配置。
+            ("server/main.go", FileType::Text),
+            ("install/script.PS1", FileType::Text),
+            ("run.sh", FileType::Text),
+            // 无扩展名但按惯例是纯文本的文件名。
+            ("Dockerfile", FileType::Text),
+            ("deploy/Makefile", FileType::Text),
+            (r"C:\repo\LICENSE", FileType::Text),
             // 内容链路不支持 BMP：按图片判定只会给出必然失败的动作。
             ("scan.bmp", FileType::Other),
             // 转写链路只解 RIFF/WAVE：压缩音频同理，不按音频判定。
@@ -339,6 +371,10 @@ mod tests {
             ("album.flac", FileType::Other),
             ("podcast.m4a", FileType::Other),
             ("app.exe", FileType::Other),
+            // 可能带密钥的文件不按文本判定；图片扩展名不受影响。
+            (".env", FileType::Other),
+            ("project/.env.local", FileType::Other),
+            ("photo.png", FileType::Image),
             ("noextension", FileType::Other),
             (r"C:\dir.dotted\file", FileType::Other),
             ("", FileType::Other),

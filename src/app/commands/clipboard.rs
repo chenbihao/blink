@@ -492,9 +492,13 @@ pub async fn copy_clipboard_image(app: tauri::AppHandle, image_id: String) -> Re
 
     tracing::debug!(id = %image_id, bytes = png_data.len(), "copy_clipboard_image: 开始写入");
 
-    crate::domain::clipboard::write_png_repost_or_new(&pools.cache, png_data)
-        .await
-        .map_err(|e| e.to_string())?;
+    crate::domain::clipboard::write_png_repost_or_new(
+        &pools.cache,
+        png_data,
+        ClipboardWriteSource::PinSave,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     tracing::info!(id = %image_id, "剪贴板图片已写回系统剪贴板");
     Ok(())

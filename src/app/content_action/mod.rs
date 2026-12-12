@@ -69,6 +69,18 @@ impl ContentStore for AppStore<'_> {
         self.0.state::<DbPools>().inner()
     }
 
+    fn local_file_limit(&self) -> u64 {
+        use crate::domain::resource::ResourceStoreConfig;
+        // 音频前检与引用签发取同一份真实配额：store 未就绪时回退默认配置。
+        self.0
+            .try_state::<Arc<TauriDomainEnv>>()
+            .and_then(|env| {
+                env.resource_store()
+                    .map(|store| store.local_single_file_limit())
+            })
+            .unwrap_or_else(|| ResourceStoreConfig::production().local.max_single_bytes)
+    }
+
     async fn panel_png(&self, id: u64, version: u64) -> Result<Vec<u8>, ResolveError> {
         crate::app::quick_panel::panel_image_png(self.0, id, version)
             .await

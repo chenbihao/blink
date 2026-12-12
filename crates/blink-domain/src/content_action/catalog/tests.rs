@@ -1279,6 +1279,19 @@ fn transcription_is_projected_from_the_single_item() {
             Err(CapabilityError::Internal { .. })
         ));
     }
+    // 声明单项 Items 的条目拿到 `Text` 同样报错——能力实现偏离了条目声明，
+    // 不把整段文本当首项正文。
+    assert!(matches!(
+        project_result(
+            transcribe,
+            CapabilityResult::Text {
+                content: "整段文本".into(),
+                desc: None,
+            },
+            "zh"
+        ),
+        Err(CapabilityError::Internal { detail }) if detail.contains("非预期的结果形态")
+    ));
     // 声明整段即正文的条目拿到 Items 同样报错——取法不靠猜。
     assert!(matches!(
         project_result(

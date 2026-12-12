@@ -7,6 +7,20 @@ import {copyToClipboard, getContentActions, runContentAction} from "./api.js";
 import {t} from "../i18n/index.js";
 import {normalizeError} from "./tauri.js";
 
+/** 目录条目 id——真源是后端目录（crates/blink-domain/src/content_action/catalog/mod.rs）。
+ *  前端需要按 id 分派或叠加状态的几项集中在这里，不在各窗口各写一遍字面量；
+ *  与后端是否一致由 content-action-ids.test.mjs 对着 wire fixture 守。 */
+export const CONTENT_ACTION = Object.freeze({
+    ocr: "image.ocr",
+    translate: "image.translate",
+    stageQuickPanel: "image.stage_quick_panel",
+    pinEdit: "pin.edit",
+    textCopy: "text.copy",
+    saveToClipboard: "image.save_to_clipboard",
+    copyPaths: "file.copy_paths",
+    transcribe: "audio.transcribe",
+});
+
 /** 剪贴板历史条目句柄：复用类型化条目引用，只带身份不带字节。 */
 export function clipboardContent(ref) {
     return {kind: "clipboard", entry: ref};
@@ -89,4 +103,17 @@ async function presentText({text, message, hint, edit_source: editSource}, surfa
         return surface.failed(normalizeError(error), t("content.copy_failed"));
     }
     return surface.text({message, text: value, hint, editSource, copied: true});
+}
+
+/** 提示里的一段文本单行：折叠空白，超过 `max` 截断并加省略号。 */
+export function oneLine(text, max) {
+    const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+    return flat.length > max ? flat.slice(0, max) + "…" : flat;
+}
+
+/** 识别 / 翻译 / 转写出的文本已进剪贴板时的提示文案。标点在模板里、随界面语言变化；
+ *  后端只提供 `message` 与可选的引擎 `hint`。 */
+export function recognizedNotice(message, hint, shown) {
+    return hint ? t("content.recognized_hint", {message, hint, text: shown})
+        : t("content.recognized", {message, text: shown});
 }

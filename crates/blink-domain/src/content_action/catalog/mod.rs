@@ -229,6 +229,10 @@ pub enum ResultPolicy {
     Done {
         message: (&'static str, &'static str),
     },
+    /// 完成型结果：提示语取能力的 `Done.summary`，为空时回退到 `fallback`。
+    DoneWithSummary {
+        fallback: (&'static str, &'static str),
+    },
     /// 产出文本：写入剪贴板，并给出带预览与编辑入口的轻提示。
     Text {
         message: (&'static str, &'static str),
@@ -870,8 +874,9 @@ impl Unavailable {
 }
 
 /// 本地内容动作宿主的运行时能力：主进程 + 桌面会话 + GUI surface。
-/// 四道闸里与 `callable_from_local_surface` 同构的 policy 预检用它，而不是
-/// `surface: None`——内容动作只会从带 GUI 的窗口发起。
+/// 四道闸里的 policy 预检用它检查目标能力——来源须对 `LocalSurface` 放行、
+/// 运行时要求须满足，正是注册表 invoke 一个能力前要过的同两项检查；而不是拿
+/// `surface: None` 检查，内容动作只会从带 GUI 的窗口发起。
 fn host_runtime() -> RuntimeRequirement {
     RuntimeRequirement::MAIN_PROCESS
         .union(RuntimeRequirement::GUI_SURFACE)
@@ -1126,10 +1131,30 @@ pub fn project_with(
         ResultPolicy::Done { message } => Ok(ContentActionOutcome::Done {
             message: localized(message, language),
         }),
+        ResultPolicy::DoneWithSummary { fallback } => {
+            let CapabilityResult::Done { summary } = result else {
+                return Err(CapabilityError::Internal {
+                    detail: format!("内容动作 {} 返回了非完成结果", action_id),
+                });
+            };
+            // 能力自己的 summary 就是提示语；空白（含纯空格）视为没写，回退目录文案。
+            let message = if summary.trim().is_empty() {
+                localized(fallback, language)
+            } else {
+                summary
+            };
+            Ok(ContentActionOutcome::Done { message })
+        }
         ResultPolicy::Text { message, extract } => {
             // 正文按条目声明的取法从结果里取：`Text` 的整段内容，或单项 `Items`
-            // 的首项字段。
+            // 的首项字段。声明了单项 `Items` 的条目不收 `Text`——形态不符属能力
+            // 实现偏离声明，按内部错误报出而不是把整段文本当首项正文。
             let content = match (result, extract) {
+                (CapabilityResult::Text { .. }, TextExtract::ItemText) => {
+                    return Err(CapabilityError::Internal {
+                        detail: format!("内容动作 {} 返回了非预期的结果形态", action_id),
+                    });
+                }
                 (CapabilityResult::Text { content, .. }, _) => content,
                 (CapabilityResult::Items { items }, TextExtract::ItemText) => items
                     .first()

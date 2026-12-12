@@ -192,7 +192,6 @@ html, body {
     margin: 4px 6px;
 }
 
-
 /* ── 0.23.12：pin 文字图层（识别文字 / 译文覆盖划词） ──────────
    透明 canvas 覆盖在 #pin-img 上：文字上 pointer 拖选，真空白按下
    不吞事件放行窗口拖动（见 pin-text-layer.js）。几何（left/top/尺寸）

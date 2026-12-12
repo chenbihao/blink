@@ -120,10 +120,17 @@ describe('贴图菜单由内容动作目录驱动', () => {
 
     test('先出本地项与占位行，目录回流前校验菜单仍是同一次打开', () => {
         const show = bodyOf('async function showCtxMenu');
-        assert.match(show, /renderCtxMenu\(mini \? \[\] : undefined, false\)[\s\S]*getContentActions\(pinContent\(myLabel, version\)\)/,
-            'mini 态不取目录；其余先渲染再取目录');
-        assert.match(show, /if \(!isCurrentMenu\(request, session\)\) return;[\s\S]*renderCtxMenu\(actions, failed\)/,
-            '目录迟到时菜单已关 / 被取代 / 换图则丢弃回流');
+        assert.match(show, /renderCtxMenu\(mini \? \[\] : undefined, false\)/,
+            '先渲染本地项（mini 只留管理项，其余带占位行）');
+        assert.match(show, /if \(mini \|\| !isCurrentMenu\(request, session\)\) return;/,
+            'mini 态不取目录；首屏排版后先校验这次打开的票据');
+        // 目录读取、回流校验与原地更新委托给纯模块，真实异步竞态在 ctx-menu-catalog.test.mjs 用
+        // deferred 单测覆盖；这里钉死委托结构与票据来源。
+        assert.match(html, /import \{fillFromCatalog\} from "\.\/js\/pin\/ctx-menu-catalog\.js";/,
+            '目录回流抽成可单测的纯模块');
+        assert.match(show,
+            /await fillFromCatalog\(\{[\s\S]*?current: \(\) => isCurrentMenu\(request, session\)[\s\S]*?getContentActions\(pinContent\(myLabel, version\)\)[\s\S]*?render: renderCtxMenu/,
+            '回流校验用本次打开的票据（已关 / 被取代 / 换图则丢弃），行仍由 renderCtxMenu 原地更新');
         assert.match(bodyOf('function isCurrentMenu'), /request === ctxMenuRequest && session === pinSessionGeneration && isCtxOpen/);
         // 关闭与会话重置都会作废在途的打开。
         assert.match(bodyOf('function hideCtxMenu'), /ctxMenuRequest\+\+/);
@@ -136,13 +143,17 @@ describe('贴图菜单由内容动作目录驱动', () => {
         assert.match(html, /ctxMenu\.addEventListener\('click', \(e\) => \{[\s\S]*?runMenuAction\(button\.dataset\.action\);/,
             '菜单点击按 data-action 分发');
         const dispatch = bodyOf('function runMenuAction');
-        for (const local of ['image.ocr', 'image.translate', 'image.stage_quick_panel']) {
-            assert.match(dispatch, new RegExp(`id === '${local}'`), `${local} 由贴图窗口自己执行`);
+        for (const [id, constant] of [['image.ocr', 'ocr'], ['image.translate', 'translate'],
+            ['image.stage_quick_panel', 'stageQuickPanel']]) {
+            assert.match(dispatch, new RegExp(`id === CONTENT_ACTION\\.${constant}`), `${id} 由贴图窗口自己执行`);
         }
         assert.match(dispatch, /runCatalogAction\(id\)/, '其余目录动作交给内容动作集');
         const catalog = bodyOf('function runCatalogAction');
         assert.match(catalog, /runContentActionOn\(pinContent\(myLabel, version\), id,/, '只传窗口与图片版本，不传图片字节');
-        assert.match(catalog, /if \(id === 'pin.edit'\) exitPinTextLayer\(\)/, '进编辑器前清文字图层');
+        assert.match(catalog, /handoff: \(\) => \{\s*\n\s*if \(id === CONTENT_ACTION\.pinEdit\) exitPinTextLayer\(\)/,
+            '编辑器确实打开后才清文字图层（启动失败时图层保留）');
+        assert.doesNotMatch(catalog, /exitPinTextLayer\(\);\s*\n\s*runContentActionOn/,
+            '不得在目录调用前就清文字图层（编辑器打开失败会白丢图层）');
         // 旧的专用命令封装不再被调用。
         assert.doesNotMatch(html, /pinSaveAs\(|pinSaveClipboard\(|openImageEditorFromPin\(/);
     });
@@ -159,5 +170,32 @@ describe('贴图菜单由内容动作目录驱动', () => {
         // 刚贴出就识别 / 翻译：先等图片就绪再取像素。
         assert.match(bodyOf('async function runPinOcr'), /await whenPinImageReady\(\)/);
         assert.match(bodyOf('async function translatePinImageOverlay'), /await whenPinImageReady\(\)/);
+    });
+
+    test('图片迟迟不就绪 / 加载失败：按「图片未就绪」提示收尾，不让「翻译中」挂死', () => {
+        // 宿主请求在图片就绪前挂超时：到点丢弃请求、收起指示器、提示未就绪
+        const request = bodyOf('window.__blinkTranslatePin = function');
+        assert.match(request, /cancelAutoTranslateTimer\(\);[\s\S]*?autoTranslateTimer = setTimeout\(/, '重复请求先作废旧定时器');
+        assert.match(request, /IMAGE_READY_TIMEOUT_MS/, '未就绪等待有上限');
+        assert.match(request, /autoTranslateRequested = false;[\s\S]*?hideTranslatingIndicator\(\);[\s\S]*?showPinToast\(t\("pin\.toast\.image_not_ready"\)\)/,
+            '超时收尾：清请求 → 收指示器 → 提示未就绪');
+        // 承接执行（maybeAutoTranslate）与作废路径都要收掉定时器
+        assert.match(bodyOf('function maybeAutoTranslate'), /cancelAutoTranslateTimer\(\);\s*\n\s*autoTranslateRequested = false;/);
+        assert.match(bodyOf('function invalidatePinSession'), /autoTranslateRequested = false;\s*\n\s*cancelAutoTranslateTimer\(\);/,
+            '会话作废（重置 / 回收 / 关闭）一并丢请求与定时器');
+        // 图片加载失败：请求在则提示未就绪，同样收定时器
+        const errorSlice = html.slice(html.indexOf("img.addEventListener('error'"), html.indexOf('function whenPinImageReady'));
+        assert.match(errorSlice, /if \(autoTranslateRequested\) \{\s*\n\s*showPinToast\(t\("pin\.toast\.image_not_ready"\)\)/);
+        assert.match(errorSlice, /cancelAutoTranslateTimer\(\);/);
+        // 等待解码的 Promise 超时 / 出错改为拒绝并带 imageNotReady 标记，调用方据此换提示
+        const ready = bodyOf('function whenPinImageReady');
+        assert.match(ready, /error\.imageNotReady = true;/);
+        assert.match(ready, /reject\(error\);/, '等不到解码按未就绪拒绝，不放行去取空白像素');
+        const toPng = bodyOf('function pinImageToPng');
+        assert.match(toPng, /!img\.src \|\| !pinImageReady/, '未解码的图不进 drawImage');
+        assert.match(toPng, /error\.imageNotReady = true;/);
+        // 两个调用方按标记换文案，finally 收指示器 / 忙碌位的语义不变
+        assert.match(bodyOf('async function runPinOcr'), /e\?\.imageNotReady\s*\?\s*t\("pin\.toast\.image_not_ready"\)/);
+        assert.match(bodyOf('async function translatePinImageOverlay'), /e\?\.imageNotReady\s*\?\s*t\("pin\.toast\.image_not_ready"\)/);
     });
 });

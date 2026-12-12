@@ -384,7 +384,13 @@ pub async fn screenshot_save(
 ) -> Result<String, String> {
     let png_data = extract_png_from_request(&request)?;
     let path = header_opt_string(request.headers(), "path");
-    let file_path = save_editor_png(&app, &png_data, path, "截图")?;
+    // 另存为的原生模态对话框阻塞到用户答复为止：挪到 blocking pool，
+    // 不拖住异步工作线程。
+    let dialog_app = app.clone();
+    let file_path =
+        tokio::task::spawn_blocking(move || save_editor_png(&dialog_app, &png_data, path, "截图"))
+            .await
+            .map_err(|e| format!("spawn_blocking join 失败: {e}"))??;
 
     finish_screenshot_session(&app);
     tracing::info!(path = %file_path, "截图已保存到文件");
@@ -709,7 +715,6 @@ fn save_editor_png(
     path: Option<String>,
     default_prefix: &str,
 ) -> Result<String, String> {
-    use std::io::Write;
     let file_path = match path {
         Some(path) => path,
         None => {
@@ -728,8 +733,9 @@ fn save_editor_png(
             }
         }
     };
-    let mut file = std::fs::File::create(&file_path).map_err(|e| format!("创建文件失败: {e}"))?;
-    file.write_all(png_data)
+    // 与 save_image_as 能力同一写入路径：同目录临时文件 + 原子替换，写入中途
+    // 失败不在目标目录留半截文件。
+    blink_infra::utils::fs::atomic_write_bytes(std::path::Path::new(&file_path), png_data)
         .map_err(|e| format!("写入文件失败: {e}"))?;
     Ok(file_path)
 }
@@ -886,17 +892,27 @@ pub fn pin_work_area(app: tauri::AppHandle, label: String) -> Option<serde_json:
 
 /// 0.31.3：以翻译贴图打开——内容动作 `image.translate` 在非贴图面上的宿主实现。
 ///
-/// 先按原尺寸把原图贴到光标所在显示器的工作区中心（与 `pin_image` 能力的兜底
+/// 先按显式选屏策略落到光标所在显示器的工作区中心（与 `pin_image` 能力的兜底
 /// 落点一致），窗口显示“翻译中”；页面就绪后请求贴图窗口在自己的会话里执行翻译
-/// 覆盖（OCR → 翻译 → 嵌图渲染 → 原地替换）。译文由贴图窗口合成，这里只确认
-/// 已贴出。
+/// 覆盖（OCR → 翻译 → 嵌图渲染 → 原地替换）——请求投递失败时关闭刚贴出的窗口，
+/// 不留下永远停在“翻译中”的贴图。译文由贴图窗口合成，这里只确认已贴出。
 pub(crate) fn open_translated_pin(app: &tauri::AppHandle, png: Vec<u8>) -> Result<(), String> {
     let (width, height) = crate::infra::platform::screenshot::parse_png_size(&png)
         .and_then(|(width, height)| {
             Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
         })
         .unwrap_or((400, 300));
-    let (x, y) = crate::infra::platform::window::get_primary_monitor_center(width, height);
+    let (x, y) =
+        match crate::infra::platform::window::resolve_target_monitor(
+            crate::infra::platform::window::TargetMonitorPolicy::CursorFirst,
+            None,
+        ) {
+            Ok(monitor) => monitor.work_area.center_origin(width, height),
+            Err(error) => {
+                tracing::debug!(%error, "翻译贴图: 显示器解析失败，落点回退到光标所在屏中心");
+                crate::infra::platform::window::get_primary_monitor_center(width, height)
+            }
+        };
     let label = crate::infra::platform::window::show_pin_window(
         app,
         crate::infra::platform::window::PinImage::Png(std::sync::Arc::new(png)),
@@ -906,11 +922,18 @@ pub(crate) fn open_translated_pin(app: &tauri::AppHandle, png: Vec<u8>) -> Resul
     )?;
     // 借用预热 spare 时页面已就绪、复位脚本已投递；冷建窗时等页面 Ready 再投递。
     // 请求与复位脚本的先后不影响结果：贴图窗口记下请求，等图片加载完成再执行。
-    crate::infra::platform::window::eval_when_window_ready(
+    // 投递失败时没有任何东西会再清掉“翻译中”指示——关闭刚贴出的窗口再如实报错。
+    if let Err(error) = crate::infra::platform::window::eval_when_window_ready(
         app,
         &label,
         "if (window.__blinkTranslatePin) window.__blinkTranslatePin();".to_string(),
-    )?;
+    ) {
+        tracing::warn!(label = %label, %error, "翻译贴图的翻译请求投递失败，关闭该贴图");
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.close();
+        }
+        return Err(error);
+    }
     tracing::info!(label = %label, "翻译贴图已打开");
     Ok(())
 }

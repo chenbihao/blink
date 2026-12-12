@@ -11,7 +11,7 @@
 //! 菜单保持纯文本不带图标，与主窗菜单一致（面板菜单才带图标）。
 
 import {t} from "../i18n/index.js";
-import {contentMenuRows} from "../shared/content-menu.js";
+import {contentMenuRows, contentFailedLabel, contentLoadingLabel, CONTENT_ACTION} from "../shared/content-menu.js";
 
 /** 本地项的 id：与目录动作 id 同处一个命名空间，点击分发据此区分。 */
 export const PIN_MENU = Object.freeze({
@@ -29,16 +29,16 @@ function catalogRow(action, state) {
     const {id, title} = action;
     // 识别与翻译共用一个进行中指示器：任一进行中两项都不可点。
     const busy = state.recognizing || state.translating;
-    if (id === "image.ocr") {
+    if (id === CONTENT_ACTION.ocr) {
         return item(id, state.sourceLayer ? t("pin.menu.close_ocr") : title, busy);
     }
-    if (id === "image.translate") {
+    if (id === CONTENT_ACTION.translate) {
         const label = state.translating
             ? t("pin.menu.translating")
             : state.translated ? t("pin.menu.restore_original") : title;
         return item(id, label, busy);
     }
-    if (id === "image.stage_quick_panel") {
+    if (id === CONTENT_ACTION.stageQuickPanel) {
         return item(id, title, state.staging || !state.versionKnown);
     }
     return item(id, title);
@@ -84,9 +84,9 @@ export function pinMenuRows({
     if (hasSelection) rows.push(item(PIN_MENU.copySelection, t("pin.menu.copy_selection")));
     rows.push({separator: true});
     if (failed) {
-        rows.push(item(null, t("content.failed"), true));
+        rows.push(item(null, contentFailedLabel(), true));
     } else if (!Array.isArray(actions)) {
-        rows.push(item(null, t("content.loading"), true));
+        rows.push(item(null, contentLoadingLabel(), true));
     } else {
         const state = {sourceLayer, translated, recognizing, translating, staging, versionKnown};
         for (const row of contentMenuRows(actions)) {

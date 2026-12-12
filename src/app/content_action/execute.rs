@@ -21,7 +21,7 @@ use blink_domain::editor::{OpenEditorRequest, SourceDescriptor};
 use blink_domain::plugin::{PluginSettingResolver, resolve_display_target};
 use blink_domain::resource::ResourceUse;
 
-use super::resolve::{self, ContentStore, ResolveError, Resolved};
+use super::resolve::{self, ContentStore, ResolveError, Resolved, shape_error};
 use crate::app::command_error::CommandError;
 use crate::app::commands::SttEnsureError;
 use crate::app::editor::EditorSessionService;
@@ -32,6 +32,8 @@ use crate::domain::capability::{
 };
 use crate::domain::chord::ChordRegistry;
 use crate::domain::event::CapabilityEnv;
+// 转写错误分类的真源在 blink-domain-stt：按分类匹配引用同一份常量，不各抄字面量。
+use crate::domain::stt::transcribe::category as stt_category;
 
 /// 编辑器窗口标题：说明这段正文的出处，与原“编辑”菜单项的标题一致。
 const EDITOR_TITLE: (&str, &str) = ("编辑剪贴板内容", "Edit clipboard content");
@@ -79,6 +81,14 @@ fn report(
             action = action_id,
             outcome = "ok",
             "content action adopted"
+        ),
+        // 用户取消（保存对话框 / 确认框按取消）是预期结果，不按失败告警。
+        Err(error) if error.code == "cancelled" => tracing::info!(
+            origin = "ContentAction",
+            surface = ?surface,
+            action = action_id,
+            outcome = "cancelled",
+            "content action cancelled"
         ),
         Err(error) => tracing::warn!(
             origin = "ContentAction",
@@ -214,8 +224,12 @@ impl Evaluator<'_> {
             surface,
             snapshot,
         )?;
-        // 条目只适用于文本：四道闸已过，材料必是文本。
-        self.plugin_applies(action, resolved.text(), language).map_err(|unavailable| {
+        // 条目只适用于文本：四道闸已过，材料必是文本；形态不符按参数错误拒绝，
+        // 不 panic。
+        let text = resolved
+            .text()
+            .ok_or_else(|| shape_error("文本", &resolved.material))?;
+        self.plugin_applies(action, text, language).map_err(|unavailable| {
             unavailable_error(&action.id, &action.title(language), unavailable)
         })
     }
@@ -410,28 +424,32 @@ fn transcribe_error(error: CapabilityError) -> CommandError {
     // (分类, 说明, 是否可重试)；前端把未识别的错误码显示为“操作失败：{说明}”。
     let replaced = match &error {
         CapabilityError::InvalidData { reason, .. } => match reason.as_str() {
-            "unsupported_audio_format" | "malformed_audio" => Some((
+            stt_category::UNSUPPORTED_AUDIO_FORMAT | stt_category::MALFORMED_AUDIO => Some((
                 reason.as_str(),
                 "不是受支持的 WAV 音频（需为 PCM 或 32 位浮点采样）",
                 false,
             )),
-            "audio_budget_exceeded" => Some((reason.as_str(), "音频时长或大小超过上限", false)),
-            "stale_audio_ref" | "invalid_audio_ref" => {
+            stt_category::AUDIO_BUDGET_EXCEEDED => {
+                Some((reason.as_str(), "音频时长或大小超过上限", false))
+            }
+            stt_category::STALE_AUDIO_REF | stt_category::INVALID_AUDIO_REF => {
                 Some((reason.as_str(), "音频文件已变化或不可用，请重试", true))
             }
             _ => None,
         },
         // 服务侧的 InvalidState 只有一种：STT 未配置。
         CapabilityError::InvalidState { .. } => {
-            Some(("stt_not_configured", "语音输入未配置本地模型", false))
+            Some((stt_category::STT_NOT_CONFIGURED, "语音输入未配置本地模型", false))
         }
         CapabilityError::Backend { category, .. }
-            if category == "stt_backend_unavailable" =>
+            if category == stt_category::STT_BACKEND_UNAVAILABLE =>
         {
             Some((category.as_str(), "语音识别引擎未就绪，请稍后重试", true))
         }
         // 服务侧的 Conflict 只有一种：STT 引擎忙。
-        CapabilityError::Conflict { .. } => Some(("stt_busy", "语音识别引擎忙，请稍后重试", true)),
+        CapabilityError::Conflict { .. } => {
+            Some((stt_category::STT_BUSY, "语音识别引擎忙，请稍后重试", true))
+        }
         _ => None,
     };
     match replaced {
@@ -527,9 +545,16 @@ impl Executor<'_> {
                 );
                 return Err(CapabilityError::Cancelled.into());
             }
+            // 对话框开着的时候插件可能被禁用 / 更新：迟到确认在执行前重新复核，
+            // 变化了就按结构化的“插件不可用”拒绝，而不是让 Registry 报“能力不存在”。
+            self.evaluator
+                .check_plugin(action, resolved, surface, snapshot, language)?;
         }
+        let text = resolved
+            .text()
+            .ok_or_else(|| shape_error("文本", &resolved.material))?;
         let outcome = self
-            .call(&action.capability_id, action.bind(resolved.text()))
+            .call(&action.capability_id, action.bind(text))
             .await
             .and_then(|result| {
                 project_with(
@@ -593,7 +618,13 @@ impl Executor<'_> {
             .clone();
         // 守卫随本函数返回（成功、失败或 `?` 提前返回）一并析构，撤销临时引用。
         let prepared = resolve::prepare(store, &resources, action, resolved).await?;
-        let bind = action.bind.expect("Capability 目标的内容动作必须声明绑参");
+        let Some(bind) = action.bind else {
+            return Err(CommandError::new(
+                "internal_error",
+                "Capability 目标的内容动作必须声明绑参",
+                false,
+            ));
+        };
         let args = bind(&prepared.bound);
         let result = self
             .call(capability_id, args)
@@ -645,7 +676,10 @@ impl Executor<'_> {
             surface.hide_main_window(EDITOR_HIDE_REASON);
         }
         let request = OpenEditorRequest {
-            body: resolved.text().to_string(),
+            body: resolved
+                .text()
+                .ok_or_else(|| shape_error("文本", &resolved.material))?
+                .to_string(),
             title: Some(localized(EDITOR_TITLE, language).to_string()),
             source: SourceDescriptor::ClipboardItem {
                 item_ref: resolved.item_ref().map(str::to_string),
@@ -679,7 +713,10 @@ impl Executor<'_> {
                 Unavailable::Capability,
             ));
         };
-        host.open_pin_editor(resolved.pin()).await?;
+        let pin = resolved
+            .pin()
+            .ok_or_else(|| shape_error("贴图", &resolved.material))?;
+        host.open_pin_editor(pin).await?;
         Ok(ContentActionOutcome::Handoff)
     }
 

@@ -811,8 +811,8 @@ await Promise.all([
         if (["language", "theme", "app.appearance", "window_opacity", "window_acrylic", "config_sync"].includes(payload?.key)) void appearance();
     }),
     attachMenu({
-        state, itemsFor: menuItems, isCurrent: current, onError: showError, idle: settled,
-        allowed: () => !!epoch && !isOpen() && !busy,
+        state, itemsFor: menuItems, isCurrent: current, onError: error => showError(error, "menuFailed"),
+        onClose: sidebar.unlockPreview, idle: settled, allowed: () => !!epoch && !isOpen() && !busy,
     }).then(close => { closeMenu = close; }),
 ]);
 await quickPanelReady();

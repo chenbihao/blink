@@ -131,6 +131,7 @@ const labels = {
     newer: ["此布局需要更新版本的 Blink。", "This layout requires a newer version of Blink."],
     restore: ["恢复备份", "Restore backup"], loadFailed: ["读取面板失败，请重试。", "Could not load the panel. Try again."],
     saveFailed: ["保存布局失败，请重试。", "Could not save the layout. Try again."],
+    menuFailed: ["菜单打开失败", "Couldn't open the menu"],
     stale: ["布局已更新，请重试。", "The layout has changed. Try again."],
     locked: ["布局已锁定。", "The layout is locked."],
     openFailed: ["系统未能打开目标。", "Windows could not open this target."],

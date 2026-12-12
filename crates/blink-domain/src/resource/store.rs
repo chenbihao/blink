@@ -156,6 +156,12 @@ impl DefaultResourceStore {
         self.group_counter.fetch_add(1, Ordering::SeqCst)
     }
 
+    /// 本地文件腿的单项大小上限——列菜单时的音频前检与 `issue_local_file` 必须用
+    /// 同一个数，前检直接问 store，而不是另抄一份默认配置。
+    pub fn local_single_file_limit(&self) -> u64 {
+        self.config.local.max_single_bytes
+    }
+
     /// 生成不可预测 token：OS CSPRNG 128 位 → `rref_` + 32 hex。
     fn generate_token() -> Result<String, ResourceError> {
         let mut buf = [0u8; 16];

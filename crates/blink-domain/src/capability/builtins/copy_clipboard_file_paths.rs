@@ -125,7 +125,10 @@ impl Capability for CopyClipboardFilePaths {
         }
         let count = merged.len();
         let text = merged.join("\n");
-        crate::clipboard::write_text(text, crate::clipboard::ClipboardWriteSource::User)
+        // 来源与 write_clipboard 的文本模式同一规则：本地界面发起记用户复制，其余来源记
+        // Capability 写入——两个写文本的能力不各定各的来源标签。
+        let source = crate::clipboard::ClipboardWriteSource::for_text_origin(ctx.origin);
+        crate::clipboard::write_text(text, source)
             .await
             .map_err(|e| CapabilityError::Permission {
                 detail: e.to_string(),

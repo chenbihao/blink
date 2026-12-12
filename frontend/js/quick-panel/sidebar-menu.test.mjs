@@ -72,7 +72,7 @@ const sidebar = createSidebar({epoch: () => epoch});
 const route = (id, event) => sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem,
     {preview: !!event.target.closest("#image-preview")});
 await attachMenu({state: () => ({epoch, layout: {revision: 1}}), itemsFor: route,
-    isCurrent: value => value === epoch, allowed: () => epoch !== 0});
+    isCurrent: value => value === epoch, allowed: () => epoch !== 0, onClose: sidebar.unlockPreview});
 await sidebar.start(epoch);
 
 const status = panel.byId.get("status");
@@ -174,8 +174,44 @@ test("from inside the preview the same content actions are offered, and no way t
     await choose("识别文字");
     assert.deepEqual(ran(), [{source, actionId: "image.ocr"}], "the action names the image by id and version, never by bytes");
 
-    // The preview's own close button takes the identity off it again.
+    // With the menu done the preview is back to hover closing: it closes by itself.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(previewPane.hidden, true, "the preview closes once the menu is done and the pointer is away");
+    assert.equal(previewPane.dataset.sidebarItem, undefined);
+});
+
+test("a menu dismissed while the pointer is away closes the preview like a hover, and hovering works again", async () => {
+    card().emit("pointerenter");
+    await new Promise(resolve => setTimeout(resolve, 240));
+    await rightClick(frame);
+    previewPane.emit("pointerleave");
+    listeners.get(EVENTS.CONTEXT_MENU_CLOSED)({payload: {menuId: latest.rows[0].menuId}});
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(previewPane.hidden, true, "dismissed, the menu no longer holds the preview on show");
+    assert.equal(previewPane.dataset.sidebarItem, undefined);
+
+    card().emit("pointerenter");
+    await new Promise(resolve => setTimeout(resolve, 240));
+    assert.equal(previewPane.hidden, false, "hovering opens previews again after a menu was dismissed");
+    assert.equal(previewPane.dataset.sidebarItem, "image:7");
+    previewPane.emit("pointerleave");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(previewPane.hidden, true, "the reopened preview closes like a hover too");
+});
+
+test("a preview opened by click keeps its lock after the menu on it ends", async () => {
+    card().emit("click");
+    await new Promise(resolve => setTimeout(resolve, 240));
+    assert.equal(previewPane.hidden, false, "a click locks the preview on show");
+    await rightClick(frame);
+    previewPane.emit("pointerleave");
+    await choose("识别文字");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(previewPane.hidden, false, "a locked preview outlives the menu that was opened on it");
+    assert.equal(previewPane.dataset.sidebarItem, "image:7");
+    // The close button is still the way out of a preview the user opened by click.
     panel.byId.get("preview-image-close").emit("click");
+    assert.equal(previewPane.hidden, true);
     assert.equal(previewPane.dataset.sidebarItem, undefined);
 });
 
@@ -205,6 +241,27 @@ test("a long recognition is cut to one line; a hint is kept; nothing recognized 
     await choose("识别文字");
     assert.ok(!calls.some(call => call.command === "copy_to_clipboard"), "there is nothing to copy");
     assert.deepEqual(notice(), {text: "没有识别到文字", error: false, actions: []});
+});
+
+test("in English the notice takes its punctuation from the interface language", async () => {
+    setLang("en");
+    host.actions = fixture.panel.en;
+    try {
+        host.outcome = {kind: "text", text: "hello", hint: "Windows OCR", message: "Recognized Text and copied",
+            edit_source: {kind: "capability_result", capabilityId: "ocr_image"}};
+        await rightClick(card());
+        await choose("Recognize Text");
+        assert.equal(notice().text, "Recognized Text and copied (Windows OCR): hello");
+
+        host.outcome = {kind: "text", text: "hello", message: "Transcription copied"};
+        await rightClick(card());
+        await choose("Save to Clipboard");
+        assert.equal(notice().text, "Transcription copied: hello");
+    } finally {
+        setLang("zh");
+        host.actions = fixture.panel.zh;
+        host.outcome = {kind: "done", message: "已保存到剪贴板"};
+    }
 });
 
 test("an action whose result is another window hands over and the panel steps aside; a finished one only says so", async () => {

@@ -168,8 +168,8 @@ fn valid_declarations_become_actions_in_declaration_order() {
     assert_eq!(shorten.capability_id, "acme_tools_shorten");
     assert_eq!(
         shorten.result_policy(),
-        ResultPolicy::Done {
-            message: ("已完成", "Done")
+        ResultPolicy::DoneWithSummary {
+            fallback: ("已完成", "Done")
         }
     );
     assert_eq!(
@@ -394,7 +394,8 @@ fn shout_example_declares_a_hostable_content_action() {
     );
 }
 
-/// 结果投影与内置条目同一套：text 结果带出处进轻提示，done 结果只提示。
+/// 结果投影与内置条目同一套：text 结果带出处进轻提示，done 结果以能力的
+/// `summary` 为提示语，为空时回退目录文案；非完成结果按内部错误报出。
 #[test]
 fn plugin_results_project_like_builtin_results() {
     let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
@@ -421,19 +422,112 @@ fn plugin_results_project_like_builtin_results() {
         }
     );
     let shorten = &actions[1];
+    // done 工具自己的 summary 就是提示语，不再被目录文案顶掉。
     assert_eq!(
         project_with(
             shorten.result_policy(),
             &shorten.id,
             &shorten.capability_id,
             CapabilityResult::Done {
-                summary: "ok".into()
+                summary: "已处理 3 行".into()
             },
             "en",
         )
         .unwrap(),
         ContentActionOutcome::Done {
-            message: "Done".into()
+            message: "已处理 3 行".into()
         }
+    );
+    // summary 为空（含纯空白）回退目录文案，按语言取。
+    for (summary, language, expected) in [
+        (String::new(), "zh", "已完成"),
+        ("   ".into(), "en", "Done"),
+    ] {
+        assert_eq!(
+            project_with(
+                shorten.result_policy(),
+                &shorten.id,
+                &shorten.capability_id,
+                CapabilityResult::Done { summary },
+                language,
+            )
+            .unwrap(),
+            ContentActionOutcome::Done {
+                message: expected.into()
+            },
+            "{language}"
+        );
+    }
+    // 非 Done 结果与 done 策略不符：结构化内部错误，不当成成功。
+    assert!(matches!(
+        project_with(
+            shorten.result_policy(),
+            &shorten.id,
+            &shorten.capability_id,
+            CapabilityResult::Text {
+                content: "意外文本".into(),
+                desc: None,
+            },
+            "zh",
+        ),
+        Err(CapabilityError::Internal { .. })
+    ));
+}
+
+/// 嵌套 `required` 从不决定可承接性：顶层参数里只有 `decl.input`（正文）与
+/// `setting_bindings` 绑定的名字会收到值——可选未绑定参数根本不会发送、绑定参数
+/// 整个值来自设置，它们子 schema 里的 `required` 均不适用；真正会漏供值的
+/// “未绑定的顶层必填”已由 `unbound_required` 检查拒绝。
+#[test]
+fn nested_required_inside_optional_or_setting_bound_parameters_does_not_block() {
+    let tools = r#"[
+        {"name": "deploy", "result_type": "done", "projection": {"result_shape": "done"},
+         "parameters": {"type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "opts": {"type": "object",
+                                     "properties": {"mode": {"type": "string"}},
+                                     "required": ["mode"]}
+                        },
+                        "required": ["text"]}},
+        {"name": "sync", "result_type": "done", "projection": {"result_shape": "done"},
+         "parameters": {"type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "opts": {"type": "object",
+                                     "properties": {"mode": {"type": "string"}},
+                                     "required": ["mode"]}
+                        },
+                        "required": ["text", "opts"]},
+         "setting_bindings": {"opts": "sync_opts"}},
+        {"name": "tag", "result_type": "done", "projection": {"result_shape": "done"},
+         "parameters": {"type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "tags": {"type": "array",
+                                     "items": {"type": "object",
+                                               "properties": {"name": {"type": "string"}},
+                                               "required": ["name"]}}
+                        },
+                        "required": ["text"]}}
+    ]"#;
+    let decls = r#"[
+        {"id": "deploy", "title": "Deploy", "icon": "send",
+         "when": "selection_non_empty", "tool": "deploy", "input": "text"},
+        {"id": "sync", "title": "Sync", "icon": "send",
+         "when": "selection_non_empty", "tool": "sync", "input": "text"},
+        {"id": "tag", "title": "Tag", "icon": "send",
+         "when": "selection_non_empty", "tool": "tag", "input": "text"}
+    ]"#;
+    let actions = actions_from_manifest(&manifest(tools, decls));
+    let ids: Vec<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "plugin.acme.tools.deploy",
+            "plugin.acme.tools.sync",
+            "plugin.acme.tools.tag",
+        ],
+        "可选未绑定 / 设置绑定的对象参数与数组 items 里的嵌套必填都不挡承接"
     );
 }

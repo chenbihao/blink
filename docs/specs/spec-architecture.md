@@ -335,14 +335,14 @@ manifest 里 `actions` 数组**顺序即优先级**:
 
 1. `tool` 是本插件声明的 tool，`input` 是该 tool `parameters` 里的字符串属性；
 2. tool 配了 `projection` 且 `result_shape` 为 `text` 或 `done`：能力按 `projection.result_shape` 规范化结果，`result_type` 只是给 AI 的提示；形态留给运行时推断的 tool 结果不可预期，不予承接；
-3. 正文只交给 `input`，其余必填参数须绑定到插件设置（`setting_bindings`）；
+3. 正文只交给 `input`，其余必填参数须绑定到插件设置（`setting_bindings`）；可选参数与已绑定参数内部的嵌套 `required` 不参与判定（可选参数不会发送，绑定参数整项来自设置）；
 4. `id` 形态合法且插件内唯一。
 
-**执行与呈现**：目标能力是 `plugin_tool_id(plugin_id, tool)`，经 Registry 调用，来源 `LocalSurface`。`text` 结果写入剪贴板并给带预览与编辑入口的轻提示，`done` 结果只提示。Registry 的确认策略只被 AI 工具适配层消费，所以目标能力声明了危险或敏感时，由内容动作执行器在发起窗口上弹原生确认框；拒绝即取消，不调用能力。插件被禁用后其能力已撤销，条目随之不出现；执行时在全部已加载条目里查找，报“插件不可用”而非“未知动作”。
+**执行与呈现**：目标能力是 `plugin_tool_id(plugin_id, tool)`，经 Registry 调用，来源 `LocalSurface`。`text` 结果写入剪贴板并给带预览与编辑入口的轻提示，`done` 结果以能力的 `summary` 作提示（空白时回退通用文案）。Registry 的确认策略只被 AI 工具适配层消费，所以目标能力声明了危险或敏感时，由内容动作执行器在发起窗口上弹原生确认框；拒绝即取消，不调用能力，同意后重新复核可用性再调用。插件被禁用后其能力已撤销，条目随之不出现；执行时在全部已加载条目里查找，报“插件不可用”而非“未知动作”。
 
 **依赖方向**：只有 `content_action` 依赖 `plugin`（manifest 与 tool id 映射），插件加载器不反向依赖内容动作——与 `RuleRouter` 经 trait 反转读插件设置是同一原则。
 
-列表型（`items`）结果与图片、文件内容不在承接范围。参考实现见 [`plugins/examples/shout-powershell`](../../plugins/examples/shout-powershell/)；定案与踩坑见 [0.31 §3.14](../phases/0.31-content-actions.md)。
+列表型（`items`）结果与图片、文件内容不在承接范围。参考实现见 [`plugins/examples/shout-powershell`](../../plugins/examples/shout-powershell/)；定案与踩坑见 [0.31 §3.14](../phases/0.31-content-actions.md) 与 §3.15。
 
 ---
 

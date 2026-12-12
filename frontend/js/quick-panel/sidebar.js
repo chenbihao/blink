@@ -7,7 +7,8 @@ import {EVENTS} from "../shared/event-names.js";
 import {getLang} from "../i18n/index.js";
 import {STICKY_COLORS} from "../sticky/palette.js";
 import {
-    contentFailedLabel, contentLoadingLabel, contentMenuRows, panelImageContent, runContentActionOn,
+    contentFailedLabel, contentLoadingLabel, contentMenuRows, oneLine, panelImageContent, recognizedNotice,
+    runContentActionOn,
 } from "../shared/content-menu.js";
 import {button, byId, feedback, narrow as windowIsNarrow} from "./view.js";
 import {chooseSidebarNote, confirmPanelAction, error as dialogError, isOpen} from "./dialogs.js";
@@ -260,13 +261,11 @@ export function createSidebar({epoch}) {
     /** Recognized text is on the clipboard: say so with a one-line preview and a way into the editor. */
     function recognized({message, text, hint, editSource, copied}) {
         if (!copied) return feedback(message);
-        const preview = String(text).replace(/\s+/g, " ").trim();
-        const shown = preview.length > RECOGNIZED_PREVIEW ? preview.slice(0, RECOGNIZED_PREVIEW) + "…" : preview;
         const edit = editSource
             ? [[tr("editRecognized"), () => void openContentEditor({body: text, source: editSource})
                 .catch(error => report(error, "openFailed"))]]
             : [];
-        feedback(`${hint ? `${message}（${hint}）` : message}：${shown}`, edit);
+        feedback(recognizedNotice(message, hint, oneLine(text, RECOGNIZED_PREVIEW)), edit);
     }
 
     /** The catalog's rows for a stashed image, each run as a content action on the panel's behalf. */
@@ -274,7 +273,8 @@ export function createSidebar({epoch}) {
         let actions;
         try {
             actions = await getContentActions(panelImageContent(image));
-        } catch {
+        } catch (error) {
+            console.warn("content actions:", error);
             return [{label: contentFailedLabel(), disabled: true}];
         }
         return contentMenuRows(actions).flatMap(row => {
@@ -423,6 +423,7 @@ export function createSidebar({epoch}) {
     return {
         render,
         menuItems,
+        unlockPreview: () => preview.unlock(),
         measure,
         async start(request, intent) {
             const target = {sidebar_image: "images", sidebar_note: "notes"}[intent?.kind];

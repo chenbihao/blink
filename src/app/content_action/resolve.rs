@@ -14,7 +14,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use blink_domain::clipboard::history::ClipboardEntryKind;
 use blink_domain::content_action::{
@@ -25,18 +24,16 @@ use blink_infra::data::DbPools;
 use blink_infra::data::clipboard_files::{self as clipboard_files, FilePreviewError, ImageHeader};
 
 use crate::app::command_error::CommandError;
+// “问 AI”附件引用的临时 owner 与 TTL 真源在 attachments.rs：内容动作与聊天
+// 附件走同一条签发路径，owner 由对话窗 `adopt_chat_attachments` 转移到会话名下。
+use crate::app::commands::{ATTACHMENT_TTL, PREFILL_OWNER};
 use crate::domain::resource::{
     DefaultResourceStore, ResourceError, ResourceErrorKind, ResourceGrantSpec, ResourceRef,
     ResourceStoreConfig, ResourceUse, ReusePolicy, precheck_local_file,
 };
 
-/// “问 AI”附件引用的临时 owner——与 `attachments.rs` 的预填草稿同一 owner，
-/// 由对话窗 `adopt_chat_attachments` 转移到会话名下。
-const CHAT_PREFILL_OWNER: &str = "chat_prefill";
 /// 其余内容动作引用的 owner（能力返回即撤销，正常情况下不残留）。
 const TRANSIENT_OWNER: &str = "content_action";
-/// 附件引用 TTL：对齐 `attachments.rs`（一轮对话 + 重试窗口）。
-const CHAT_ATTACHMENT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// 句柄解析失败（结构化：前端按 code / reason 区分“内容没了”“内容变了”
 /// “文件读不了”）。
@@ -50,6 +47,11 @@ pub(crate) enum ResolveError {
     Storage(String),
     /// 文件内容读取失败（受限路径、超限、解码失败等）。
     File(FilePreviewError),
+    /// 种类闸已过但来源形态与动作期待不符：目录 / 调用方错误，按参数错误返回。
+    Shape {
+        expected: &'static str,
+        got: &'static str,
+    },
 }
 
 impl ResolveError {
@@ -71,6 +73,11 @@ impl ResolveError {
                 CommandError::new("internal_error", format!("读取内容失败: {detail}"), true)
             }
             Self::File(error) => file_command_error(&error),
+            Self::Shape { expected, got } => CommandError::new(
+                "invalid_args",
+                format!("内容动作与内容形态不符：期待{expected}，得到{got}"),
+                false,
+            ),
         }
     }
 }
@@ -112,14 +119,21 @@ fn file_command_error(error: &FilePreviewError) -> CommandError {
 pub(crate) trait ContentStore: Send + Sync {
     fn pools(&self) -> &DbPools;
 
+    /// 本地文件腿的单项大小上限：音频前检与引用签发必须用同一个数（生产实现直接问
+    /// ResourceStore，不另抄一份默认配置）。
+    fn local_file_limit(&self) -> u64 {
+        ResourceStoreConfig::production().local.max_single_bytes
+    }
+
     /// 嗅探文件头——与文件预览同一套受限路径防御、有界 I/O 通道与 magic 白名单。
     async fn sniff(&self, path: &str) -> HeaderSniff {
         sniff_path(path).await
     }
 
-    /// 音频的签发前检——与音频引用签发同一份校验，经文件预览的有界 I/O 通道。
+    /// 音频的签发前检——与音频引用签发同一份校验、同一个上限，经文件预览的
+    /// 有界 I/O 通道。
     async fn probe_audio(&self, path: &str) -> HeaderSniff {
-        probe_audio_path(path).await
+        probe_audio_path(path, self.local_file_limit()).await
     }
 
     /// 快捷面板右栏图片（会话型来源，按版本复核）。
@@ -145,11 +159,10 @@ pub(super) async fn sniff_path(path: &str) -> HeaderSniff {
 }
 
 /// 音频前检的结论归类：此刻能签发引用即 `Audio`；过不了签发校验（文件已删、
-/// 不是常规文件、超过上限）归 `NotReadable`；I/O 通道忙 / 等待超时是“此刻没
-/// 查到”，归 `Unknown` 由调用方回退扩展名判定，真实性留给执行时的签发重检。
-pub(super) async fn probe_audio_path(path: &str) -> HeaderSniff {
-    // 生产 store 即默认配额：上限与 issue_local_file 取自同一份配置。
-    let max_single_bytes = ResourceStoreConfig::production().local.max_single_bytes;
+/// 不是常规文件、超过 `max_single_bytes` 上限——调用方传入，与引用签发同源）
+/// 归 `NotReadable`；I/O 通道忙 / 等待超时是“此刻没查到”，归 `Unknown` 由
+/// 调用方回退扩展名判定，真实性留给执行时的签发重检。
+pub(super) async fn probe_audio_path(path: &str, max_single_bytes: u64) -> HeaderSniff {
     let path = path.to_string();
     match clipboard_files::bounded_file_check(move || {
         precheck_local_file(Path::new(&path), max_single_bytes).is_ok()
@@ -201,6 +214,34 @@ pub(super) enum Material {
     Paths(Vec<String>),
 }
 
+impl Material {
+    /// 材料形态名：种类闸已过但材料不符时用于结构化报错。
+    pub(super) fn shape(&self) -> &'static str {
+        match self {
+            Self::ClipboardImage { .. } | Self::PanelImage { .. } | Self::PinImage { .. } => {
+                "image"
+            }
+            Self::Text(_) => "text",
+            Self::FilePath { .. } => "file",
+            Self::Paths(_) => "paths",
+        }
+    }
+}
+
+/// 内容动作与解析结果形态不符（种类闸已过、来源形态却不是该动作期待的那一种）。
+/// 属目录 / 调用方错误，按结构化参数错误返回，不 panic——命令里的 panic 会让前端的
+/// 调用永远挂起。
+pub(super) fn shape_error(expected: &str, material: &Material) -> CommandError {
+    CommandError::new(
+        "invalid_args",
+        format!(
+            "内容动作与内容形态不符：期待{expected}，得到{}",
+            material.shape()
+        ),
+        false,
+    )
+}
+
 impl Resolved {
     fn build(
         kind: ContentKind,
@@ -240,33 +281,34 @@ impl Resolved {
         self.item_ref.as_deref()
     }
 
-    /// 条目原文（完整、不 trim）。
-    pub(super) fn text(&self) -> &str {
+    /// 条目原文（完整、不 trim）；材料形态不符为 `None`，调用方按参数错误处理。
+    pub(super) fn text(&self) -> Option<&str> {
         match &self.material {
-            Material::Text(text) => text,
-            other => panic!("解析结果形态不符：期待文本，得到 {other:?}"),
+            Material::Text(text) => Some(text),
+            _ => None,
         }
     }
 
-    fn single_file(&self) -> (&str, &str) {
+    fn single_file(&self) -> Option<(&str, &str)> {
         match &self.material {
-            Material::FilePath { path, display } => (path, display),
-            other => panic!("解析结果形态不符：期待单文件，得到 {other:?}"),
+            Material::FilePath { path, display } => Some((path, display)),
+            _ => None,
         }
     }
 
-    fn paths(&self) -> &[String] {
+    fn paths(&self) -> Option<&[String]> {
         match &self.material {
-            Material::Paths(paths) => paths,
-            other => panic!("解析结果形态不符：期待路径列表，得到 {other:?}"),
+            Material::Paths(paths) => Some(paths),
+            _ => None,
         }
     }
 
-    /// 贴图窗口 label 与图片版本——带贴图来源启动编辑器用。
-    pub(super) fn pin(&self) -> (&str, u64) {
+    /// 贴图窗口 label 与图片版本——带贴图来源启动编辑器用；材料形态不符为
+    /// `None`，调用方按参数错误处理。
+    pub(super) fn pin(&self) -> Option<(&str, u64)> {
         match &self.material {
-            Material::PinImage { label, version } => (label, *version),
-            other => panic!("解析结果形态不符：期待贴图，得到 {other:?}"),
+            Material::PinImage { label, version } => Some((label, *version)),
+            _ => None,
         }
     }
 }
@@ -415,10 +457,12 @@ pub(super) async fn load_image(
                 })?;
             Ok((decoded.png, display.clone()))
         }
-        // 种类与材料形态由解析器保证一致；文本 / 路径不是图片输入。
-        Material::Text(_) | Material::Paths(_) => {
-            unreachable!("解析结果形态不符：期待图片，得到 {material:?}")
-        }
+        // 种类闸已过但材料形态不符属目录 / 调用方错误：按参数错误返回，不 panic
+        // ——命令里的 panic 会让前端的调用永远挂起。
+        Material::Text(_) | Material::Paths(_) => Err(ResolveError::Shape {
+            expected: "图片",
+            got: material.shape(),
+        }),
     }
 }
 
@@ -433,9 +477,13 @@ fn issue_image_ref(
     if png.is_empty() {
         return Err(CommandError::new("invalid_state", "图片数据为空", false));
     }
-    let use_ = action
-        .resource_use
-        .expect("内容动作目录条目必须声明所需用途");
+    let Some(use_) = action.resource_use else {
+        return Err(CommandError::new(
+            "internal_error",
+            "内容动作目录条目必须声明所需用途",
+            false,
+        ));
+    };
     let mut spec = ResourceGrantSpec::new(use_, ReusePolicy::Reusable, TRANSIENT_OWNER);
     if action.keeps_ref {
         // 与聊天图片附件同一上限：发送侧归一化前只拦明显超限。
@@ -443,21 +491,29 @@ fn issue_image_ref(
             return Err(CommandError::new(
                 "image_too_large",
                 format!(
-                    "图片 {:.1} MiB 超过单图 8 MiB 上限",
-                    png.len() as f64 / (1024.0 * 1024.0)
+                    "图片 {:.1} MiB 超过单图 {} MiB 上限",
+                    png.len() as f64 / (1024.0 * 1024.0),
+                    crate::domain::ai::vision::MAX_ENCODED_BYTES_PER_IMAGE / 1024 / 1024
                 ),
                 false,
             ));
         }
-        spec = ResourceGrantSpec::new(use_, ReusePolicy::Reusable, CHAT_PREFILL_OWNER)
-            .with_ttl(CHAT_ATTACHMENT_TTL)
+        spec = ResourceGrantSpec::new(use_, ReusePolicy::Reusable, PREFILL_OWNER)
+            .with_ttl(ATTACHMENT_TTL)
             .with_label(display.to_string());
     }
     let reference = store
         .issue_memory(bytes::Bytes::from(png), "image/png", spec)
         .map_err(|error| {
             tracing::warn!(action = action.id, %error, "内容动作引用签发失败");
-            CommandError::new("image_too_large", "图片过大或为空，无法执行该动作", false)
+            // 只有超预算是用户内容的问题；其余签发失败（如 CSPRNG 不可用）属
+            // 内部错误，不冒充“图片过大”误导用户。
+            match error.kind {
+                ResourceErrorKind::ResourceBudgetExceeded => {
+                    CommandError::new("image_too_large", "图片过大，无法执行该动作", false)
+                }
+                _ => CommandError::new("internal_error", "图片引用签发失败", false),
+            }
         })?;
 
     Ok((
@@ -488,9 +544,19 @@ pub(crate) async fn prepare(
                 revoke_after_run,
             )
         }
-        ContentInput::Text => (BoundContent::Text(resolved.text().to_string()), None),
+        ContentInput::Text => (
+            BoundContent::Text(
+                resolved
+                    .text()
+                    .ok_or_else(|| shape_error("文本", &resolved.material))?
+                    .to_string(),
+            ),
+            None,
+        ),
         ContentInput::File => {
-            let (path, display) = resolved.single_file();
+            let (path, display) = resolved
+                .single_file()
+                .ok_or_else(|| shape_error("单文件", &resolved.material))?;
             // 引用按条目声明的用途签发；无需引用的动作（打开、定位）只带路径。
             let (file_ref, revoke_after_run) = match action.resource_use {
                 None => (None, None),
@@ -519,7 +585,15 @@ pub(crate) async fn prepare(
                 revoke_after_run,
             )
         }
-        ContentInput::Paths => (BoundContent::Paths(resolved.paths().to_vec()), None),
+        ContentInput::Paths => (
+            BoundContent::Paths(
+                resolved
+                    .paths()
+                    .ok_or_else(|| shape_error("路径列表", &resolved.material))?
+                    .to_vec(),
+            ),
+            None,
+        ),
     };
     Ok(PreparedAction {
         bound,
@@ -532,7 +606,7 @@ async fn sign_text_attachment(
     resources: &Arc<DefaultResourceStore>,
     path: &str,
 ) -> Result<String, CommandError> {
-    crate::app::commands::sign_text_file(resources, std::path::Path::new(path), CHAT_PREFILL_OWNER)
+    crate::app::commands::sign_text_file(resources, std::path::Path::new(path), PREFILL_OWNER)
         .await
         .map(|signed| signed.attachment.r#ref)
         .map_err(|reason| CommandError::new("invalid_state", reason, false))
@@ -573,7 +647,7 @@ async fn sign_audio(
             crate::app::commands::sign_chat_audio_attachment(
                 &store,
                 Path::new(&path),
-                CHAT_PREFILL_OWNER,
+                PREFILL_OWNER,
             )
             .map(|signed| signed.audio_ref)
         })

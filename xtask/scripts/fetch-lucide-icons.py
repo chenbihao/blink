@@ -10,6 +10,10 @@ Usage:
 Output:
     frontend/assets/icons/sprite.svg      SVG <symbol> collection, one per icon
     frontend/assets/icons/manifest.json   { version, generatedAt, icons: [names] }
+    resources/icons/manifest.json         same manifest, byte-for-byte second copy —
+                                          blink-domain embeds it via include_str!
+                                          (the frontend copy sits outside the crate
+                                          tree and is not reachable from crates/)
 
 Rationale:
 - Lucide is fetched at *build-time*, embedded into the frontend bundle.
@@ -169,6 +173,10 @@ ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pare
 OUT_DIR = ROOT / "frontend" / "assets" / "icons"
 SPRITE_FILE = OUT_DIR / "sprite.svg"
 MANIFEST_FILE = OUT_DIR / "manifest.json"
+# blink-domain 的 include_str! 只能嵌 crate 树内的文件：同一份 manifest 再写一份到
+# resources/（xtask 生成数据随二进制嵌入的既有惯例，见 model_context_windows.json），
+# 两个副本由本脚本同源写出，不会漂移。
+RESOURCE_MANIFEST_FILE = ROOT / "resources" / "icons" / "manifest.json"
 LICENSE_FILE = OUT_DIR / "LICENSE.lucide.txt"
 
 RAW_URL = "https://raw.githubusercontent.com/lucide-icons/lucide/{ver}/icons/{name}.svg"
@@ -262,12 +270,21 @@ def build_sprite() -> None:
         "generatedAt": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "icons": sorted(fetched),
     }
+    manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
     MANIFEST_FILE.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        manifest_text,
         encoding="utf-8",
         newline="\n",
     )
     print(f"[fetch-lucide-icons] wrote {MANIFEST_FILE.relative_to(ROOT)}")
+
+    RESOURCE_MANIFEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    RESOURCE_MANIFEST_FILE.write_text(
+        manifest_text,
+        encoding="utf-8",
+        newline="\n",
+    )
+    print(f"[fetch-lucide-icons] wrote {RESOURCE_MANIFEST_FILE.relative_to(ROOT)}")
 
     LICENSE_FILE.write_text(LICENSE_TEXT, encoding="utf-8", newline="\n")
     print(f"[fetch-lucide-icons] wrote {LICENSE_FILE.relative_to(ROOT)}")

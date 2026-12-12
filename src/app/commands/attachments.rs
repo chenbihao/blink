@@ -24,10 +24,12 @@ use crate::domain::resource::{
 };
 
 /// 附件 grant TTL：对齐音频附件先例（一轮对话 + 重试窗口，30 分钟）。
-const ATTACHMENT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// 内容动作集的“问 AI”引用同一份常量（chat 路径共用同一份签发口径）。
+pub(crate) const ATTACHMENT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// 跨窗口草稿事务的临时 owner（open_chat 预填 → chat 前端 adopt 转移）。
-const PREFILL_OWNER: &str = "chat_prefill";
+/// 内容动作集的“问 AI”引用同一份常量，由对话窗采纳时一并转移归属。
+pub(crate) const PREFILL_OWNER: &str = "chat_prefill";
 
 /// @ 面板最近复制文件条目数上限。
 const RECENT_FILE_ENTRIES: i64 = 5;
@@ -194,10 +196,17 @@ pub(crate) async fn sign_text_file(
     )
     .with_ttl(ATTACHMENT_TTL)
     .with_label(display.clone());
-    let r#ref = store.issue_local_file(path, spec).map_err(|e| {
-        tracing::warn!(error = %e, "sign_text_file: 签发失败");
-        "无法签发附件引用（文件可能被占用或已变化）".to_string()
-    })?;
+    // 签发要同步打开文件取身份并规范化路径：挪到 blocking pool，慢盘 / 断连的
+    // 网络路径不拖住异步工作线程。
+    let store = store.clone();
+    let path = path.to_path_buf();
+    let r#ref = tokio::task::spawn_blocking(move || store.issue_local_file(&path, spec))
+        .await
+        .map_err(|e| format!("签发任务失败: {e}"))?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "sign_text_file: 签发失败");
+            "无法签发附件引用（文件可能被占用或已变化）".to_string()
+        })?;
     tracing::debug!(owner, size = meta.len(), "chat text attachment issued");
 
     Ok(SignedOk {
@@ -696,8 +705,9 @@ async fn sniff_and_sign_file(
             && meta.len() > crate::domain::ai::vision::MAX_ENCODED_BYTES_PER_IMAGE
         {
             return Err(format!(
-                "图片体积 {:.1} MiB 超过单图 8 MiB 上限，请压缩后再附加",
-                meta.len() as f64 / (1024.0 * 1024.0)
+                "图片体积 {:.1} MiB 超过单图 {} MiB 上限，请压缩后再附加",
+                meta.len() as f64 / (1024.0 * 1024.0),
+                crate::domain::ai::vision::MAX_ENCODED_BYTES_PER_IMAGE / 1024 / 1024
             ));
         }
         let spec = ResourceGrantSpec::new(
@@ -707,10 +717,17 @@ async fn sniff_and_sign_file(
         )
         .with_ttl(ATTACHMENT_TTL)
         .with_label(display.to_string());
-        let r = store.issue_local_file(path, spec).map_err(|e| {
-            tracing::warn!(error = %e, "sniff_and_sign_file: 图片签发失败");
-            "无法签发图片附件（文件可能被占用或已变化）".to_string()
-        })?;
+        // 签发要同步打开文件取身份并规范化路径：挪到 blocking pool，慢盘 /
+        // 断连的网络路径不拖住异步工作线程。
+        let store = store.clone();
+        let path = path.to_path_buf();
+        let r = tokio::task::spawn_blocking(move || store.issue_local_file(&path, spec))
+            .await
+            .map_err(|e| format!("签发任务失败: {e}"))?
+            .map_err(|e| {
+                tracing::warn!(error = %e, "sniff_and_sign_file: 图片签发失败");
+                "无法签发图片附件（文件可能被占用或已变化）".to_string()
+            })?;
         return Ok(SignedOk {
             attachment: SignedAttachment {
                 kind: "image".into(),

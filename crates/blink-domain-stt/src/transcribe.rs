@@ -55,6 +55,24 @@ pub struct AudioTranscriptionResult {
 
 // ── 错误 ───────────────────────────────────────────────────────────────────
 
+/// 稳定分类字符串的真源：`AudioTranscriptionError::category()` 与按分类匹配的调用方
+///（如内容动作的转写错误文案投影）都引用这里，不各写一份字面量。
+pub mod category {
+    pub const UNSUPPORTED_AUDIO_FORMAT: &str = "unsupported_audio_format";
+    pub const MALFORMED_AUDIO: &str = "malformed_audio";
+    pub const AUDIO_BUDGET_EXCEEDED: &str = "audio_budget_exceeded";
+    pub const STALE_AUDIO_REF: &str = "stale_audio_ref";
+    pub const INVALID_AUDIO_REF: &str = "invalid_audio_ref";
+    pub const STT_NOT_CONFIGURED: &str = "stt_not_configured";
+    pub const STT_BACKEND_UNAVAILABLE: &str = "stt_backend_unavailable";
+    pub const STT_BUSY: &str = "stt_busy";
+    pub const STT_IDENTITY_CHANGED: &str = "stt_identity_changed";
+    pub const UNSUPPORTED: &str = "unsupported";
+    pub const TIMEOUT: &str = "timeout";
+    pub const CANCELLED: &str = "cancelled";
+    pub const INTERNAL: &str = "internal";
+}
+
 /// 一次性文件转写错误——稳定外部分类。
 ///
 /// 可映射到 `CapabilityError::InvalidData` / `Backend` / `Timeout` / `Cancelled` 等，
@@ -116,21 +134,22 @@ pub enum AudioTranscriptionError {
 
 impl AudioTranscriptionError {
     /// 稳定分类字符串——用于日志和 CapabilityError::Backend.category。
+    /// 字面量真源在 [`category`]，调用方按分类匹配时引用同一常量。
     pub fn category(&self) -> &'static str {
         match self {
-            Self::UnsupportedAudioFormat { .. } => "unsupported_audio_format",
-            Self::MalformedAudio { .. } => "malformed_audio",
-            Self::AudioBudgetExceeded { .. } => "audio_budget_exceeded",
-            Self::StaleAudioRef => "stale_audio_ref",
-            Self::InvalidAudioRef { .. } => "invalid_audio_ref",
-            Self::SttNotConfigured => "stt_not_configured",
-            Self::SttBackendUnavailable { .. } => "stt_backend_unavailable",
-            Self::SttBusy => "stt_busy",
-            Self::SttIdentityChanged { .. } => "stt_identity_changed",
-            Self::Unsupported { .. } => "unsupported",
-            Self::Timeout { .. } => "timeout",
-            Self::Cancelled => "cancelled",
-            Self::Internal { .. } => "internal",
+            Self::UnsupportedAudioFormat { .. } => category::UNSUPPORTED_AUDIO_FORMAT,
+            Self::MalformedAudio { .. } => category::MALFORMED_AUDIO,
+            Self::AudioBudgetExceeded { .. } => category::AUDIO_BUDGET_EXCEEDED,
+            Self::StaleAudioRef => category::STALE_AUDIO_REF,
+            Self::InvalidAudioRef { .. } => category::INVALID_AUDIO_REF,
+            Self::SttNotConfigured => category::STT_NOT_CONFIGURED,
+            Self::SttBackendUnavailable { .. } => category::STT_BACKEND_UNAVAILABLE,
+            Self::SttBusy => category::STT_BUSY,
+            Self::SttIdentityChanged { .. } => category::STT_IDENTITY_CHANGED,
+            Self::Unsupported { .. } => category::UNSUPPORTED,
+            Self::Timeout { .. } => category::TIMEOUT,
+            Self::Cancelled => category::CANCELLED,
+            Self::Internal { .. } => category::INTERNAL,
         }
     }
 

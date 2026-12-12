@@ -1,14 +1,43 @@
 //! 文件系统工具：原子写入（0.23.2）。
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// 写入过程中的临时文件守卫：提交成功前任何一步失败都随析构删除临时文件，
+/// 不在目标目录留下残片。
+struct TempFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFile {
+    /// 创建（空的）临时文件并进入守卫状态。
+    fn create(path: PathBuf) -> io::Result<Self> {
+        std::fs::File::create(&path)?;
+        Ok(Self { path, armed: true })
+    }
+
+    /// 提交成功：临时路径已不存在（或已是目标），不再删除。
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// 原子写入文件（同目录临时文件 + 原子替换）。
 ///
 /// Windows 使用 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`——目标文件在
 /// 任何时刻都完整存在，进程崩溃不会留下半截文件。非 Windows 退化为
 /// `std::fs::rename`（POSIX 语义天然原子）。写入方负责阻塞隔离
-///（调用处应已在 `spawn_blocking` 内）。
+///（调用处应已在 `spawn_blocking` 内）。写入中途任何一步失败，临时文件随守卫
+/// 析构删除，不在目标目录留下 `.blink-tmp-*` 残片。
 ///
 /// 返回写入后的文件身份 `(size, mtime_ms)`，供调用方做后续冲突保护基线。
 pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> io::Result<(u64, i64)> {
@@ -26,16 +55,20 @@ pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> io::Result<(u64, i64)>
             .as_nanos()
     );
     let tmp_path = parent.join(tmp_name);
+    let temp = TempFile::create(tmp_path)?;
 
-    // 写临时文件并落盘（write_through 由 rename 时的 WRITE_THROUGH 兜底，
-    // 此处先 flush 确保临时文件内容完整）。
+    // 写入守卫已创建的临时文件并落盘（write_through 由 rename 时的 WRITE_THROUGH 兜底，
+    // 此处先 flush 确保临时文件内容完整）。句柄在本块结束前关闭，
+    // commit_file 的 move 才不会因占用而失败；中途任何 `?` 返回都由
+    // 守卫析构删除半截临时文件。
     {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&temp.path)?;
         io::Write::write_all(&mut file, content)?;
         io::Write::flush(&mut file)?;
     }
 
-    commit_file(&tmp_path, path, true)?;
+    commit_file(&temp.path, path, true)?;
+    temp.commit();
 
     file_identity(path)
         .ok_or_else(|| io::Error::other("写入后读取文件身份失败"))
@@ -161,6 +194,59 @@ mod tests {
         std::fs::write(&path, b"v1-external-longer").unwrap();
         let after = file_identity(&path).unwrap();
         assert_ne!(after.0, size, "外部修改后 size 应不同");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_guard_drop_removes_the_file() {
+        let dir = temp_dir("guard-drop");
+        let path = dir.join(".blink-tmp-guarded");
+        std::fs::write(&path, b"partial").unwrap();
+
+        {
+            let guard = TempFile::create(path.clone()).unwrap();
+            assert!(path.exists(), "守卫创建后临时文件应在");
+            assert!(guard.armed);
+        }
+        assert!(!path.exists(), "未 commit 的守卫析构时应删除临时文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_guard_commit_keeps_the_file() {
+        let dir = temp_dir("guard-commit");
+        let path = dir.join(".blink-tmp-committed");
+
+        let guard = TempFile::create(path.clone()).unwrap();
+        std::fs::write(&path, b"done").unwrap();
+        guard.commit();
+        assert!(path.exists(), "commit 后守卫析构不得删除文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_leaves_no_temp_file_behind() {
+        let dir = temp_dir("write-fail");
+        // 父目录路径上挡一个普通文件让 create_dir_all 失败：这条失败发生在守卫
+        // 创建之前（守卫自身的失败路径清理已由上一条单测覆盖），此处验证的是
+        // 整体契约——公开函数失败返回时不留下任何 `.blink-tmp-*` 残片。
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let target = blocker.join("nested").join("out.png");
+
+        assert!(atomic_write_bytes(&target, b"data").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".blink-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "失败路径不得留下 .blink-tmp-* 残片: {leftovers:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

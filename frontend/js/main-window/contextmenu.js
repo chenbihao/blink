@@ -28,7 +28,8 @@ import {
     getContentActions,
 } from "../shared/api.js";
 import {
-    clipboardContent, contentFailedLabel, contentLoadingLabel, contentMenuRows, runContentActionOn,
+    CONTENT_ACTION, clipboardContent, contentFailedLabel, contentLoadingLabel, contentMenuRows, oneLine,
+    recognizedNotice, runContentActionOn,
 } from "../shared/content-menu.js";
 import {retrigger} from "./search.js";
 import * as ghost from "./ghost.js";
@@ -353,9 +354,9 @@ const CATALOG_KINDS = new Set(["text", "file", "image"]);
 const SHORTCUTS = {
     "text.edit": "Alt+E",
     "text.sticky": "Alt+S",
-    "text.copy": {clipboard: "Ctrl+C"},
+    [CONTENT_ACTION.textCopy]: {clipboard: "Ctrl+C"},
     "file.copy": {clipboard: "Ctrl+C"},
-    "image.save_to_clipboard": {image: "Ctrl+C"},
+    [CONTENT_ACTION.saveToClipboard]: {image: "Ctrl+C"},
 };
 
 /**
@@ -363,7 +364,7 @@ const SHORTCUTS = {
  * 由结果反馈接替。毫秒级的本地动作不列——闪烁比空白更差。
  */
 const PENDING_LABELS = {
-    "audio.transcribe": () => t("content.transcribing"),
+    [CONTENT_ACTION.transcribe]: () => t("content.transcribing"),
 };
 
 /**
@@ -399,7 +400,8 @@ async function updateDerivedActions(session) {
     let group;
     try {
         group = contentMenuItems(await getContentActions(clipboardContent(ref)), session);
-    } catch {
+    } catch (error) {
+        console.warn("content actions:", error);
         group = [{label: contentFailedLabel(), disabled: true}];
     }
     if (!isDerivedSessionCurrent(session)) return;
@@ -438,24 +440,25 @@ function contentMenuItems(actions, session) {
                 // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
                 if (!isDerivedSessionCurrent(session, false)) return;
                 // 复制历史文本后回写频率加权（与条目自带的复制一致，失败不阻塞复制）。
-                if (id === "text.copy") {
+                if (id === CONTENT_ACTION.textCopy) {
                     recordClipboardHit(ref.id).catch((e) => console.warn("record_clipboard_hit failed:", e));
                 }
                 // 转写要等引擎与识别：先给持续提示，由结果反馈接替。
                 const pending = PENDING_LABELS[id];
                 if (pending) showFeedback(pending(), {durationMs: 0});
                 runContentActionOn(clipboardContent(ref), id, {
-                    // 结果在别的窗口或桌面：主窗让位；执行期间选择已变则不隐藏后来的内容。
-                    // 没有结果提示来接替时，持续提示在这里收场。
+                    // 结果在别的窗口或桌面：主窗让位；执行期间条目或选择已变则不隐藏后来的
+                    // 内容（预览浮层点击后必然关闭，不参与让位判定）。没有结果提示来接替时，
+                    // 持续提示在这里收场。
                     handoff: () => {
                         if (pending) dismissFeedback();
-                        if (isDerivedSessionCurrent(session, false)) hideWindow();
+                        if (isDerivedContentCurrent(session)) hideWindow();
                     },
                     done: message => {
                         if (message) showFeedback(message, {type: "success"});
                         else if (pending) dismissFeedback();
                         // 这两个动作会把内容顶到列表最前；其余动作不改列表。
-                        if (inClipboard && (id === "image.save_to_clipboard" || id === "file.copy_paths")) {
+                        if (inClipboard && (id === CONTENT_ACTION.saveToClipboard || id === CONTENT_ACTION.copyPaths)) {
                             clipboardMode.reloadList({force: true});
                         }
                     },
@@ -477,10 +480,7 @@ function recognizedFeedback({message, text, hint, editSource, copied}, inClipboa
     if (!copied) return showFeedback(message, {type: "info"});
     // 产出的文本作为新条目进入历史，刷新列表让它可见。
     if (inClipboard) clipboardMode.reloadList({force: true});
-    const preview = String(text).replace(/\s+/g, " ").trim();
-    const shown = preview.length > CONTENT_PREVIEW ? preview.slice(0, CONTENT_PREVIEW) + "…" : preview;
-    const headline = hint ? `${message}（${hint}）` : message;
-    showFeedback(`${headline}：${shown}`, {
+    showFeedback(recognizedNotice(message, hint, oneLine(text, CONTENT_PREVIEW)), {
         type: "success",
         durationMs: 6000,
         actions: editSource ? [{label: t("menu.edit"), run: () => editRecognized(text, editSource)}] : [],
@@ -493,12 +493,20 @@ function editRecognized(text, editSource) {
         .catch((e) => showActionError("open_content_editor", e));
 }
 
-function isDerivedSessionCurrent({menuId, li, ref, snapshot, preview, inClipboard}, checkMenu = true) {
-    if (checkMenu && menuId !== currentMenuId) return false;
-    if (!li.isConnected || clipboardMode.isActive() !== inClipboard || (preview && !preview.isCurrent())) return false;
+/** 条目与选择集都没变：动作仍作用于用户右键时的那份内容。让位（隐藏主窗）只看这里——
+ *  预览浮层在点击后必然关闭，它的存活不该决定主窗是否让位。 */
+function isDerivedContentCurrent({li, ref, snapshot, inClipboard}) {
+    if (!li.isConnected || clipboardMode.isActive() !== inClipboard) return false;
     const current = refFromLi(li), selection = clipboardMode.getSelectionSnapshot();
     return !!current && refKey(current) === refKey(ref)
         && selection.epoch === snapshot.epoch && selection.revision === snapshot.revision;
+}
+
+function isDerivedSessionCurrent(session, checkMenu = true) {
+    const {menuId, preview} = session;
+    if (checkMenu && menuId !== currentMenuId) return false;
+    if (preview && !preview.isCurrent()) return false;
+    return isDerivedContentCurrent(session);
 }
 
 /** 目录行目标摘要的展示截断（后端已按 120 字符有界下发，这里只管菜单宽度）。 */

@@ -1858,6 +1858,8 @@ export const en = {
     "content.no_text": "No text was recognized",
     "content.copy_failed": "Couldn't copy to the clipboard",
     "content.transcribing": "Transcribing…",
+    "content.recognized": "{message}: {text}",
+    "content.recognized_hint": "{message} ({hint}): {text}",
     "pin.menu.copy_selection": "Copy selected text",
     "pin.menu.reset_zoom": "Reset zoom",
     "pin.menu.close": "Close",

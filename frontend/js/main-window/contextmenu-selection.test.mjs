@@ -241,6 +241,33 @@ test('旧图片编辑完成不会隐藏后来的选择', async () => {
     assert.equal(h.calls.length, 0);
 });
 
+test('预览上的让位只看条目与选择：浮层点击后关闭不阻止隐藏，选择已变仍阻止', async () => {
+    // 点击后预览面板必然收起（150ms 后 isCurrent 变 false），而 run_content_action 迟于它返回；
+    // 让位不能因为浮层已关而不隐藏主窗。
+    let finish, current = true;
+    const h = await setup([imageRef]);
+    h.content.outcome = () => new Promise(resolve => {finish = resolve;});
+    h.openPreview(imageRef, imageActions, '', () => current);
+    const menu = await h.settled();
+    choose(h, menu, '编辑图片');
+    current = false;
+    finish({kind: 'handoff'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.calls.map(call => call.id), ['hide'], '浮层关闭后让位仍隐藏主窗');
+
+    // 负例：执行期间选择快照变化，不隐藏后来的内容。
+    let finish2;
+    const movedOn = await setup([imageRef]);
+    movedOn.content.outcome = () => new Promise(resolve => {finish2 = resolve;});
+    movedOn.openPreview(imageRef, imageActions, '', () => true);
+    const movedMenu = await movedOn.settled();
+    choose(movedOn, movedMenu, '编辑图片');
+    movedOn.refs = [{kind: 'image', id: 'other'}];
+    finish2({kind: 'handoff'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(movedOn.calls, [], '执行期间选择已变，不隐藏后来的内容');
+});
+
 const textActions = [
     {kind: 'copy', hint: 'menu.copy', hitId: 'preview-text'},
     {kind: 'run', runId: 'edit_text_item', hint: 'menu.edit', runArg: {originRef: 'preview-text'}},

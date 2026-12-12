@@ -53,6 +53,12 @@ async function setup(options = {}) {
     let selection = (refs ?? [ref]).map(item => ({...item}));
     // 选择集变化推进 revision：派生会话按 epoch + revision 判定快照是否仍有效。
     let revision = 7;
+    // content.recognized* 的标点在模板里（与 i18n zh / en 同文），随 h.lang 切换。
+    let lang = 'zh';
+    const recognizedTemplates = {
+        zh: {"content.recognized": "{message}：{text}", "content.recognized_hint": "{message}（{hint}）：{text}"},
+        en: {"content.recognized": "{message}: {text}", "content.recognized_hint": "{message} ({hint}): {text}"},
+    };
     const events = new Map(), ipc = [], calls = [];
     const clipboardMode = {
         isActive: () => inClipboard, hasSelection: () => selection.length > 0, prepareContextMenu() {},
@@ -85,8 +91,12 @@ async function setup(options = {}) {
         normalizeError: error => error?.code ? error : {code: 'unknown_error', message: String(error), retryable: false},
         runBuiltinAction: async () => calls.push({id: 'run_builtin_action'}),
         // `count` 用于批量菜单；`{action, text}` 是打开类目录行的“动作 + 目标摘要”模板。
-        t: (key, values) => key + (values?.count ? ':' + values.count
-            : values?.action ? ':' + values.action + ':' + values.text : ''),
+        t: (key, values) => {
+            const raw = recognizedTemplates[lang][key];
+            if (raw) return raw.replace(/\{(\w+)\}/g, (_, name) => values?.[name] ?? "");
+            return key + (values?.count ? ':' + values.count
+                : values?.action ? ':' + values.action + ':' + values.text : '');
+        },
         getLang: () => 'zh', parseColor: () => null, resultsEl: {contains: () => true}, queryEl: {},
         activateItem: () => calls.push({id: 'activate'}),
         hideWindow: () => calls.push({id: 'hide'}),
@@ -103,6 +113,7 @@ async function setup(options = {}) {
     return {
         events, ipc, calls, context,
         set refs(value) {selection = value.map(item => ({...item})); revision += 1;},
+        set lang(value) {lang = value;},
         /** 右键指定条目（缺省为本会话的条目）。 */
         open(target = ref) {
             const li = {isConnected: true,
@@ -257,6 +268,21 @@ test('识别提示附带引擎降级提示，长文本预览截断', async () =>
     assert.ok(message.startsWith('已识别文字并复制（已降级为 Windows OCR）：'));
     assert.ok(message.endsWith('…'));
     assert.equal(message.length, '已识别文字并复制（已降级为 Windows OCR）：'.length + 60 + 1);
+});
+
+test('英文界面：提示标点随模板，带与不带引擎提示各一份', async () => {
+    const hinted = await setup({outcome: {kind: 'text', text: 'hello', hint: 'Windows OCR',
+        message: 'Recognized Text and copied', edit_source: {kind: 'capability_result', capabilityId: 'ocr_image'}}});
+    hinted.lang = 'en';
+    await hinted.choose('识别文字');
+    const feedback = hinted.calls.find(call => call.id === 'feedback');
+    assert.equal(feedback.message, 'Recognized Text and copied (Windows OCR): hello');
+    assert.equal(feedback.options.actions[0].label, 'menu.edit');
+
+    const plainText = await setup({outcome: {kind: 'text', text: 'hello', message: 'Transcription copied'}});
+    plainText.lang = 'en';
+    await plainText.choose('识别文字');
+    assert.equal(plainText.calls.find(call => call.id === 'feedback').message, 'Transcription copied: hello');
 });
 
 test('没有识别到文字：不写剪贴板，给信息提示', async () => {

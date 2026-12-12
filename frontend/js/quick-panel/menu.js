@@ -8,8 +8,10 @@ import * as view from "./view.js";
  * that carries `pending` — a promise of the rows that take its place — is shown
  * at once with its own label and swapped in when they arrive, so the rest of the
  * menu never waits on it (the content-action catalog is read from the backend).
+ * `onClose` runs each time the current menu ends (item chosen, dismissed, or
+ * replaced by the next one).
  */
-export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, idle}) {
+export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, onClose, idle}) {
     let menu;
     let serial = 0;
     const target = {target: "quick-panel"};
@@ -18,6 +20,7 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         if (!menu) return false;
         const {id} = menu;
         menu = null;
+        onClose?.();
         void hideQuickPanelMenu(id).catch(() => {});
         return true;
     }
@@ -78,10 +81,12 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         // A card can be on show twice, in a folder and in its flyout: act on the one asked.
         const scope = object?.closest("#popover") ?? document;
         const current = state();
+        // The menu this right-click replaces ends before the items are built:
+        // what the new menu locks must survive the old menu's parting unlock.
+        close();
         const items = tidy(itemsFor(id, event));
         if (!items.length) return;
         event.preventDefault();
-        close();
         if (id && !keyboard) view.focusObject(id, scope);
         if (shelf && !keyboard) object.focus({preventScroll: true});
         const token = {
@@ -104,6 +109,7 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
             const token = menu;
             if (!token || payload?.menuId !== token.id || payload.generation !== token.generation) return;
             menu = null;
+            onClose?.();
             if (!isCurrent(token.epoch)) return;
             if (token.shelf) {
                 // The item is a card in the list, or the preview showing a stashed image.
@@ -121,6 +127,7 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         listen(EVENTS.CONTEXT_MENU_CLOSED, ({payload}) => {
             if (menu?.id !== payload?.menuId) return;
             menu = null;
+            onClose?.();
         }, target),
     ]);
 

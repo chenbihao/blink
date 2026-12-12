@@ -52,7 +52,6 @@ pub use install::{
 pub use manifest::{
     ArgHint, ContentActionDecl, DatasetDef, HostCompat, LocalizableText, ManifestContextWhen,
     ManifestSurfaceHint, PageDef, PluginChannel, PluginManifest, PluginTrigger, ToolDef,
-    ToolResultType,
 };
 pub use process::PluginHandle;
 pub use runtime::{PluginRuntimePublisher, PublishReport};

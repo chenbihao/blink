@@ -12,6 +12,10 @@ export const imageTitle = image => tr("imageTitle", image);
 
 export function createImagePreview({epoch, act, focus, isDialogOpen}) {
     let current, hover, opening, closing;
+    // The preview a menu was opened on: the image stays on show only while that menu exists.
+    let menuHeld = null;
+    // Whether the pointer is over the preview right now.
+    let hovered = false;
     const thumbnails = new Map();
 
     function thumbnail(image) {
@@ -47,13 +51,13 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
         clearTimeout(opening);
         clearTimeout(closing);
         hover = null;
-        if (current && !current.locked) closing = setTimeout(() => close(), 240);
+        if (current && !current.locked && current !== menuHeld) closing = setTimeout(() => close(), 240);
     }
 
     function close(restoreFocus = false) {
         const wasOpen = Boolean(current);
         const id = current?.image.id;
-        current = hover = null;
+        current = hover = menuHeld = null;
         clearTimeout(opening);
         clearTimeout(closing);
         preview.hidden = true;
@@ -138,14 +142,20 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
         }
     }
 
-    /** Keep the image on show whatever the pointer does next: a menu opened on the preview outlives the hover. */
+    /** Keep the image on show until the menu opened on it is done; hover closing takes over after. */
     function lock() {
         clearTimeout(closing);
-        if (current) current.locked = true;
+        menuHeld = current;
+    }
+
+    /** The menu is gone (chosen / dismissed / replaced): hover closing applies again. */
+    function unlock() {
+        menuHeld = null;
+        if (!hovered) leave();
     }
 
     function enter(image) {
-        if (current?.locked || isDialogOpen()) return;
+        if (current?.locked || menuHeld || isDialogOpen()) return;
         clearTimeout(opening);
         clearTimeout(closing);
         const token = hover = {image, epoch: epoch()};
@@ -154,8 +164,14 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
         }, 180);
     }
 
-    preview.addEventListener("pointerenter", () => clearTimeout(closing));
-    preview.addEventListener("pointerleave", leave);
+    preview.addEventListener("pointerenter", () => {
+        hovered = true;
+        clearTimeout(closing);
+    });
+    preview.addEventListener("pointerleave", () => {
+        hovered = false;
+        leave();
+    });
     preview.addEventListener("focusin", () => clearTimeout(closing));
     preview.addEventListener("focusout", event => {
         if (!preview.contains(event.relatedTarget)) leave();
@@ -163,7 +179,7 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
     closeButton.addEventListener("click", () => close(true));
 
     return {
-        enter, leave, open, close, thumbnail, label, lock,
+        enter, leave, open, close, thumbnail, label, lock, unlock,
         reconcile(images) {
             if (current && !images.some(image => imageKey(image) === imageKey(current.image))) close(false);
         },

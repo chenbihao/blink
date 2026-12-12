@@ -27,6 +27,8 @@ use crate::clipboard::ClipboardWriteSource;
 ///
 /// 入参：
 /// - `{ "text": "..." }` — 写文本
+/// - `{ "image_ref": "rref_..." }` — 写图片（来自截图/剪贴板等能力返回的图片引用，
+///   PNG 格式，0.31.0 起走回贴分流）
 /// - `{ "image_bytes": [...], "width": int, "height": int }` — 写图片（BGRA 格式）
 ///
 /// 出参：`Done { summary }`。
@@ -101,11 +103,7 @@ impl Capability for WriteClipboard {
             // “复制”、建议条“复制路径”），监听器记 `blink:app`（展示为 Blink）；
             // AI / CLI / MCP 写入才记 `blink:ai`。一律记 Capability 会把用户自己复制的
             // 历史条目在“删旧留新”后错标成 AI（0.31.1）。
-            let source = if matches!(ctx.origin, InvocationOrigin::LocalSurface) {
-                ClipboardWriteSource::User
-            } else {
-                ClipboardWriteSource::Capability
-            };
+            let source = ClipboardWriteSource::for_text_origin(ctx.origin);
             crate::clipboard::write_text(text, source)
                 .await
                 .map_err(|e| CapabilityError::Internal {
@@ -133,11 +131,22 @@ impl Capability for WriteClipboard {
                 ctx.env.resource_store().map(|store| store.as_ref()),
                 crate::resource::ResourceUse::DecodeImage,
             )?;
-            crate::clipboard::write_png_repost_or_new(&ctx.env.db_pools().cache, png_bytes.to_vec())
-                .await
-                .map_err(|e| CapabilityError::Internal {
-                    detail: e.to_string(),
-                })?;
+            // 不在库时的新内容来源按调用方定：本地界面的「保存到剪贴板」沿用贴图保存的语义
+            //（回贴），AI / CLI / MCP 写入仍记 Capability（`blink:ai`），与 0.31.0 之前一致。
+            let new_source = if matches!(ctx.origin, InvocationOrigin::LocalSurface) {
+                ClipboardWriteSource::PinSave
+            } else {
+                ClipboardWriteSource::Capability
+            };
+            crate::clipboard::write_png_repost_or_new(
+                &ctx.env.db_pools().cache,
+                png_bytes.to_vec(),
+                new_source,
+            )
+            .await
+            .map_err(|e| CapabilityError::Internal {
+                detail: e.to_string(),
+            })?;
 
             return Ok(CapabilityResult::Done {
                 summary: "已写入图片".into(),

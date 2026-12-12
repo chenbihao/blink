@@ -11,7 +11,7 @@
 //! 多条候选）需要各 surface 的结果呈现协议，都不在本次范围。
 
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -35,8 +35,11 @@ const ID_PREFIX: &str = "plugin.";
 const FALLBACK_ICON: &str = "puzzle";
 
 /// 前端 sprite 的图标清单（`cargo xtask icons` 生成，约 100 个名字），随二进制
-/// 嵌入用于校验插件声明的图标名。
-const SPRITE_MANIFEST: &str = include_str!("../../../../../frontend/assets/icons/manifest.json");
+/// 嵌入用于校验插件声明的图标名。嵌入的是 `resources/` 那份副本——xtask 生成、
+/// 随二进制发布的运行时资源按惯例放仓库根 `resources/`（同
+/// `model_context_windows.json` 先例），frontend 下的那份属于表现层的构建产物，
+/// 不归 crate 自己的目录树，按惯例嵌入 resources/ 的副本。
+const SPRITE_MANIFEST: &str = include_str!("../../../../../resources/icons/manifest.json");
 
 fn known_icons() -> &'static HashSet<String> {
     static ICONS: OnceLock<HashSet<String>> = OnceLock::new();
@@ -201,21 +204,17 @@ fn hostable_tool<'a>(
 /// 已经报过的坏声明 `(插件 id, 声明 id, 原因)`。
 ///
 /// 条目每次请求现算（插件启用 / 更新 / 卸载后下一次右键即生效），同一条坏声明
-/// 只在第一次遇到时告警——否则每次右键、每次打开功能目录都会刷一遍。
-static REPORTED: Mutex<Vec<(String, String, &'static str)>> = Mutex::new(Vec::new());
+/// 只在第一次遇到时告警——否则每次右键、每次打开功能目录都会刷一遍。集合只在
+/// 一个进程运行期内单调增长，规模以坏声明的去重组合数为上界。
+static REPORTED: LazyLock<Mutex<HashSet<(String, String, &'static str)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 fn report_rejection(manifest_id: &str, decl_id: &str, reason: &'static str) {
     let first = {
         let mut reported = REPORTED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = (manifest_id.to_string(), decl_id.to_string(), reason);
-        if reported.contains(&key) {
-            false
-        } else {
-            reported.push(key);
-            true
-        }
+        reported.insert((manifest_id.to_string(), decl_id.to_string(), reason))
     };
     if first {
         tracing::warn!(
@@ -278,8 +277,8 @@ fn action_from(
         checks_text: decl.when == ManifestContextWhen::TextIsNonTargetLang,
         input: decl.input.clone(),
         result: if done {
-            ResultPolicy::Done {
-                message: ("已完成", "Done"),
+            ResultPolicy::DoneWithSummary {
+                fallback: ("已完成", "Done"),
             }
         } else {
             ResultPolicy::Text {

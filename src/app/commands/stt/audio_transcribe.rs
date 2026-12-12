@@ -331,10 +331,6 @@ pub struct ChatAudioAttachment {
     pub(crate) display_name: String,
 }
 
-/// chat 附件 grant TTL：一轮对话常超过 LocalFile 默认 5 分钟，
-/// Reusable + 会话结束 revoke 场景放宽到 30 分钟（0.23 §8.2 实现期补充定案）。
-const CHAT_ATTACHMENT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
 /// 签发对话窗音频附件引用（可信入口通用路径）：对话窗的音频选择器与内容动作集的
 /// “发送到 AI 聊天”共用——`use={TranscribeAudio}`、**Reusable**（转写失败重试不烧
 /// ref）、带 TTL 与展示名。`owner` 区分会话附件（`chat_attach:<id>`）与跨窗口草稿
@@ -353,7 +349,7 @@ pub(crate) fn sign_chat_audio_attachment(
         ReusePolicy::Reusable,
         owner,
     )
-    .with_ttl(CHAT_ATTACHMENT_TTL)
+    .with_ttl(crate::app::commands::ATTACHMENT_TTL)
     .with_label(display_name.clone());
     let audio_ref = store.issue_local_file(path, spec)?;
     Ok(ChatAudioAttachment {
@@ -419,7 +415,19 @@ pub async fn pick_chat_audio_attachment(
     };
 
     let owner = format!("chat_attach:{conversation_id}");
-    match sign_chat_audio_attachment(&store, &path, &owner) {
+    // 签发要同步打开文件取身份并规范化路径：挪到 blocking pool，慢盘 / 断连的
+    // 网络路径不拖住异步工作线程。
+    let signed =
+        tokio::task::spawn_blocking(move || sign_chat_audio_attachment(&store, &path, &owner))
+            .await
+            .map_err(|e| {
+                crate::app::command_error::CommandError::new(
+                    "internal_error",
+                    format!("音频附件签发任务失败: {e}"),
+                    true,
+                )
+            })?;
+    match signed {
         Ok(attachment) => {
             tracing::debug!("pick_chat_audio_attachment: audio_ref issued");
             // 附件签发时后台预热引擎（best-effort，不阻塞附件）

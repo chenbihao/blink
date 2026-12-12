@@ -37,6 +37,16 @@ pub enum ClipboardWriteSource {
 }
 
 impl ClipboardWriteSource {
+    /// 文本写入的来源按调用方定：本地界面发起的是用户在 Blink 里的显式复制，其余来源
+    /// （AI / CLI / MCP / 命令层）都记 Capability 写入。写文本的两个能力共用这一条规则。
+    pub fn for_text_origin(origin: crate::capability::InvocationOrigin) -> Self {
+        if matches!(origin, crate::capability::InvocationOrigin::LocalSurface) {
+            Self::User
+        } else {
+            Self::Capability
+        }
+    }
+
     fn marker(self) -> (&'static str, bool) {
         use blink_infra::platform::clipboard::{
             SELF_LABEL_APP, SELF_LABEL_BLINK, SELF_LABEL_EDITOR, SELF_LABEL_REPOST,
@@ -121,6 +131,20 @@ pub async fn write_png(png: Vec<u8>, source: ClipboardWriteSource) -> Result<(),
     .map_err(platform_error)
 }
 
+/// 回贴分流的写入来源：已在库就顶置原条目（保留其真实来源）；不在库才作为新内容入库，
+/// 沿用调用方给的来源（`new_source`）——本地界面的「保存到剪贴板」与 AI / CLI / MCP 写入
+/// 由此各记各的，不把 AI 写的新图错标成回贴。
+pub fn repost_or_new_source(
+    in_library: bool,
+    new_source: ClipboardWriteSource,
+) -> ClipboardWriteSource {
+    if in_library {
+        ClipboardWriteSource::HistoryRepost
+    } else {
+        new_source
+    }
+}
+
 /// 写 PNG 到系统剪贴板（回贴分流语义，0.29.7 贴图保存）。
 ///
 /// pin 保存等"图可能在库也可能不在库"的场景：先按像素指纹查库分流——指纹用
@@ -130,8 +154,11 @@ pub async fn write_png(png: Vec<u8>, source: ClipboardWriteSource) -> Result<(),
 /// - 已在库：以 [`ClipboardWriteSource::HistoryRepost`]（skip）写回并
 ///   `promote_image` 顶置——保留原条目真实来源，避免"删旧留新"覆盖，
 ///   剪贴板管理器中立即可见顶置条目；
-/// - 不在库：以 [`ClipboardWriteSource::PinSave`]（入库）写回，监听器按
-///   新内容采集入库（sha256 删旧留新防堆积）。
+/// - 不在库：以调用方给的 `new_source`（入库）写回，监听器按新内容采集入库
+///   （sha256 删旧留新防堆积）——本地界面的「保存到剪贴板」给
+///   [`ClipboardWriteSource::PinSave`]，AI / CLI / MCP 写入给
+///   [`ClipboardWriteSource::Capability`]（0.31.0 之前的语义），不把 AI 写的新图
+///   错标成回贴。
 ///
 /// 查库失败降级为"不在库"（宁可多入库一条，不让内容从管理器消失）。
 /// 已知边界：半透明图经前端 canvas 重编码可能像素 ±1 漂移导致指纹 miss，
@@ -139,6 +166,7 @@ pub async fn write_png(png: Vec<u8>, source: ClipboardWriteSource) -> Result<(),
 pub async fn write_png_repost_or_new(
     cache_pool: &SqlitePool,
     png: Vec<u8>,
+    new_source: ClipboardWriteSource,
 ) -> Result<(), ClipboardError> {
     let fingerprint = tokio::task::spawn_blocking(move || {
         blink_infra::platform::clipboard::png_pixel_fingerprint(&png)
@@ -155,11 +183,7 @@ pub async fn write_png_repost_or_new(
         .inspect_err(|e| tracing::debug!(error = %e, "回贴分流查库失败，按不在库处理"))
         .unwrap_or(None);
 
-    let source = if existing.is_some() {
-        ClipboardWriteSource::HistoryRepost
-    } else {
-        ClipboardWriteSource::PinSave
-    };
+    let source = repost_or_new_source(existing.is_some(), new_source);
     let (label, skip_persist) = source.marker();
     tokio::task::spawn_blocking(move || {
         blink_infra::platform::clipboard::write_bgra_to_clipboard(
@@ -315,5 +339,47 @@ mod tests {
             validate_bgra_len(0, u32::MAX, u32::MAX),
             Err(ClipboardError::PixelSizeOverflow { .. })
         ));
+    }
+
+    #[test]
+    fn repost_or_new_keeps_history_source_in_library_and_caller_source_for_new_content() {
+        // 已在库：无论调用方是谁，都顶置原条目（保留真实来源）。
+        for new_source in [ClipboardWriteSource::PinSave, ClipboardWriteSource::Capability] {
+            assert_eq!(
+                repost_or_new_source(true, new_source),
+                ClipboardWriteSource::HistoryRepost,
+                "{new_source:?}"
+            );
+        }
+        // 不在库：新内容沿用调用方来源——本地界面记回贴、AI 写入记 Capability。
+        assert_eq!(
+            repost_or_new_source(false, ClipboardWriteSource::PinSave),
+            ClipboardWriteSource::PinSave
+        );
+        assert_eq!(
+            repost_or_new_source(false, ClipboardWriteSource::Capability),
+            ClipboardWriteSource::Capability
+        );
+    }
+
+    #[test]
+    fn text_source_follows_the_invocation_origin() {
+        use crate::capability::InvocationOrigin;
+        assert_eq!(
+            ClipboardWriteSource::for_text_origin(InvocationOrigin::LocalSurface),
+            ClipboardWriteSource::User
+        );
+        for origin in [
+            InvocationOrigin::LocalAi,
+            InvocationOrigin::Cli,
+            InvocationOrigin::Mcp,
+            InvocationOrigin::LocalCommand,
+        ] {
+            assert_eq!(
+                ClipboardWriteSource::for_text_origin(origin),
+                ClipboardWriteSource::Capability,
+                "{origin:?}"
+            );
+        }
     }
 }

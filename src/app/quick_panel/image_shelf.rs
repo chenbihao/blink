@@ -352,9 +352,13 @@ pub async fn quick_panel_image_action(
             })
             .await?;
             let pools = app.state::<crate::infra::data::DbPools>();
-            crate::domain::clipboard::write_png_repost_or_new(&pools.cache, bytes)
-                .await
-                .map_err(|_| "image_copy_failed".to_string())?;
+            crate::domain::clipboard::write_png_repost_or_new(
+                &pools.cache,
+                bytes,
+                crate::domain::clipboard::ClipboardWriteSource::PinSave,
+            )
+            .await
+            .map_err(|_| "image_copy_failed".to_string())?;
         }
         ImageAction::Remove => {
             let owner = state.clone();

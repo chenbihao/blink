@@ -334,8 +334,14 @@ pub trait SurfacePort: Send + Sync {
     ///
     /// 只负责选路径，不写文件——写入由 Capability 完成（同一份写盘语义覆盖
     /// “对话框选路径”与“调用方给 path”两条分支）。对话框的父窗口由宿主按
-    /// 发起调用的 surface 决定，Capability 不接触窗口标签。
-    async fn save_image_as_dialog(&self, default_name: &str) -> Result<Option<String>, SurfaceError>;
+    /// 发起调用的 surface 决定，Capability 不接触窗口标签。没有桌面宿主的
+    /// 运行时默认返回 `Unavailable`。
+    async fn save_image_as_dialog(
+        &self,
+        _default_name: &str,
+    ) -> Result<Option<String>, SurfaceError> {
+        Err(SurfaceError::Unavailable { detail: "Save dialog requires the desktop host".into() })
+    }
 
     /// 0.31.0：把 PNG 按内容暂存到快捷面板右栏，返回暂存条目 id。
     ///

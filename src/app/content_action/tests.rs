@@ -173,7 +173,7 @@ impl super::resolve::ContentStore for FakeStore {
         let forced = *self.audio_probe.lock().unwrap();
         match forced {
             Some(probe) => probe,
-            None => super::resolve::probe_audio_path(path).await,
+            None => super::resolve::probe_audio_path(path, self.local_file_limit()).await,
         }
     }
 
@@ -403,6 +403,11 @@ fn plain_text(content: &str) -> CapabilityResult {
         content: content.into(),
         desc: None,
     }
+}
+
+/// 插件 tool 桩的文本结果（零参形态，供 fn 指针传递）。
+fn plugin_text_result() -> CapabilityResult {
+    plain_text("插件给出的文本")
 }
 
 /// 主窗显隐记录桩：Interaction 启动的窗口次序（先隐藏、失败恢复）靠它断言。
@@ -721,7 +726,7 @@ async fn text_entries_resolve_to_their_form_with_an_open_target() {
     assert_eq!(url.target(), Some("https://example.com/page"));
     assert_eq!(url.item_ref(), Some("url"));
     assert_eq!(
-        url.text(),
+        url.text().unwrap(),
         "  https://example.com/page  ",
         "取料保留完整原文"
     );
@@ -2197,6 +2202,43 @@ async fn pin_interactions_report_host_failures_and_missing_hosts() {
     );
 }
 
+/// 形态不符按结构化参数错误拒绝：贴图面上的 `pin.edit` 拿到面板 / 剪贴板图片
+/// 等非贴图材料（贴图窗口可能带着错位的 source 发起调用），报 `invalid_args`
+/// 且不惊动宿主——不再以 panic 让前端的调用永远挂起。
+#[tokio::test]
+async fn pin_edit_on_a_non_pin_material_is_a_structured_invalid_args_error() {
+    let harness = Harness::new(vec![]).await;
+    let snapshot = PreconditionSnapshot::default();
+
+    for material in [
+        Material::PanelImage { id: 3, version: 1 },
+        Material::ClipboardImage { id: "img-1".into() },
+    ] {
+        let resolved = super::resolve::Resolved::synthetic(ContentKind::Image, material);
+        let error = harness
+            .run_on(
+                "pin.edit",
+                &resolved,
+                ContentSurface::Pin,
+                &snapshot,
+                None,
+                Some(&harness.pins),
+            )
+            .await
+            .err()
+            .expect("形态不符应报参数错误");
+        assert_eq!(error.code, "invalid_args");
+        assert_eq!(
+            error.message,
+            "内容动作与内容形态不符：期待贴图，得到image"
+        );
+        assert!(
+            harness.opened_pin_editors().is_empty(),
+            "宿主不应被形态不符的调用惊动"
+        );
+    }
+}
+
 // ── 插件贡献的内容动作（0.31.3）──────────────────────────────────────────────
 
 /// 与 `PluginCapabilityAdapter::policy` 同构：危险 / 敏感由 manifest 的 tool 声明
@@ -2220,10 +2262,12 @@ fn plugin_policy(dangerous: bool, sensitive: bool) -> CapabilityPolicy {
     }
 }
 
-/// 顶替插件 tool 能力的假能力：按声明的危险 / 敏感给 policy，记下最终参数。
+/// 顶替插件 tool 能力的假能力：按声明的危险 / 敏感给 policy，按声明的结果形态
+/// 返回，记下最终参数。
 struct PluginToolStub {
     id: &'static str,
     policy: CapabilityPolicy,
+    result: fn() -> CapabilityResult,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
@@ -2249,18 +2293,20 @@ impl Capability for PluginToolStub {
         // 内容动作从本地 surface 发起：origin 如实随调用下发，插件能力据此放行。
         assert!(matches!(ctx.origin, InvocationOrigin::LocalSurface));
         self.calls.lock().unwrap().push((self.id.to_string(), args));
-        Ok(plain_text("插件给出的文本"))
+        Ok((self.result)())
     }
 }
 
 fn plugin_tool(
     id: &'static str,
     policy: CapabilityPolicy,
+    result: fn() -> CapabilityResult,
     calls: &Arc<Mutex<Vec<(String, Value)>>>,
 ) -> Arc<dyn Capability> {
     Arc::new(PluginToolStub {
         id,
         policy,
+        result,
         calls: calls.clone(),
     })
 }
@@ -2319,6 +2365,19 @@ impl ActionConfirmer for RecordingConfirmer {
     }
 }
 
+/// 迟到确认桩：对话框开着的时候插件被禁用——同意前翻转同一份启用态再放行。
+struct DisablingConfirmer {
+    settings: Arc<FakePluginSettings>,
+}
+
+#[async_trait::async_trait]
+impl ActionConfirmer for DisablingConfirmer {
+    async fn confirm(&self, _prompt: ConfirmPrompt) -> bool {
+        self.settings.disable("acme.tools");
+        true
+    }
+}
+
 /// 一个声明了三个 tool 的插件：`summarize`（text 结果，安全）、`publish`
 ///（done 结果，危险）、`peek`（text 结果，敏感）。挂哪几条内容动作由用例给。
 fn plugin_manifest(content_actions: Value) -> PluginManifest {
@@ -2360,20 +2419,46 @@ const EVERY_ACTION: [&str; 3] = ["summarize", "publish", "peek"];
 struct PluginHarness {
     base: Harness,
     plugins: Vec<PluginContentAction>,
-    settings: FakePluginSettings,
+    /// Arc 共享：迟到确认桩要在对话框开着的时候翻转同一份启用态。
+    settings: Arc<FakePluginSettings>,
     confirmer: RecordingConfirmer,
 }
 
+/// 桩的默认返回结果按 manifest 声明的形态给：`publish` 声明 done → `Done`，
+/// 其余按文本结果投影（与 `plugin_manifest` 的声明保持一致）。
+fn tool_stub_result(tool: &str) -> fn() -> CapabilityResult {
+    if tool == "publish" {
+        done
+    } else {
+        plugin_text_result
+    }
+}
+
 impl PluginHarness {
-    /// `tools` 是要顶替注册的 tool 名（`summarize` / `publish` / `peek`）。
+    /// `tools` 是要顶替注册的 tool 名（`summarize` / `publish` / `peek`）；
+    /// 桩按声明的结果形态返回。
     async fn new(
         content_actions: Value,
-        tools: &[&str],
+        tools: &'static [&'static str],
+        calls: &Arc<Mutex<Vec<(String, Value)>>>,
+    ) -> Self {
+        let tools = tools
+            .iter()
+            .map(|tool| (*tool, tool_stub_result(tool)))
+            .collect::<Vec<_>>();
+        Self::with_tool_results(content_actions, &tools, calls).await
+    }
+
+    /// 与 [`Self::new`] 相同，但逐 tool 指定桩的返回结果——供“done 声明的 tool
+    /// 返回非 Done 结果”这类形态不符的反例用。
+    async fn with_tool_results(
+        content_actions: Value,
+        tools: &[(&'static str, fn() -> CapabilityResult)],
         calls: &Arc<Mutex<Vec<(String, Value)>>>,
     ) -> Self {
         let entries = tools
             .iter()
-            .map(|tool| {
+            .map(|(tool, result)| {
                 let id: &'static str = match *tool {
                     "summarize" => "acme_tools_summarize",
                     "publish" => "acme_tools_publish",
@@ -2381,13 +2466,13 @@ impl PluginHarness {
                     other => panic!("未知测试 tool: {other}"),
                 };
                 let policy = plugin_policy(*tool == "publish", *tool == "peek");
-                plugin_tool(id, policy, calls)
+                plugin_tool(id, policy, *result, calls)
             })
             .collect();
         Self {
             base: Harness::with_capabilities(entries).await,
             plugins: actions_from_manifest(&plugin_manifest(content_actions)),
-            settings: FakePluginSettings::default(),
+            settings: Arc::new(FakePluginSettings::default()),
             confirmer: RecordingConfirmer {
                 prompts: Mutex::new(Vec::new()),
                 approved: false,
@@ -2400,7 +2485,7 @@ impl PluginHarness {
             registry: &self.base.registry,
             chords: &self.base.chords,
             plugins: &self.plugins,
-            plugin_settings: Some(&self.settings),
+            plugin_settings: Some(self.settings.as_ref() as &dyn PluginSettingResolver),
         }
     }
 
@@ -2631,7 +2716,7 @@ async fn dangerous_and_sensitive_plugin_actions_ask_before_running() {
     );
     assert!(calls.lock().unwrap().is_empty(), "拒绝后能力未被调用");
 
-    // 同意：done 结果只提示，text 结果进剪贴板提示。
+    // 同意：done 结果按能力自己的 summary 提示，text 结果进剪贴板提示。
     let approving = RecordingConfirmer {
         prompts: Mutex::new(Vec::new()),
         approved: true,
@@ -2642,7 +2727,7 @@ async fn dangerous_and_sensitive_plugin_actions_ask_before_running() {
             .await
             .unwrap(),
         ContentActionOutcome::Done {
-            message: "已完成".into()
+            message: "ok".into()
         }
     );
     assert_eq!(
@@ -2666,6 +2751,43 @@ async fn dangerous_and_sensitive_plugin_actions_ask_before_running() {
         .map(|(id, _)| id.clone())
         .collect();
     assert_eq!(called, ["acme_tools_publish", "acme_tools_peek"]);
+
+    // done 声明的 tool 返回非 Done 结果：形态偏离声明，按内部错误处理，
+    // 不再假报“完成”。
+    let mismatch_calls = Arc::new(Mutex::new(Vec::new()));
+    let mismatched = PluginHarness::with_tool_results(
+        json!([decl("publish", "selection_non_empty", "publish")]),
+        &[("publish", plugin_text_result)],
+        &mismatch_calls,
+    )
+    .await;
+    let error = mismatched
+        .run(
+            "plugin.acme.tools.publish",
+            &text,
+            &snapshot,
+            Some(&approving),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CommandError::new(
+            "internal_error",
+            "内部错误: 内容动作 plugin.acme.tools.publish 返回了非完成结果",
+            false,
+        )
+    );
+    assert_eq!(
+        mismatch_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        ["acme_tools_publish"],
+        "失败发生在结果投影，不在调用前"
+    );
 }
 
 /// 执行时复核与列表同源：能力已撤销（插件禁用 / 卸载）、被用户按能力禁用、
@@ -2714,6 +2836,28 @@ async fn plugin_actions_recheck_at_execution_time() {
         .unwrap_err();
     assert_eq!(error.detail.unwrap()["reason"], "plugin_unavailable");
     assert!(calls.lock().unwrap().is_empty());
+}
+
+/// 迟到确认执行前重新复核：对话框开着的时候插件被禁用，同意后按结构化的
+/// “插件不可用”拒绝，能力不被调用——不让 Registry 报“能力不存在”。
+#[tokio::test]
+async fn late_confirmation_rechecks_the_plugin_before_invoking() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let harness = PluginHarness::new(every_action_decl(), &EVERY_ACTION, &calls).await;
+    let text = plugin_text("hello world");
+    let snapshot = PreconditionSnapshot::default();
+    let confirmer = DisablingConfirmer {
+        settings: harness.settings.clone(),
+    };
+
+    // 确认前条目还在（对话框因此弹出）；确认同意时插件被禁用，执行前复核拦下。
+    let error = harness
+        .run("plugin.acme.tools.publish", &text, &snapshot, Some(&confirmer))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "plugin_unavailable");
+    assert!(calls.lock().unwrap().is_empty(), "复核不过就不调用能力");
 }
 
 /// `text_is_non_target_lang` 的目标语言与 Context 触发规则同一解析：先看插件
@@ -2810,6 +2954,7 @@ async fn plugin_content_actions_show_in_the_feature_catalog() {
         .register(plugin_tool(
             "acme_tools_summarize",
             plugin_policy(false, false),
+            plugin_text_result,
             &calls,
         ))
         .unwrap();

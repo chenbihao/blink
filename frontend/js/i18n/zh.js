@@ -1851,6 +1851,8 @@ export const zh = {
     "content.no_text": "没有识别到文字",
     "content.copy_failed": "写入剪贴板失败",
     "content.transcribing": "正在转写…",
+    "content.recognized": "{message}：{text}",
+    "content.recognized_hint": "{message}（{hint}）：{text}",
     // 贴图窗口：本地菜单项与随状态变化的目录行文案（静态标题由目录下发）
     "pin.menu.copy_selection": "复制选中文字",
     "pin.menu.reset_zoom": "重置缩放",
