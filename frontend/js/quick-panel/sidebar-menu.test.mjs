@@ -283,6 +283,49 @@ test("an action whose result is another window hands over and the panel steps as
     assert.deepEqual(notice(), {text: "已另存为", error: false, actions: []});
 });
 
+test("an action belongs to the panel session it started in: a result that lands after the panel was closed and reopened neither hides the new panel nor speaks in it", async () => {
+    /** Choose a content row of the panel's current session. Its action stays unanswered;
+     *  meanwhile the panel is closed and opened again as the next session. */
+    async function chooseThenReopen(label, actionId) {
+        let resolve, reject;
+        host.outcome = new Promise((yes, no) => { resolve = yes; reject = no; });
+        await rightClick(card());
+        await choose(label);
+        assert.deepEqual(ran().map(args => args.actionId), [actionId], "the action was started by the session that chose it");
+        sidebar.hide();
+        epoch += 1;
+        await sidebar.start(epoch);
+        calls.length = 0;
+        return {
+            async answer(outcome) { resolve(outcome); await settle(); },
+            async fail(error) { reject(error); await settle(); },
+        };
+    }
+    const hides = () => calls.filter(call => call.command === "quick_panel_hide").map(call => call.args);
+
+    // The window that took over is the old session's business: the panel on screen now stays.
+    let pending = await chooseThenReopen("编辑图片", "image.edit");
+    await pending.answer({kind: "handoff"});
+    assert.deepEqual(hides(), [], "the old action does not hide the panel that has since been reopened");
+
+    // Nor does a result or a failure of the old session show up in the new one.
+    const before = notice();
+    pending = await chooseThenReopen("另存为…", "image.save_as");
+    await pending.answer({kind: "done", message: "已另存为"});
+    assert.deepEqual(notice(), before, "a result of the old session is not reported in the new one");
+    pending = await chooseThenReopen("另存为…", "image.save_as");
+    await pending.fail({code: "action_unavailable", message: "另存为…当前不可用", retryable: false});
+    assert.deepEqual(notice(), before, "a failure of the old session is not reported in the new one either");
+
+    // What lands while its own session is still on is acted on as before.
+    host.outcome = {kind: "handoff"};
+    await rightClick(card());
+    calls.length = 0;
+    await choose("编辑图片");
+    assert.deepEqual(hides(), [{epoch}], "the panel steps aside for the window that took over");
+    host.outcome = {kind: "done", message: "已保存到剪贴板"};
+});
+
 test("what did not run is said: the backend's reason, or that the panel's contents moved on; closing a dialog is not a failure", async () => {
     host.failure = {code: "action_unavailable", message: "另存为…当前不可用", retryable: false};
     await rightClick(card());

@@ -2,13 +2,17 @@
 //!
 //! 插件只提供数据：manifest 声明“哪种文本 → 哪个 tool、哪个参数”。这里把声明
 //! 整理成目录条目，与内置条目过同一套四道闸（[`availability`]）、走同一条执行
-//! 路径（`CapabilityRegistry::invoke`，来源 `LocalSurface`）——不新建执行体系，
-//! 插件也拿不到界面控制权（phase 0.31 §5.4）。
+//! 路径（`CapabilityRegistry::invoke_instance`，来源 `LocalSurface`）——不新建执行
+//! 体系，插件也拿不到界面控制权（phase 0.31 §5.4）。
 //!
 //! 适用条件复用 Context 触发条件的词汇（`context.when`）：链接 / 文件路径 /
 //! 非空文本 / 非目标语言的文本，所以插件动作只适用于文本内容。首版只承接结果
 //! 形态为 `text` / `done` 的 tool：图片字节进不了插件进程；列表型结果（词条、
 //! 多条候选）需要各 surface 的结果呈现协议，都不在本次范围。
+//!
+//! 绑参（0.31.5）：正文交给 `input`，其余绑定到设置的参数带上设置值——目录校验
+//! 既有“必填参数须绑定到设置”这一条，调用时就得真的把设置值放进 `arguments`。
+//! 必填绑定没有可用设置值的条目不出现在菜单里（[`PluginContentAction::missing_setting`]）。
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -17,14 +21,15 @@ use serde_json::Value;
 
 use super::catalog::{
     ActionGate, ContentActionGroup, ContentActionInfo, PATH_TEXT, Precondition,
-    PreconditionSnapshot, ResultPolicy, URL_TEXT, TextExtract, availability,
+    PreconditionSnapshot, ResultPolicy, URL_TEXT, TextExtract, Unavailable, availability,
 };
 use super::{ANY_TEXT, ContentKind, ContentSurface};
+use crate::capability::tool_projection::setting_configured;
 use crate::capability::{CapabilityRegistry, ResultShape};
 use crate::chord::ChordRegistry;
 use crate::plugin::{
-    ContentActionDecl, LocalizableText, ManifestContextWhen, PluginManifest, ToolDef,
-    plugin_tool_id,
+    ContentActionDecl, LocalizableText, ManifestContextWhen, PluginManifest, PluginSettingResolver,
+    ToolDef, plugin_tool_id,
 };
 
 /// 插件动作 id 的前缀——与内置条目（`image.*` / `text.*` …）不重叠。
@@ -57,6 +62,18 @@ fn known_icons() -> &'static HashSet<String> {
     })
 }
 
+/// 绑定到插件设置的 tool 参数：调用时参数值取自插件的 `setting` 项
+/// （manifest `setting_bindings`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingBinding {
+    /// tool 的参数名。
+    pub param: String,
+    /// 插件设置的键。
+    pub setting: String,
+    /// 该参数在 tool 的顶层 `required` 里：设置没有可用值时这条动作无从执行。
+    pub required: bool,
+}
+
 /// 一条插件贡献的内容动作——由 manifest 声明整理而来。与内置目录的编译期常量
 /// 不同，它是运行时数据：每次请求现取，插件启用 / 更新 / 卸载后下一次右键生效。
 #[derive(Debug, Clone)]
@@ -77,6 +94,8 @@ pub struct PluginContentAction {
     checks_text: bool,
     /// 接收内容正文的参数名。
     input: String,
+    /// 其余参数取自插件设置（按参数名排序）。
+    bindings: Vec<SettingBinding>,
     /// 结果策略：`text` 结果写入剪贴板并给预览，`done` 结果只提示。
     result: ResultPolicy,
 }
@@ -92,11 +111,54 @@ impl PluginContentAction {
         self.plugin_name.resolve(language)
     }
 
-    /// 绑参：正文交给声明的参数；其余参数（目标语言等）由插件按自身设置解析。
-    pub fn bind(&self, text: &str) -> Value {
+    /// 绑定到设置的参数——`(参数名, 设置键)`。
+    pub fn bindings(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.bindings
+            .iter()
+            .map(|binding| (binding.param.as_str(), binding.setting.as_str()))
+    }
+
+    /// 没有可用设置值的必填绑定参数：有则这条动作此刻无从执行，不该出现在
+    /// 菜单里。`settings` 为 `None`（没有插件引擎的运行时）时必填绑定一律不满足。
+    pub fn missing_setting(
+        &self,
+        settings: Option<&dyn PluginSettingResolver>,
+    ) -> Option<&SettingBinding> {
+        self.bindings.iter().find(|binding| {
+            binding.required
+                && !setting_configured(settings
+                    .and_then(|settings| settings.get_value(&self.plugin_id, &binding.setting)).as_ref())
+        })
+    }
+
+    /// 绑参：正文交给声明的参数；绑定到设置的参数带上设置值（0.31.5）——目录
+    /// 校验允许用设置补齐必填参数，调用时就得真的把它们交给插件，不能只发正文、
+    /// 让插件进程在 `arguments` 里找不到自己声明的必填项。设置未配置的可选参数
+    /// 不发送；必填参数没有值按不可用拒绝。
+    ///
+    /// 密钥字段只经插件的 `settings` 传递，用密钥补齐必填参数的声明不予承接。
+    pub fn bind(
+        &self,
+        text: &str,
+        settings: Option<&dyn PluginSettingResolver>,
+    ) -> Result<Value, Unavailable> {
         let mut args = serde_json::Map::new();
         args.insert(self.input.clone(), Value::String(text.to_string()));
-        Value::Object(args)
+        for binding in &self.bindings {
+            let value =
+                settings.and_then(|settings| settings.get_value(&self.plugin_id, &binding.setting));
+            match value {
+                Some(value) if setting_configured(Some(&value)) => {
+                    args.insert(binding.param.clone(), value);
+                }
+                // 读不出值而设置也没配置：必填参数补不上，这条动作无从执行。
+                _ if binding.required => {
+                    return Err(Unavailable::PluginSetting(binding.param.clone()));
+                }
+                _ => {}
+            }
+        }
+        Ok(Value::Object(args))
     }
 
     /// 按声明的结果形态得出的结果策略。
@@ -183,20 +245,19 @@ fn hostable_tool<'a>(
         }
         None => return Err("tool 未配置 projection 或未声明 result_shape"),
     }
-    let unbound_required = tool.parameters["required"]
+    for param in tool.parameters["required"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .any(|param| {
-            *param != decl.input
-                && !tool
-                    .setting_bindings
-                    .as_ref()
-                    .is_some_and(|bindings| bindings.contains_key(param))
-        });
-    if unbound_required {
-        return Err("tool 另有未绑定到设置的必填参数");
+        .filter(|param| *param != decl.input)
+    {
+        let Some(key) = tool.setting_bindings.as_ref().and_then(|bindings| bindings.get(param)) else {
+            return Err("tool 另有未绑定到设置的必填参数");
+        };
+        if manifest.settings_schema.iter().any(|field| field.secret && field.key == *key) {
+            return Err("tool 的必填参数不能绑定到密钥设置");
+        }
     }
     Ok(tool)
 }
@@ -266,6 +327,25 @@ fn action_from(
     };
     let done = tool.projection.as_ref().and_then(|rule| rule.result_shape)
         == Some(ResultShape::Done);
+    // 绑定到设置的参数：正文参数本身若也出现在绑定里，以正文为准（不覆盖）。
+    let required: Vec<&str> = tool.parameters["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut bindings: Vec<SettingBinding> = tool
+        .setting_bindings
+        .iter()
+        .flat_map(|bindings| bindings.iter())
+        .filter(|(param, _)| param.as_str() != decl.input)
+        .map(|(param, setting)| SettingBinding {
+            param: param.clone(),
+            setting: setting.clone(),
+            required: required.contains(&param.as_str()),
+        })
+        .collect();
+    bindings.sort_by(|a, b| a.param.cmp(&b.param));
     PluginContentAction {
         id: format!("{ID_PREFIX}{}.{}", manifest.id, decl.id),
         plugin_id: manifest.id.clone(),
@@ -276,6 +356,7 @@ fn action_from(
         kinds: kinds_for(decl.when),
         checks_text: decl.when == ManifestContextWhen::TextIsNonTargetLang,
         input: decl.input.clone(),
+        bindings,
         result: if done {
             ResultPolicy::DoneWithSummary {
                 fallback: ("已完成", "Done"),

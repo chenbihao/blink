@@ -478,13 +478,13 @@ impl CapabilityEnv for TauriDomainEnv {
         let (center_x, center_y) =
             crate::infra::platform::window::get_primary_monitor_center(width, height);
         let position = (x.unwrap_or(center_x), y.unwrap_or(center_y));
-        // show_translating 固定 false——仅截图翻译 UI 状态机需要该状态。
+        // 不显示「翻译中」——那只是截图翻译 UI 状态机的状态；贴图窗口也不自己发起翻译。
         crate::infra::platform::window::show_pin_window(
             &self.app,
             crate::infra::platform::window::PinImage::Png(std::sync::Arc::new(png_bytes)),
             position.0,
             position.1,
-            false,
+            crate::infra::platform::window::PinTranslate::None,
         )?;
         Ok(position)
     }
@@ -690,32 +690,20 @@ impl SurfacePort for TauriDomainEnv {
         }
     }
 
-    async fn save_image_as_dialog(&self, default_name: &str) -> Result<Option<String>, SurfaceError> {
-        use tauri_plugin_dialog::DialogExt;
-
+    async fn save_image_as_dialog(
+        &self,
+        default_name: (&str, &str),
+    ) -> Result<Option<String>, SurfaceError> {
         // 父窗口取发起内容动作的窗口（对话框模态于它，焦点随之归还）；
-        // 不在内容动作上下文里的调用方没有父窗口。
+        // 不在内容动作上下文里的调用方没有父窗口。默认文件名与过滤器按界面
+        // 语言给（见 `crate::app::dialogs`）。
         let parent = crate::app::content_action::CALLER_WINDOW
             .try_with(Clone::clone)
             .ok()
             .and_then(|label| self.app.get_webview_window(&label));
-        let app = self.app.clone();
-        let default_name = default_name.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut dialog = app
-                .dialog()
-                .file()
-                .add_filter("PNG 图片", &["png"])
-                .set_file_name(default_name);
-            if let Some(window) = parent {
-                dialog = dialog.set_parent(&window);
-            }
-            dialog.blocking_save_file().map(|path| path.to_string())
-        })
-        .await
-        .map_err(|e| SurfaceError::CreateFailed {
-            detail: format!("保存对话框任务失败: {e}"),
-        })
+        crate::app::dialogs::save_png_as(&self.app, parent, default_name)
+            .await
+            .map_err(|detail| SurfaceError::CreateFailed { detail })
     }
 
     async fn stage_panel_image(&self, png: Vec<u8>) -> Result<u64, SurfaceError> {

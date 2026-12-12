@@ -625,6 +625,10 @@ pub use maintenance::*;
 mod audio_transcribe;
 pub use audio_transcribe::*;
 
+// 0.31.5：引擎就绪保障从音频转写命令里拆出——预热与转写共用同一轮启动。
+mod engine_ready;
+pub(crate) use engine_ready::{SttEnsureError, ensure_stt_engine, spawn_stt_engine_prewarm};
+
 // ── 测试 ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

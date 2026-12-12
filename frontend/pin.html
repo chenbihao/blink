@@ -81,10 +81,10 @@
         sourceItemsFromOcrResult,
         translatedItemsFromLines,
     } from "./js/pin/pin-text-layer.js";
-    // 0.31.3：右键菜单的行构建与渲染——内容动作由后端目录下发，这里只拼本地项
-    import {PIN_MENU, pinMenuRows, renderPinMenu} from "./js/pin/pin-menu.js";
-    // 0.31.3：目录的异步回流——一次打开的票据校验，迟到目录一律丢弃
-    import {fillFromCatalog} from "./js/pin/ctx-menu-catalog.js";
+    // 0.31.3：右键菜单的行——内容动作由后端目录下发，这里只拼本地项（pin-menu.js）；
+    // 开关、票据、扩窗避让与点击分发的生命周期在 pin-ctx-menu.js（0.31.5 从本文件拆出）
+    import {PIN_MENU} from "./js/pin/pin-menu.js";
+    import {createPinCtxMenu} from "./js/pin/pin-ctx-menu.js";
 
     // 应用主题（右键菜单 / OCR 面板的 token 引用随用户主题切换）
     applyThemeFromConfig();
@@ -97,7 +97,7 @@
 
     const img = document.getElementById('pin-img');
     const zoomLabel = document.getElementById('zoom-level');
-    const ctxMenu = document.getElementById('ctx-menu');
+    const ctxMenuEl = document.getElementById('ctx-menu');
 
     /** 读一次界面语言并刷新本地文案：预热窗口常驻，语言可能在页面加载后改过，
      *  所以每次装载新图都重读（目录标题由后端按同一语言下发）。 */
@@ -140,17 +140,7 @@
     let miniAnimGen = 0;
     let pendingReconcileDpr = null; // 动画期间延后的 reconcile
 
-    let isCtxOpen = false;
-    // 每次打开菜单递增：目录回流与扩窗避让的 await 之后据此丢弃过期的继续。
-    let ctxMenuRequest = 0;
     let dragEndTime = 0;
-    // ── 右键菜单临时扩窗状态 ──
-    // 菜单打开期间窗口临时扩大到菜单完整可见；关闭即还原。不引入常驻的
-    // 隐形挡点击区域，也不参与 mini 动画（动画开始前先关菜单）。
-    // shiftX/shiftY：为避让屏幕边缘把窗口左/上移的物理像素；图片用
-    // menuShiftCss 的 CSS 偏移补偿，视觉位置不动。
-    let ctxExpand = null;
-    let menuShiftCss = {x: 0, y: 0};
 
     // 每次后端装载/回收一张 Pin 都递增；异步 OCR/翻译只能提交到启动时所属会话。
     let pinSessionGeneration = 0;
@@ -163,10 +153,11 @@
     // 当前图片是否已解码就绪：换新 src 时清零，load 时置位。识别、翻译与宿主
     // 触发的自动翻译都等它——对未解码的图取像素会得到空白。
     let pinImageReady = false;
-    // 宿主请求“以翻译贴图打开”：等当前图片就绪后执行翻译覆盖
-    //（内容动作 `image.translate` 在非贴图面上的落点，见 __blinkTranslatePin）。
+    // 宿主请求“以翻译贴图打开”：等当前图片就绪后执行翻译覆盖——请求随图片版本
+    // 交给 __blinkResetPin 的同一次初始化（内容动作 `image.translate` 在非贴图面上
+    // 的落点；见 requestAutoTranslate）。
     let autoTranslateRequested = false;
-    // 上面这个等待的「图片迟迟不就绪」超时定时器（到点按未就绪提示收尾，见 __blinkTranslatePin）
+    // 上面这个等待的「图片迟迟不就绪」超时定时器（到点按未就绪提示收尾，见 requestAutoTranslate）
     let autoTranslateTimer = null;
 
     function currentPinImageSeq() {
@@ -201,9 +192,10 @@
     // ── 0.23.12：文字图层几何 provider + 轻量 toast ─────────────
     /** 文字图层几何：pad（含菜单扩窗平移补偿）+ 图片 CSS 尺寸（baseCss × zoom）+ 资源像素尺寸。 */
     function pinTextLayerGeometry() {
+        const shift = ctxMenu.shift();
         return {
-            padX: PIN_PAD_CSS + menuShiftCss.x,
-            padY: PIN_PAD_CSS + menuShiftCss.y,
+            padX: PIN_PAD_CSS + shift.x,
+            padY: PIN_PAD_CSS + shift.y,
             cssW: baseCssW * zoom,
             cssH: baseCssH * zoom,
             srcW: sourcePixelW,
@@ -247,16 +239,18 @@
 
     /** 更新翻译中指示器中心（图片 CSS 中心 + pad/菜单平移补偿）。 */
     function updatePinIndicatorPosition() {
-        const cx = PIN_PAD_CSS + menuShiftCss.x + baseCssW * zoom / 2;
-        const cy = PIN_PAD_CSS + menuShiftCss.y + baseCssH * zoom / 2;
+        const shift = ctxMenu.shift();
+        const cx = PIN_PAD_CSS + shift.x + baseCssW * zoom / 2;
+        const cy = PIN_PAD_CSS + shift.y + baseCssH * zoom / 2;
         document.documentElement.style.setProperty('--pin-cx', cx + 'px');
         document.documentElement.style.setProperty('--pin-cy', cy + 'px');
     }
 
     /** 图片锚点：正常 = PIN_PAD_CSS；菜单扩窗平移期间补偿 shift，图片视觉位置不动。 */
     function setImgAnchor() {
-        img.style.left = (PIN_PAD_CSS + menuShiftCss.x) + 'px';
-        img.style.top = (PIN_PAD_CSS + menuShiftCss.y) + 'px';
+        const shift = ctxMenu.shift();
+        img.style.left = (PIN_PAD_CSS + shift.x) + 'px';
+        img.style.top = (PIN_PAD_CSS + shift.y) + 'px';
     }
 
     /** 一步提交窗口位置和尺寸（物理像素，通过 SetWindowPos 原子设置）。
@@ -271,7 +265,7 @@
                 {baseCssW, baseCssH, zoom: z, imageScreenX, imageScreenY},
                 monitorDpr,
             ),
-            ctxExpand,
+            ctxMenu.expansion(),
             monitorDpr,
         );
         lastCommitAt = performance.now();
@@ -332,15 +326,15 @@
 
             // 菜单扩窗期间窗口 origin 含 shift 平移，reconcileDpi 按
             // imageScreen = winX + pad 反推会偏差 shift；加回纠正
-            const shiftX = ctxExpand?.shiftX || 0;
-            const shiftY = ctxExpand?.shiftY || 0;
+            const shiftX = ctxMenu.expansion()?.shiftX || 0;
+            const shiftY = ctxMenu.expansion()?.shiftY || 0;
             imageScreenX = result.imageScreenX + shiftX;
             imageScreenY = result.imageScreenY + shiftY;
 
             // 用新矩形重设窗口（Windows 可能已改了位置或尺寸不对）；
             // 与回读矩形一致时跳过——纯状态同步不需要多余的 SetWindowPos。
             // 比较和提交都要应用菜单扩窗，否则安全网会把扩着的窗口缩回去
-            const final = expandRectForMenu(result, ctxExpand, newDpr);
+            const final = expandRectForMenu(result, ctxMenu.expansion(), newDpr);
             const rectUnchanged = final.winX === rect.x && final.winY === rect.y
                 && final.winW === rect.w && final.winH === rect.h;
             if (!rectUnchanged) {
@@ -418,7 +412,8 @@
 
     async function enterMiniMode() {
         if (miniState !== 'normal') return;
-        if (isCtxOpen) hideCtxMenu();
+        // 动画开始前先收菜单：菜单不参与 mini 动画，扩着的窗口也要先还原
+        ctxMenu.hide();
         const gen = ++miniAnimGen;
         miniState = 'entering';
         savedZoom = zoom;
@@ -479,7 +474,7 @@
 
     function exitMiniMode() {
         if (miniState !== 'mini') return;
-        if (isCtxOpen) hideCtxMenu();
+        ctxMenu.hide();
         const gen = ++miniAnimGen;
         miniState = 'exiting';
         cancelPendingCommit();
@@ -555,9 +550,12 @@
 
     // 后端复用窗口时通过 eval 调用此函数重置状态
     // sourceDpr 由后端从图片初始落点显示器算出，不依赖 window.devicePixelRatio
-    window.__blinkResetPin = function (dataUrl, pngW, pngH, screenX, screenY, showTranslating, sourceDpr, restoredZoom = 1) {
+    // autoTranslate：「以翻译贴图打开」——图片就绪后由本窗口执行翻译覆盖。意图随
+    // 图片版本交给这一次初始化，而不是事后另行投递：冷建窗时宿主的投递可能先于
+    // 本函数到达，随后就被开头的会话重置清掉，窗口一直停在「翻译中」（0.31.5）。
+    window.__blinkResetPin = function (dataUrl, pngW, pngH, screenX, screenY, showTranslating, sourceDpr, restoredZoom = 1, autoTranslate = false) {
         invalidatePinSession();
-        resetCtxExpansion();
+        ctxMenu.reset();
         sourcePixelW = pngW;
         sourcePixelH = pngH;
         const sdpr = sourceDpr || 1;
@@ -602,6 +600,7 @@
         }
         updatePinIndicatorPosition();
         refreshPinLanguage();
+        if (autoTranslate) requestAutoTranslate();
     };
 
     // 原地刷新 pin 图片（不重定位、不重置缩放）
@@ -610,6 +609,8 @@
             console.warn('[pin] 丢弃过期图片刷新', {expectedSeq, currentSeq: currentPinImageSeq()});
             return;
         }
+        // 开着的菜单是对着上一张图出的：换图即关，旧行不再可点
+        ctxMenu.hide();
         pinImageReady = false;
         if (w === sourcePixelW && h === sourcePixelH) {
             img.src = dataUrl;
@@ -638,7 +639,7 @@
     // N+1 回收时后端 eval 调用，清空图片和状态
     window.__blinkClearPin = function () {
         invalidatePinSession();
-        resetCtxExpansion();
+        ctxMenu.reset();
         img.src = '';
         sourcePixelW = 0;
         sourcePixelH = 0;
@@ -818,8 +819,8 @@
         if (isMiniAnimating()) return;
         // 菜单外按下左键 = 关菜单（Windows 菜单语义：按下即关）。不用 click：
         // click 在松开时才派发且可能被拖动残余逻辑吞掉，手感上"关不掉"。
-        if (isCtxOpen && !e.target.closest('#ctx-menu')) {
-            hideCtxMenu();
+        if (ctxMenu.isOpen() && !e.target.closest('#ctx-menu')) {
+            ctxMenu.hide();
         }
         if (e.target.closest('#ctx-menu')) return;
         // 检查是否点在图片可见区域内
@@ -864,7 +865,7 @@
         // 达到阈值，启动拖动；菜单开着则先收起（拖动即关菜单）
         dragCandidate = null;
         nativeDragActive = true;
-        if (isCtxOpen) hideCtxMenu();
+        ctxMenu.hide();
         if (isTallPinOverflow()) {
             // 超高长图：JS 拖动突破 DefWindowProc 移动循环的顶边钳制。
             // pointer capture 尽量保住窗口外的事件流（长图窗口巨大，鼠标
@@ -937,7 +938,7 @@
                 // pointerup / watchdog reconcile 已覆盖收敛
                 if (jsDrag || nativeDragActive) return;
                 // 扩窗平移量按旧 DPR 算的物理值，DPI 翻转后语义失效——先还原再 reconcile
-                if (isCtxOpen) hideCtxMenu();
+                ctxMenu.hide();
                 reconcileFromBackend(newScaleFactor);
             }
         }).catch(() => {
@@ -1032,6 +1033,48 @@
     });
 
     // ── 右键菜单 ──────────────────────────────────────────────
+    // 开关、票据（一次打开冻结的会话与图片版本）、扩窗避让与点击分发在
+    // pin-ctx-menu.js；行由后端目录与本地项拼成（pin-menu.js）。这里只提供窗口侧
+    // 的能力：读状态、扩窗、取目录、分发动作。
+    const ctxMenu = createPinCtxMenu(ctxMenuEl, {
+        content: () => ({session: pinSessionGeneration, version: currentPinImageSeq()}),
+        state: () => ({
+            mini: isMinimized,
+            hasSelection: !!getPinTextLayerSelection(),
+            // 0.23.12：文字图层状态化菜单——原文层激活时出「关闭识别」（译文层激活
+            // 保持原文语义可重挂）
+            sourceLayer: getPinTextLayerKind() === 'source',
+            translated: !!pinOriginalPng,
+            recognizing: ocrBusy,
+            translating: pinOverlayBusy,
+            staging,
+            versionKnown: currentPinImageSeq() !== null,
+        }),
+        viewport: () => ({width: window.innerWidth, height: window.innerHeight}),
+        avoidEdges: async (cssW, cssH) => {
+            const {x, y} = await computeExpandShift(cssW, cssH);
+            return {x, y, cssX: x / monitorDpr, cssY: y / monitorDpr};
+        },
+        // 扩窗状态已生效：图片用 CSS 偏移补偿窗口平移，视觉位置不动
+        applyExpansion: () => {
+            setImgAnchor();
+            applyTransformOnly();
+            relayoutPinTextLayer();
+            commitWindowRect();
+        },
+        collapse: () => {
+            setImgAnchor();
+            applyTransformOnly();
+            relayoutPinTextLayer();
+            if (!isMiniAnimating()) commitWindowRect();
+        },
+        load: async (version) =>
+            version === null ? [] : getContentActions(pinContent(myLabel, version)),
+        run: runMenuAction,
+        onCatalogError: (error) =>
+            console.warn('[pin] 内容动作目录加载失败', normalizeError(error).message),
+    });
+
     document.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         if (isMiniAnimating()) return;
@@ -1040,7 +1083,7 @@
         if (Date.now() - dragEndTime < 80) return;
         // 右键落在已打开的菜单上同样重定位菜单（小 pin 上菜单可能盖住大部分
         // 图片，静默忽略会让用户以为"没反应"、要按第二次）
-        showCtxMenu(e.clientX, e.clientY);
+        ctxMenu.show(e.clientX, e.clientY);
     });
 
     document.addEventListener('keydown', (e) => {
@@ -1057,8 +1100,8 @@
             return;
         }
         if (e.key === 'Escape') {
-            if (isCtxOpen) {
-                hideCtxMenu();
+            if (ctxMenu.isOpen()) {
+                ctxMenu.hide();
             } else if (isMinimized) {
                 exitMiniMode();
             } else if (clearPinTextSelection()) {
@@ -1068,104 +1111,6 @@
             }
         }
     });
-
-    /** 右键菜单显示——窗口放不下完整菜单时临时扩窗；定位钳制在窗口可视区域内，防止越界被裁。
-     *  内容动作由后端目录下发（出不出、文案、先后）：先出本地项 + 占位行，目录的读取、
-     *  回流校验与原地更新见 ctx-menu-catalog.js——重置缩放 / 关闭始终可用，不因目录
-     *  迟到或失败而点不了。
-     *  async：扩窗避让需查一次工作区（pin_work_area IPC）。 */
-    async function showCtxMenu(x, y) {
-        const request = ++ctxMenuRequest;
-        const session = pinSessionGeneration;
-        // mini 模式只保留重置缩放 + 关闭：不取目录。
-        const mini = isMinimized;
-        renderCtxMenu(mini ? [] : undefined, false);
-        const layout = () => layoutCtxMenu(x, y, request, session);
-        await layout();
-        if (mini || !isCurrentMenu(request, session)) return;
-        // 目录的读取、回流校验与原地更新见 ctx-menu-catalog.js
-        await fillFromCatalog({
-            layout,
-            current: () => isCurrentMenu(request, session),
-            load: async () => {
-                const version = currentPinImageSeq();
-                return version === null ? [] : getContentActions(pinContent(myLabel, version));
-            },
-            render: renderCtxMenu,
-            onError: e => console.warn('[pin] 内容动作目录加载失败', normalizeError(e).message),
-        });
-    }
-
-    /** 按窗口当前状态把行渲染进菜单：本地项 + 目录行 + 管理项（见 pin-menu.js）。 */
-    function renderCtxMenu(actions, failed) {
-        renderPinMenu(ctxMenu, pinMenuRows({
-            actions,
-            failed,
-            mini: isMinimized,
-            hasSelection: !!getPinTextLayerSelection(),
-            // 0.23.12：文字图层状态化菜单——原文层激活时「识别文字」变「关闭识别」
-            //（译文层激活保持原文语义可重挂）
-            sourceLayer: getPinTextLayerKind() === 'source',
-            translated: !!pinOriginalPng,
-            recognizing: ocrBusy,
-            translating: pinOverlayBusy,
-            staging,
-            versionKnown: currentPinImageSeq() !== null,
-        }));
-    }
-
-    /** 这次打开是否仍然有效：没被关闭或被下一次右键取代，且贴图没换图。 */
-    function isCurrentMenu(request, session) {
-        return request === ctxMenuRequest && session === pinSessionGeneration && isCtxOpen;
-    }
-
-    /** 量菜单尺寸 → 放不下就临时扩窗 → 钳制进窗口可视区域。目录回流后菜单变高时
-     *  会再排一次，小贴图可能再扩一次窗。 */
-    async function layoutCtxMenu(x, y, request, session) {
-        ctxMenu.classList.remove('hidden');
-        // 菜单一经显示就算打开：await 扩窗避让期间，按下即关 / Esc 照常收起它
-        isCtxOpen = true;
-        // 先显示才能测量尺寸（菜单 CSS 尺寸不随窗口 resize 变化，此处测量即最终值）
-        const rect = ctxMenu.getBoundingClientRect();
-        const EDGE = 4;
-
-        let winW = window.innerWidth;
-        let winH = window.innerHeight;
-        let shiftCssX = menuShiftCss.x;
-        let shiftCssY = menuShiftCss.y;
-        const needW = Math.ceil(rect.width) + EDGE * 2;
-        const needH = Math.ceil(rect.height) + EDGE * 2;
-        if (needW > winW || needH > winH) {
-            const targetW = Math.max(needW, winW);
-            const targetH = Math.max(needH, winH);
-            const shift = await computeExpandShift(targetW, targetH);
-            // await 期间菜单可能已被关闭（pointerdown dismiss / ESC）或被下一次右键
-            // 取代，过期的排版直接放弃
-            if (!isCurrentMenu(request, session)) return;
-            ctxExpand = {cssW: targetW, cssH: targetH, shiftX: shift.x, shiftY: shift.y};
-            menuShiftCss = {x: shift.x / monitorDpr, y: shift.y / monitorDpr};
-            shiftCssX = menuShiftCss.x;
-            shiftCssY = menuShiftCss.y;
-            setImgAnchor();
-            applyTransformOnly();
-            relayoutPinTextLayer();
-            commitWindowRect();
-            winW = targetW;
-            winH = targetH;
-        }
-        let mx = x + shiftCssX;
-        let my = y + shiftCssY;
-        // 右越界 → 左移
-        if (mx + rect.width > winW - EDGE) {
-            mx = Math.max(EDGE, winW - rect.width - EDGE);
-        }
-        // 下越界 → 上移
-        if (my + rect.height > winH - EDGE) {
-            my = Math.max(EDGE, winH - rect.height - EDGE);
-        }
-        ctxMenu.style.left = mx + 'px';
-        ctxMenu.style.top = my + 'px';
-    }
 
     /** 计算菜单扩窗避让屏幕边缘所需的左/上平移（物理像素）。
      *  扩窗默认只向右/下（origin 不动 → 图片物理位置不动）；右/下边界超出
@@ -1191,42 +1136,20 @@
         return shift;
     }
 
-    function hideCtxMenu() {
-        // 作废在途的打开：目录回流与扩窗避让的 await 之后据此放弃继续
-        ctxMenuRequest++;
-        ctxMenu.classList.add('hidden');
-        isCtxOpen = false;
-        if (ctxExpand) {
-            ctxExpand = null;
-            menuShiftCss = {x: 0, y: 0};
-            setImgAnchor();
-            applyTransformOnly();
-            relayoutPinTextLayer();
-            if (!isMiniAnimating()) commitWindowRect();
-        }
+    /** 贴图窗口自己执行的目录动作：图上文字层、原地替换、带当前位置与回执的暂存
+     *  都离不开窗口状态。目录只决定这些行出不出生效。 */
+    const PIN_LOCAL_ACTIONS = new Set([
+        CONTENT_ACTION.ocr, CONTENT_ACTION.translate, CONTENT_ACTION.stageQuickPanel,
+    ]);
+
+    /** 发起动作时冻结的身份是否仍是这张贴图上的这一张图。 */
+    function isTicketCurrent(ticket) {
+        return ticket.session === pinSessionGeneration && ticket.version === currentPinImageSeq();
     }
 
-    /** 会话重置（__blinkResetPin / __blinkClearPin）时清掉菜单与扩窗状态。
-     *  不做还原提交——调用方随后会按新状态提交窗口矩形。 */
-    function resetCtxExpansion() {
-        ctxMenuRequest++;
-        ctxMenu.classList.add('hidden');
-        isCtxOpen = false;
-        ctxExpand = null;
-        menuShiftCss = {x: 0, y: 0};
-    }
-
-    // 菜单点击统一分发。本地项与三项目录动作由贴图窗口自己执行——图上文字层、
-    // 原地替换、带当前位置与回执的暂存都离不开窗口状态；目录只决定这些行出不
-    // 出、文案与先后。其余目录动作交给内容动作集。
-    ctxMenu.addEventListener('click', (e) => {
-        const button = e.target.closest('button[data-action]');
-        if (!button || button.disabled) return;
-        hideCtxMenu();
-        runMenuAction(button.dataset.action);
-    });
-
-    function runMenuAction(id) {
+    // 菜单点击分发，票据是菜单打开时冻结的会话与图片版本。本地项与管理项直接执行；
+    // 其余目录动作交给内容动作集。
+    function runMenuAction(id, ticket) {
         if (id === PIN_MENU.copySelection) {
             const sel = getPinTextLayerSelection();
             if (!sel) return;
@@ -1249,53 +1172,79 @@
             }
         } else if (id === PIN_MENU.close) {
             closePin();
-        } else if (id === CONTENT_ACTION.ocr) {
-            // 原文层已激活 → 切换为关闭；译文层激活 → 重挂原文层（翻译后重新识别）
-            if (getPinTextLayerKind() === 'source') {
-                exitPinTextLayer();
-            } else {
-                runPinOcr();
-            }
-        } else if (id === CONTENT_ACTION.translate) {
-            if (pinOriginalPng) {
-                restorePinOriginal();
-            } else {
-                translatePinImageOverlay();
-            }
-        } else if (id === CONTENT_ACTION.stageQuickPanel) {
-            stageImageToPanel();
+        } else if (id === PIN_MENU.closeOcr) {
+            exitPinTextLayer();
+        } else if (id === PIN_MENU.restoreOriginal) {
+            restorePinOriginal(ticket);
+        } else if (PIN_LOCAL_ACTIONS.has(id)) {
+            runPinLocalAction(id, ticket);
         } else {
-            runCatalogAction(id);
+            runCatalogAction(id, ticket);
+        }
+    }
+
+    /** 贴图窗口自己执行的目录动作不经内容动作执行器，也就没有它的执行复核。菜单
+     *  打开后门禁可能已经变了（关掉对应的 Chord、禁用插件）：开始前对着同一张图
+     *  再取一次目录，这一行已经不在就不执行，如实提示。 */
+    async function runPinLocalAction(id, ticket) {
+        // null = 目录没读出来，这一行是否还可用无从确认
+        let listed = null;
+        try {
+            const actions = await getContentActions(pinContent(myLabel, ticket.version));
+            listed = Array.isArray(actions) && actions.some((action) => action.id === id);
+        } catch (error) {
+            const err = normalizeError(error);
+            console.warn(`[pin] 内容动作目录复核失败 [${err.code}] ${err.message}`);
+        }
+        // 复核期间贴图被复位 / 回收，或图已被原地替换：不再开始
+        if (!isTicketCurrent(ticket)) return;
+        // 读不出目录时同样不执行，但按加载失败如实提示，不说成「已不可用」。
+        if (listed !== true) {
+            showPinToast(t(listed === false ? "content.action_unavailable" : "content.failed"));
+            return;
+        }
+        if (id === CONTENT_ACTION.ocr) {
+            runPinOcr();
+        } else if (id === CONTENT_ACTION.translate) {
+            translatePinImageOverlay(ticket.version);
+        } else {
+            stageImageToPanel(ticket.version);
         }
     }
 
     /** 目录里交给内容动作集执行的动作（问 AI、保存到剪贴板、另存为、带贴图来源的
-     *  编辑图片）：后端按句柄取图，图片字节不经前端，结果按目录的结果策略承接。 */
-    function runCatalogAction(id) {
-        const version = currentPinImageSeq();
-        if (version === null) {
+     *  编辑图片）：后端按句柄取图，图片字节不经前端，结果按目录的结果策略承接。
+     *  句柄与结果承接都用发起时冻结的那一张图。 */
+    function runCatalogAction(id, ticket) {
+        if (ticket.version === null) {
             showPinToast(t("pin.toast.image_not_ready"));
             return;
         }
-        runContentActionOn(pinContent(myLabel, version), id, {
+        // 提示只对发起时那张贴图的会话生效：窗口已被复位 / 回收给别的图，迟到的
+        // 结果不再提示。
+        const live = () => ticket.session === pinSessionGeneration;
+        runContentActionOn(pinContent(myLabel, ticket.version), id, {
             // 结果在别的窗口（编辑器、对话窗）或系统剪贴板：贴图留在原处。
             // 0.23.12：编辑器确实打开后才清文字图层（编辑会改图，层数据失效）；启动失败时图层保留
             handoff: () => {
-                if (id === CONTENT_ACTION.pinEdit) exitPinTextLayer();
+                // 只清发起时那张图上的图层：结果迟到时图可能已被翻译覆盖原地替换，
+                // 替换图上的层属于新图。
+                if (id === CONTENT_ACTION.pinEdit && isTicketCurrent(ticket)) exitPinTextLayer();
             },
             done: (message) => {
-                if (message) showPinToast(message);
+                if (message && live()) showPinToast(message);
             },
             // 用户关掉另存为对话框不算失败，没有反馈
             cancelled: () => {},
-            failed: (error) => showPinToast(commandErrorText(error, t("action.failed"))),
+            failed: (error) => {
+                if (live()) showPinToast(commandErrorText(error, t("action.failed")));
+            },
         });
     }
 
     /** 暂存到快捷面板：走贴图窗口自己的暂存命令（按当前位置与尺寸入右栏、收起原
      *  贴图、弹回执），与按内容暂存的能力不同——后者不认窗口，也收不起这张贴图。 */
-    async function stageImageToPanel() {
-        const version = currentPinImageSeq();
+    async function stageImageToPanel(version) {
         if (staging || version === null || baseCssW <= 0) return;
         const generation = pinSessionGeneration;
         staging = true;
@@ -1403,13 +1352,14 @@
     // 替换注册表与显示；替换后菜单项变为「还原原图」，点击恢复原图。
     // 原图仅保存在本会话内存中，应用重启后不可还原。
     // 0.31.3：目录动作 `image.translate` 在贴图窗口自己发起时走这里（原地替换）；
-    // 在别的 surface 上发起时，后端以翻译贴图打开并经 __blinkTranslatePin 请求
-    // 本窗口执行同一流程——译文始终由贴图窗口合成。
+    // 在别的 surface 上发起时，后端以翻译贴图打开，本窗口在初始化时接到自动翻译
+    // 意图后执行同一流程——译文始终由贴图窗口合成。
 
-    // 宿主的“以翻译贴图打开”请求。请求可能先于、也可能晚于 __blinkResetPin 到达，
-    // 所以只记一个标志，等当前图片解码完成再执行；回收、图片加载失败与迟迟不
-    // 就绪时作废（后者按「图片未就绪」提示，不让「翻译中」一直挂着）。
-    window.__blinkTranslatePin = function () {
+    /** “以翻译贴图打开”：意图由 __blinkResetPin 的 autoTranslate 参数随图片版本带
+     *  进来。图片此时还没解码完成，所以只记一个标志，等当前图片加载完成再执行；
+     *  回收、图片加载失败与迟迟不就绪时作废（后者按「图片未就绪」提示，不让
+     *  「翻译中」一直挂着）。 */
+    function requestAutoTranslate() {
         autoTranslateRequested = true;
         if (!pinImageReady) {
             // 图片迟迟不就绪：按「图片未就绪」提示，不做翻译，也不让「翻译中」一直挂着
@@ -1457,11 +1407,12 @@
         return new Uint8Array(await blob.arrayBuffer());
     }
 
-    /** 翻译覆盖：OCR → 批量翻译（逐行降级）→ 嵌图合成 → 按 label 原地替换。 */
-    async function translatePinImageOverlay() {
+    /** 翻译覆盖：OCR → 批量翻译（逐行降级）→ 嵌图合成 → 按 label 原地替换。
+     *  只翻译发起时那一张图（`version`）：流程中途图若被替换，结果按版本对不上丢弃。 */
+    async function translatePinImageOverlay(version = currentPinImageSeq()) {
         if (pinOverlayBusy) return;
         const generation = pinSessionGeneration;
-        const expectedSeq = currentPinImageSeq();
+        const expectedSeq = version;
         if (expectedSeq === null) {
             showPinToast(t("pin.toast.image_not_ready"));
             return;
@@ -1583,12 +1534,12 @@
         }
     }
 
-    /** 还原原图：把覆盖前的 PNG 写回注册表并换回显示。 */
-    async function restorePinOriginal() {
+    /** 还原原图：把覆盖前的 PNG 写回注册表并换回显示。只还原发起时那一张图。 */
+    async function restorePinOriginal(ticket) {
         if (pinOverlayBusy || !pinOriginalPng) return;
         const generation = pinSessionGeneration;
-        const expectedSeq = currentPinImageSeq();
-        if (expectedSeq === null) return;
+        const expectedSeq = ticket.version;
+        if (currentPinImageSeq() !== expectedSeq) return;
         const originalPng = pinOriginalPng;
         pinOverlayBusy = true;
         try {
@@ -1633,7 +1584,7 @@
         });
     }
 
-    // 必须放在模块末尾：ready 表示 __blinkResetPin、拖动/滚轮监听器等均已安装完成。
+    // 必须放在模块末尾：ready 表示 __blinkResetPin、拖动/滚轮监听器、菜单控制器等均已安装完成。
     // 提前通知会让后端在模块仍初始化时借出 spare，暴露半初始化窗口。
     if (isPreheat) {
         pinSpareReady().catch((e) => {

@@ -1050,7 +1050,7 @@ mod tests {
         }
         async fn save_image_as_dialog(
             &self,
-            _: &str,
+            _: (&str, &str),
         ) -> Result<Option<String>, crate::capability::SurfaceError> {
             unreachable!()
         }

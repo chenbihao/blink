@@ -219,11 +219,12 @@ test('加载占位期间的点击不执行任何动作；旧代次点击被拒�
     assert.equal(h.ipc.filter(call => call.command === 'run_content_action').length, 0, '旧代次点击不执行新位置的动作');
 });
 
-test('点击目录项经 run_content_action 执行；handoff 时主窗让位', async () => {
+test('点击目录项经 run_content_action 执行；让位由后端执行器负责，前端不再自己隐藏主窗', async () => {
     const h = await setup();
     await h.choose('问 AI');
     assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: imageRef}, actionId: 'image.ask_ai'});
-    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+    // 隐藏与开窗失败后的恢复都归后端（限定在发起会话）；各调用面不再各自隐藏。
+    assert.deepEqual(h.calls, []);
 });
 
 test('另存为取消不算失败；执行失败按动作 id 报错', async () => {
@@ -381,14 +382,13 @@ test('目录在首屏预算内回流时只弹一次最终菜单', async () => {
     assert.equal(menu.at(-1).label, 'menu.delete');
 });
 
-test('链接文本：打开链接行带目标摘要，点击经 run_content_action 打开后主窗让位', async () => {
+test('链接文本：打开链接行带目标摘要，点击经 run_content_action 打开', async () => {
     const h = await setup({ref: textRef, actions: textFileCatalog.text_url.zh});
     await h.choose('menu.content_target:打开链接:https://example.com/page');
     assert.deepEqual(plain(h.ipc.find(call => call.command === 'content_actions').args),
         {source: {kind: 'clipboard', entry: textRef}});
     assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: textRef}, actionId: 'text.open_url'});
-    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
-    assert.ok(!h.calls.some(call => call.id === 'run_builtin_action'), '不再经 run_builtin_action 转发');
+    assert.deepEqual(h.calls, [], '主窗让位归后端，前端不再转发也不再隐藏');
 });
 
 test('打开类目标摘要超长时截断；路径文本出打开路径与资源管理器定位', async () => {
@@ -408,31 +408,71 @@ test('打开类目标摘要超长时截断；路径文本出打开路径与资�
         ['menu.content_target:打开路径:C:\\Users\\docs', 'menu.content_target:资源管理器定位:C:\\Users\\docs', '编辑']);
 });
 
-test('复制：回写频率加权后经 run_content_action 复制，主窗让位', async () => {
-    const h = await setup({ref: textRef});
-    await h.choose('复制');
-    assert.deepEqual(h.calls, [{id: 'hit', ref: 't1'}, {id: 'hide'}]);
-    assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: textRef}, actionId: 'text.copy'});
+test('复制：经 run_content_action 复制，成功后才回写频率加权；失败如实报错、不计频次', async () => {
+    // `text.copy` 的结果策略是 handoff（与后端目录一致）：复制完成即成功，没有 done 提示。
+    for (const outcome of [{kind: 'handoff'}, {kind: 'done', message: '已复制'}]) {
+        const h = await setup({ref: textRef, outcome});
+        await h.choose('复制');
+        assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: textRef}, actionId: 'text.copy'});
+        assert.equal(h.calls.filter(call => call.id === 'hit').length, 1, '复制成功后计一次频次');
+        assert.deepEqual(plain(h.calls.find(call => call.id === 'hit')), {id: 'hit', ref: 't1'});
+        assert.ok(!h.calls.some(call => call.id === 'hide'), '主窗让位归后端，前端不隐藏');
+    }
+
+    const failed = await setup({ref: textRef,
+        failure: {code: 'internal_error', message: '剪贴板正被其他程序占用', retryable: true}});
+    await failed.choose('复制');
+    assert.deepEqual(runArgs(failed), {source: {kind: 'clipboard', entry: textRef}, actionId: 'text.copy'},
+        '仍然经内容动作集发起');
+    assert.ok(!failed.calls.some(call => call.id === 'hit'), '复制失败不计频次');
+    assert.deepEqual(plain(failed.calls), [{id: 'error', action: 'text.copy',
+        error: {code: 'internal_error', message: '剪贴板正被其他程序占用', retryable: true}}], '按动作报错');
 });
 
-test('编辑与钉为便签经 run_content_action 执行；让位前选择已变则不隐藏', async () => {
+test('三段式：对象本地项在前，目录项（回流前是加载占位）居中，管理项在后', async t => {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    // 颜色文本条目：多格式复制与贴便签是对象本地项，不因目录驱动而排到目录之后。
+    const overrides = {parseColor: () => ({hex: '#336699', rgb: 'rgb(51, 102, 153)', hsl: 'hsl(210, 46%, 40%)'})};
+    const li = {isConnected: true,
+        dataset: {source: 'clipboard', clipboardKind: 'text', clipboardId: textRef.id,
+            actions: JSON.stringify(entryActions.text(textRef))},
+        closest() {return this;}, querySelector: selector => selector === '.item-name' ? {textContent: '#336699'} : null};
+    let finish;
+    const h = await setup({ref: textRef, actions: () => new Promise(resolve => {finish = resolve;}), overrides});
+    h.events.get('contextmenu')({target: li, preventDefault() {}});
+    t.mock.timers.tick(32);
+    const shape = items => items.map(item => item.separator ? '|' : item.label);
+    assert.deepEqual(shape(h.menus()[0]), [
+        'menu.copyHex', 'menu.copyRgb', 'menu.copyHsl', '|', 'menu.createStickyFromColor',
+        '|', 'content.loading',
+        '|', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', '|', 'menu.delete',
+    ]);
+    finish(catalogs.text);
+    await h.settle();
+    assert.deepEqual(shape(h.menus().at(-1)), [
+        'menu.copyHex', 'menu.copyRgb', 'menu.copyHsl', '|', 'menu.createStickyFromColor', '|',
+        ...catalogs.text.flatMap((action, index, all) => index && all[index - 1].group !== action.group
+            ? ['|', action.title] : [action.title]),
+        '|', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', '|', 'menu.delete',
+    ], '目录组按组分隔，整体夹在对象本地项与管理项之间');
+
+    // 目录为空：两段直接相接，中间不留空的分隔线或占位。
+    const empty = await setup({ref: textRef, actions: [], overrides});
+    empty.events.get('contextmenu')({target: li, preventDefault() {}});
+    await empty.settle();
+    assert.deepEqual(shape(empty.items()), [
+        'menu.copyHex', 'menu.copyRgb', 'menu.copyHsl', '|', 'menu.createStickyFromColor',
+        '|', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', '|', 'menu.delete',
+    ]);
+});
+
+test('编辑、钉为便签与问 AI 经 run_content_action 执行；让位归后端，前端不隐藏主窗', async () => {
     for (const [label, actionId] of [['编辑', 'text.edit'], ['钉为便签', 'text.sticky'], ['问 AI', 'text.ask_ai']]) {
         const h = await setup({ref: textRef});
         await h.choose(label);
         assert.equal(runArgs(h)?.actionId, actionId);
-        assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+        assert.deepEqual(plain(h.calls), [], '隐藏主窗与失败恢复归后端执行器，前端不重复让位');
     }
-    let finish;
-    const h = await setup({ref: textRef, outcome: () => new Promise(resolve => {finish = resolve;})});
-    h.open();
-    await h.settle();
-    const menu = h.items();
-    const index = menu.findIndex(item => item.label === '编辑');
-    h.events.get('action')({payload: {actionId: index, menuId: menu[index].menuId, generation: menu[index].generation}});
-    h.refs = [{kind: 'text', id: 'new'}];
-    finish({kind: 'handoff'});
-    await h.settle();
-    assert.deepEqual(h.calls, [], '执行期间选择已变，不隐藏后来的内容');
 });
 
 test('翻译：译文写入剪贴板，提示带预览与“编辑”入口', async () => {
@@ -526,7 +566,7 @@ test('多选由批量菜单接管：不注入目录组，也不请求目录', as
 
 // ── 文件（0.31.1）────────────────────────────────────────────────────────────
 
-test('文件条目：打开与定位带路径摘要；复制路径完成即提示并刷新，复制文件标注 Ctrl+C 并让位', async () => {
+test('文件条目：打开与定位带路径摘要；复制路径完成即提示并刷新，复制文件标注 Ctrl+C', async () => {
     const handoff = {kind: 'handoff'};
     const h = await setup({ref: fileRef, outcome: args => args.actionId === 'file.copy_paths'
         ? {kind: 'done', message: '已复制路径'} : handoff});
@@ -548,7 +588,7 @@ test('文件条目：打开与定位带路径摘要；复制路径完成即提�
     const copied = await setup({ref: fileRef});
     await copied.choose('复制文件');
     assert.equal(runArgs(copied).actionId, 'file.copy');
-    assert.deepEqual(copied.calls.map(call => call.id), ['hide']);
+    assert.deepEqual(plain(copied.calls), [], '主窗让位归后端，前端不隐藏');
 });
 
 test('图片文件一步继承图片动作；动图、文本文件与多文件按种类给动作', async () => {
@@ -564,7 +604,7 @@ test('图片文件一步继承图片动作；动图、文本文件与多文件�
     image.events.get('action')({payload: {actionId: pin, menuId: menu[pin].menuId, generation: menu[pin].generation}});
     await image.settle();
     assert.deepEqual(runArgs(image), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'image.pin'});
-    assert.deepEqual(image.calls.map(call => call.id), ['hide']);
+    assert.deepEqual(plain(image.calls), [], '主窗让位归后端，前端不隐藏');
 
     const titles = async key => {
         const h = await setup({ref: fileRef, actions: textFileCatalog[key].zh});
@@ -584,7 +624,7 @@ test('文本文件的“问 AI”经 run_content_action 带附件引用打开对
     const h = await setup({ref: fileRef, actions: textFileCatalog.file_text.zh});
     await h.choose('问 AI');
     assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'file.ask_ai'});
-    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+    assert.deepEqual(plain(h.calls), [], '主窗让位归后端，前端不隐藏');
 });
 
 // ── 音频（0.31.2）────────────────────────────────────────────────────────────
@@ -655,11 +695,11 @@ test('转写失败、被取消或没有识别到语音时，持续提示都有�
     ]);
 });
 
-test('音频的“发送到 AI 聊天”经 run_content_action 带音频附件打开对话窗，主窗让位', async () => {
+test('音频的“发送到 AI 聊天”经 run_content_action 带音频附件打开对话窗', async () => {
     const h = await setup({ref: fileRef, actions: audioCatalog});
     await h.choose('发送到 AI 聊天');
     assert.deepEqual(runArgs(h), {source: {kind: 'clipboard', entry: fileRef}, actionId: 'audio.ask_ai'});
-    assert.deepEqual(h.calls.map(call => call.id), ['hide']);
+    assert.deepEqual(plain(h.calls), [], '主窗让位归后端，前端不隐藏');
     assert.deepEqual([...new Set(h.ipc.map(call => call.command))].sort(),
         ['content_actions', 'run_content_action', 'show_context_menu'],
         '音频附件引用由后端在执行时签发，前端不再调专用签发命令');

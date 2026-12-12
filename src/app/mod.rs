@@ -9,6 +9,7 @@ pub mod commands;
 pub mod config;
 pub mod config_sync_service; // 0.28.6：WebDAV 配置同步应用服务（SyncLocalEnv 实现）
 pub mod content_action; // 0.31.0：内容动作集（句柄→能力输入的解析器 + content_actions / run_content_action）
+pub(crate) mod dialogs; // 0.31.5：系统文件对话框的本地化（界面语言 / 中英择一 / 另存为 PNG）
 pub(crate) mod quick_panel;
 pub mod gif_service; // 0.28.7：GIF 录制编排（会话/控制条/编辑时间轴/导出分派）
 pub mod gif_draft; // 0.28.23：录制编辑进度草稿（防抖保存/身份校验恢复）

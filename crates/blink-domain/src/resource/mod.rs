@@ -48,7 +48,8 @@ pub use error::{ResourceError, ResourceErrorKind};
 //（LegQuota/Config/Stats 等由测试与后续消费方使用）。
 #[allow(unused_imports)]
 pub use store::{
-    DefaultResourceStore, LegQuota, ResourceStoreConfig, ResourceStoreStats, precheck_local_file,
+    DefaultResourceStore, LegQuota, ResourceStoreConfig, ResourceStoreStats,
+    open_local_file_for_precheck, precheck_local_file,
 };
 #[allow(unused_imports)]
 pub use types::{

@@ -11,6 +11,7 @@ use crate::content_action::FileType;
 use crate::content_action::catalog::{ContentActionOutcome, Unavailable, actions_for, project_with};
 use crate::content_action::TextForm;
 use crate::editor::SourceDescriptor;
+use crate::plugin::PluginSettingResolver;
 
 /// 只用来让“目标已注册且可调用”成立的假能力。
 struct Stub(&'static str);
@@ -354,18 +355,129 @@ fn language_condition_looks_at_the_text() {
     assert!(text_condition_met(summarize, "", "zh"));
 }
 
+/// 插件设置桩：按 `(插件 id, 设置键)` 给原始值（不限字符串）。
+struct Settings(Vec<(&'static str, &'static str, Value)>);
+
+impl PluginSettingResolver for Settings {
+    fn get_string(&self, plugin_id: &str, key: &str) -> Option<String> {
+        self.get_value(plugin_id, key)
+            .and_then(|value| value.as_str().map(str::to_string))
+    }
+
+    fn get_value(&self, plugin_id: &str, key: &str) -> Option<Value> {
+        self.0
+            .iter()
+            .find(|(plugin, setting, _)| *plugin == plugin_id && *setting == key)
+            .map(|(_, _, value)| value.clone())
+    }
+}
+
 /// 绑参只把正文交给声明的参数：不 trim、不带别的参数。
 #[test]
 fn binding_hands_the_text_to_the_declared_parameter() {
     let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    let none = Settings(vec![]);
     assert_eq!(
-        actions[0].bind("  hi  "),
+        actions[0].bind("  hi  ", Some(&none)).unwrap(),
         serde_json::json!({"text": "  hi  "})
     );
     assert_eq!(
-        actions[1].bind("https://example.com"),
+        actions[1].bind("https://example.com", None).unwrap(),
         serde_json::json!({"url": "https://example.com"})
     );
+    assert!(actions[0].bindings().next().is_none(), "没有绑定声明的 tool 只带正文");
+}
+
+/// 必填参数绑定到设置（0.31.5）：目录校验据此放行，调用时就必须把设置值放进
+/// `arguments`——只发正文的话，插件进程在 `arguments` 里找不到自己声明的必填项。
+#[test]
+fn setting_bound_required_parameters_carry_their_setting_value() {
+    let actions = actions_from_manifest(&manifest(TOOLS, DECLS));
+    let publish = find_plugin_action(&actions, "plugin.acme.tools.publish").unwrap();
+    assert_eq!(publish.bindings().collect::<Vec<_>>(), [("channel", "channel")]);
+
+    // 设置已配置：正文之外带上绑定参数的值。
+    let settings = Settings(vec![("acme.tools", "channel", serde_json::json!("#general"))]);
+    assert_eq!(
+        publish.bind("hello", Some(&settings)).unwrap(),
+        serde_json::json!({"text": "hello", "channel": "#general"})
+    );
+    assert!(publish.missing_setting(Some(&settings)).is_none());
+
+    // 读不到设置、设置是 null 或空字符串：必填绑定无从满足——拒绝，不漏发。
+    for missing in [
+        Settings(vec![]),
+        Settings(vec![("acme.tools", "channel", Value::Null)]),
+        Settings(vec![("acme.tools", "channel", serde_json::json!(""))]),
+    ] {
+        assert_eq!(
+            publish.bind("hello", Some(&missing)),
+            Err(Unavailable::PluginSetting("channel".into()))
+        );
+        assert_eq!(
+            publish.missing_setting(Some(&missing)).map(|binding| binding.param.as_str()),
+            Some("channel")
+        );
+    }
+    assert!(
+        publish.missing_setting(None).is_some(),
+        "没有插件引擎的运行时读不到设置，必填绑定同样不满足"
+    );
+}
+
+#[test]
+fn a_secret_setting_cannot_satisfy_a_required_argument() {
+    let mut manifest = manifest(TOOLS, DECLS);
+    manifest.settings_schema = serde_json::from_value(serde_json::json!([{
+        "key": "channel", "type": "string", "title": "Channel", "secret": true
+    }])).unwrap();
+
+    let actions = actions_from_manifest(&manifest);
+    assert!(find_plugin_action(&actions, "plugin.acme.tools.publish").is_none());
+    assert!(find_plugin_action(&actions, "plugin.acme.tools.summarize").is_some());
+}
+
+/// 可选绑定：设置已配置就带上（非字符串原样），未配置不发送，也不影响可执行；
+/// 正文参数即使同时出现在绑定里，也以正文为准。
+#[test]
+fn optional_bindings_are_sent_when_configured_and_omitted_otherwise() {
+    let tools = r#"[{"name": "tone", "projection": {"result_shape": "text"},
+        "parameters": {"type": "object",
+                       "properties": {"text": {"type": "string"}, "level": {"type": "integer"},
+                                      "lang": {"type": "string"}},
+                       "required": ["text"]},
+        "setting_bindings": {"level": "formality", "lang": "target_lang", "text": "default_text"}}]"#;
+    let decls = r#"[{"id": "tone", "title": "Tone", "icon": "sparkles",
+                     "when": "selection_non_empty", "tool": "tone", "input": "text"}]"#;
+    let action = &actions_from_manifest(&manifest(tools, decls))[0];
+    assert_eq!(
+        action.bindings().collect::<Vec<_>>(),
+        [("lang", "target_lang"), ("level", "formality")],
+        "正文参数不进绑定；其余按参数名排序"
+    );
+
+    let configured = Settings(vec![
+        ("acme.tools", "formality", serde_json::json!(2)),
+        ("acme.tools", "target_lang", serde_json::json!("en")),
+        ("acme.tools", "default_text", serde_json::json!("ignored")),
+    ]);
+    assert_eq!(
+        action.bind("hi", Some(&configured)).unwrap(),
+        serde_json::json!({"text": "hi", "lang": "en", "level": 2}),
+        "非字符串设置原样带上；正文不被同名设置覆盖"
+    );
+    let unconfigured = Settings(vec![
+        ("acme.tools", "formality", serde_json::json!("")),
+        ("acme.tools", "target_lang", Value::Null),
+    ]);
+    for settings in [Some(&unconfigured as &dyn PluginSettingResolver), None] {
+        assert_eq!(
+            action.bind("hi", settings).unwrap(),
+            serde_json::json!({"text": "hi"}),
+            "未配置的可选绑定不发送"
+        );
+        assert!(action.missing_setting(settings).is_none());
+    }
 }
 
 /// 参考示例必须始终可承接：示例腐烂（tool 改名、projection 缺失）在这里早期
@@ -384,7 +496,10 @@ fn shout_example_declares_a_hostable_content_action() {
     assert_eq!(actions[0].id, "plugin.example.shout.shout");
     assert_eq!(actions[0].capability_id, "example_shout_uppercase");
     assert_eq!((actions[0].title("zh").as_str(), actions[0].icon), ("转成大写", "zap"));
-    assert_eq!(actions[0].bind("hi"), serde_json::json!({"text": "hi"}));
+    assert_eq!(
+        actions[0].bind("hi", None).unwrap(),
+        serde_json::json!({"text": "hi"})
+    );
     assert_eq!(
         actions[0].result_policy(),
         ResultPolicy::Text {

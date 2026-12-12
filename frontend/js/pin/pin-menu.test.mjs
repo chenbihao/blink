@@ -1,7 +1,8 @@
 //! 贴图右键菜单的行构建回归（0.31.3）：菜单由内容动作目录驱动 + 本地项，三段式；
-//! 随窗口状态变化的文案盖在目录行上；mini 态只留重置缩放与关闭；目录迟到 / 失败
-//! 时本地项仍可用。目录行取共享 wire fixture（content-actions-image.json 的 pin
-//! 一份，同时由 Rust 序列化测试比对：cargo test -p blink-domain content_action）。
+//! 随窗口状态变化的进行中文案盖在目录行上；原文层 / 译文覆盖由本地项承接（0.31.5）；
+//! mini 态只留重置缩放与关闭；目录迟到 / 失败时本地项仍可用。目录行取共享 wire
+//! fixture（content-actions-image.json 的 pin 一份，同时由 Rust 序列化测试比对：
+//! cargo test -p blink-domain content_action）。
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -61,22 +62,68 @@ test('有划选时才出“复制选中文字”，排在目录段之前', () =>
     );
 });
 
-test('随窗口状态变化的文案盖在对应目录行上，其余行原样', () => {
+test('原文层挂着 / 译文覆盖后：由本地项承接，对应的目录行不再出', () => {
     const base = pinMenuRows({actions: fixture.pin.zh});
     assert.equal(rowOf(base, 'image.ocr').label, '识别文字');
     assert.equal(rowOf(base, 'image.ocr').disabled, false);
     assert.equal(rowOf(base, 'image.translate').label, '翻译图片');
 
-    // 原文识别层挂着：“识别文字”变“关闭识别”
+    // 原文识别层挂着：本地项出「关闭识别」，目录的「识别文字」不再出
     const recognized = pinMenuRows({actions: fixture.pin.zh, sourceLayer: true});
-    assert.equal(rowOf(recognized, 'image.ocr').label, 'pin.menu.close_ocr');
+    assert.equal(rowOf(recognized, PIN_MENU.closeOcr)?.label, 'pin.menu.close_ocr');
+    assert.equal(rowOf(recognized, PIN_MENU.closeOcr).disabled, false);
+    assert.equal(rowOf(recognized, 'image.ocr'), undefined);
     assert.equal(rowOf(recognized, 'image.translate').label, '翻译图片');
 
-    // 译文已覆盖原图：“翻译图片”变“还原原图”
+    // 译文已覆盖原图：本地项出「还原原图」，目录的「翻译图片」不再出
+    //（再翻译的只会是译过的图）
     const overlaid = pinMenuRows({actions: fixture.pin.zh, translated: true, sourceLayer: true});
-    assert.equal(rowOf(overlaid, 'image.translate').label, 'pin.menu.restore_original');
+    assert.equal(rowOf(overlaid, PIN_MENU.restoreOriginal)?.label, 'pin.menu.restore_original');
+    assert.equal(rowOf(overlaid, PIN_MENU.restoreOriginal).disabled, false);
+    assert.equal(rowOf(overlaid, 'image.translate'), undefined);
 
-    // 翻译进行中：两项都不可点
+    // 两个承接项都排在对象本地项段，在内容段之前
+    same(
+        ids(pinMenuRows({actions: fixture.pin.zh, translated: true, hasSelection: true})),
+        ['pin.copy_selection', 'pin.restore_original', 'pin.edit', 'image.ocr', 'image.stage_quick_panel',
+            'image.ask_ai', 'image.save_to_clipboard', 'image.save_as', 'pin.reset_zoom', 'pin.close'],
+    );
+    // 两个承接项都在：内容段只剩编辑图片起头的几组，不残留空分隔线
+    same(
+        pinMenuRows({actions: fixture.pin.zh, sourceLayer: true, translated: true})
+            .map(row => row.separator ? '|' : row.id),
+        ['pin.close_ocr', 'pin.restore_original', '|', 'pin.edit', '|', 'image.stage_quick_panel',
+            'image.ask_ai', '|', 'image.save_to_clipboard', 'image.save_as', '|', 'pin.reset_zoom', 'pin.close'],
+    );
+    // 目录里只剩被承接的那一组：内容段整个不出，也不留空分隔线
+    same(
+        ids(pinMenuRows({
+            actions: fixture.pin.zh.filter(action => action.group === 'transform'),
+            sourceLayer: true,
+            translated: true,
+        })),
+        ['pin.close_ocr', 'pin.restore_original', 'pin.reset_zoom', 'pin.close'],
+    );
+});
+
+test('还原与退出只看贴图自己的状态，不依赖目录：对应能力被禁用也仍在', () => {
+    // 翻译覆盖后翻译插件被禁用：目录里没有 image.translate，「还原原图」仍在
+    const noTranslate = fixture.pin.zh.filter(action => action.id !== 'image.translate');
+    const restore = rowOf(pinMenuRows({actions: noTranslate, translated: true}), PIN_MENU.restoreOriginal);
+    assert.equal(restore?.label, 'pin.menu.restore_original');
+    assert.equal(restore.disabled, false);
+    // 原文层挂着时 OCR 被禁用（目录里没有 image.ocr）：「关闭识别」仍在
+    const noOcr = fixture.pin.zh.filter(action => action.id !== 'image.ocr');
+    assert.equal(rowOf(pinMenuRows({actions: noOcr, sourceLayer: true}), PIN_MENU.closeOcr)?.label,
+        'pin.menu.close_ocr');
+    // 目录还没到（占位行 null）、甚至加载失败，也一样
+    same(ids(pinMenuRows({sourceLayer: true, translated: true})),
+        ['pin.close_ocr', 'pin.restore_original', null, 'pin.reset_zoom', 'pin.close']);
+    same(ids(pinMenuRows({actions: undefined, failed: true, sourceLayer: true, translated: true})),
+        ['pin.close_ocr', 'pin.restore_original', null, 'pin.reset_zoom', 'pin.close']);
+});
+
+test('识别 / 翻译进行中：两项都不可点，文案只有翻译盖成「翻译中」', () => {
     const translating = pinMenuRows({actions: fixture.pin.zh, translating: true});
     assert.equal(rowOf(translating, 'image.translate').label, 'pin.menu.translating');
     assert.equal(rowOf(translating, 'image.translate').disabled, true);
@@ -86,6 +133,12 @@ test('随窗口状态变化的文案盖在对应目录行上，其余行原样',
     assert.equal(rowOf(recognizing, 'image.ocr').disabled, true);
     assert.equal(rowOf(recognizing, 'image.translate').disabled, true);
     assert.equal(rowOf(recognizing, 'image.translate').label, '翻译图片', "识别中不改翻译的文案");
+    // 还原提交进行中（译文还在、覆盖流程忙）：「还原原图」不可点
+    assert.equal(
+        rowOf(pinMenuRows({actions: fixture.pin.zh, translated: true, translating: true}), PIN_MENU.restoreOriginal)
+            .disabled,
+        true,
+    );
 });
 
 test('暂存行在暂存进行中、或图片版本还不可知时不可点', () => {

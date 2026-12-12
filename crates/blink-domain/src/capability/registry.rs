@@ -225,6 +225,17 @@ impl CapabilityRegistry {
         self.caps.read().unwrap().get(id).map(|e| e.cap.clone())
     }
 
+    /// `id` 当前登记的是否正是 `capability` 这个实例（`Arc` 指针身份）。
+    ///
+    /// 0.31.5：调用方先 [`get`](Self::get) 解析实例、在需要用户确认的间隙之后用它
+    /// 复核、再 [`invoke_instance`](Self::invoke_instance)——确认与执行落在同一个
+    /// 实例上。同 id 的能力在间隙里被撤销后重新注册（插件更新后重新发布）时，
+    /// 新旧实例 id 相同而实现不同，按 id 查不出区别，指针身份可以。
+    pub fn is_current(&self, id: &str, capability: &Arc<dyn Capability>) -> bool {
+        let caps = self.caps.read().unwrap();
+        caps.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.cap, capability))
+    }
+
     /// 按名称列出所有已注册能力的 schema（供 AI tool 池 / CLI / MCP 消费）。
     ///
     /// 注册表内部是 `HashMap`，遍历顺序不稳定；在公共 list 边界统一排序，
@@ -392,15 +403,37 @@ impl CapabilityRegistry {
         args: Value,
         ctx: &InvokeContext<'_>,
     ) -> Result<CapabilityResult, CapabilityError> {
-        let start = std::time::Instant::now();
         let cap = match self.get(id) {
             Some(c) => c,
             None => {
                 tracing::warn!(capability = id, "invoke: 能力不存在");
-                Self::emit_audit(ctx, id, "not_found", start.elapsed().as_secs_f64() * 1000.0);
+                Self::emit_audit(ctx, id, "not_found", 0.0);
                 return Err(CapabilityError::NotFound { id: id.into() });
             }
         };
+        self.invoke_instance(&cap, args, ctx).await
+    }
+
+    /// 对**已解析的能力实例**执行 invoke 包装层——门禁、SLO 埋点与审计和
+    /// [`invoke`](Self::invoke) 完全一致，只是不再按 id 重新取能力。
+    ///
+    /// 0.31.5：确认与执行必须落在同一个能力实例上的调用方用它（内容动作集的
+    /// 插件动作）。`invoke(id)` 在确认之后会重新取，同 id 若已换成新实现，新实现
+    /// 会收到按旧声明绑定的参数。已被替换或撤销的实例不可执行。
+    pub async fn invoke_instance(
+        &self,
+        cap: &Arc<dyn Capability>,
+        args: Value,
+        ctx: &InvokeContext<'_>,
+    ) -> Result<CapabilityResult, CapabilityError> {
+        let id = cap.id();
+        let start = std::time::Instant::now();
+        if !self.is_current(id, cap) {
+            Self::emit_audit(ctx, id, "stale_instance", 0.0);
+            return Err(CapabilityError::InvalidState {
+                detail: "能力已更新或停用，请重新发起操作".into(),
+            });
+        }
 
         // ── 0.21.0 代码级门禁 ──────────────────────────────────────────
         let policy = cap.policy();
@@ -1291,5 +1324,91 @@ mod tests {
         }) as Arc<dyn Capability>;
         assert!(reg.register(cap).is_ok());
         assert!(reg.get("gettable_cap").is_some());
+    }
+
+    /// 0.31.5：`is_current` 按实例身份判断。同 id 撤销后重新注册（插件更新后重新
+    /// 发布）得到的是另一个实例——`get(id)` 照样取得到，按 id 分不出新旧。
+    #[test]
+    fn is_current_tells_a_reregistered_instance_apart_by_identity() {
+        let reg = CapabilityRegistry::default();
+        let owner = "plugin:test";
+        let first: Arc<dyn Capability> = Arc::new(MockCap {
+            id_val: "instance_test",
+        });
+        reg.register_owned(owner, first.clone()).unwrap();
+        assert!(reg.is_current("instance_test", &first));
+
+        reg.revoke_owner(owner);
+        let second: Arc<dyn Capability> = Arc::new(MockCap {
+            id_val: "instance_test",
+        });
+        reg.register_owned(owner, second.clone()).unwrap();
+        assert!(
+            !reg.is_current("instance_test", &first),
+            "旧实例已不是当前登记的那个"
+        );
+        assert!(reg.is_current("instance_test", &second));
+        assert!(!reg.is_current("unknown", &second));
+        assert_eq!(reg.get("instance_test").unwrap().id(), "instance_test");
+    }
+
+    /// 0.31.5：绑定实例调用保留原有门禁，撤销后即使同 id 已重新注册也直接拒绝。
+    #[tokio::test]
+    async fn invoke_instance_runs_the_resolved_instance_under_the_same_gates() {
+        let reg = CapabilityRegistry::default();
+        let context = |origin| InvokeContext {
+            env: &MockEnv {},
+            origin,
+            runtime: RuntimeCapabilities {
+                surface: None,
+                main_process: true,
+                desktop_session: true,
+            },
+            deadline: None,
+        };
+        // 调用方解析到的实例被撤销后，注册表里换成同 id 的另一个实现。
+        let owner = "plugin:test";
+        let resolved: Arc<dyn Capability> = Arc::new(SafeMockCap {
+            id_val: "instance_invoke",
+        });
+        reg.register_owned(owner, resolved.clone()).unwrap();
+        assert!(matches!(
+            reg.invoke_instance(&resolved, serde_json::Value::Null, &context(InvocationOrigin::LocalAi)).await,
+            Ok(CapabilityResult::Done { .. })
+        ));
+        reg.revoke_owner(owner);
+        reg.register_owned(
+            owner,
+            Arc::new(TimeoutCap {
+                id_val: "instance_invoke",
+            }),
+        )
+        .unwrap();
+        assert!(!reg.is_current("instance_invoke", &resolved));
+
+        assert!(matches!(
+            reg.invoke_instance(&resolved, serde_json::Value::Null, &context(InvocationOrigin::LocalAi)).await,
+            Err(CapabilityError::InvalidState { .. })
+        ));
+        assert!(
+            matches!(
+                reg.invoke("instance_invoke", serde_json::Value::Null, &context(InvocationOrigin::LocalAi))
+                    .await,
+                Err(CapabilityError::Timeout { .. })
+            ),
+            "按 id 调用取到的是新实现"
+        );
+
+        // 门禁照常作用于手里的实例：它的 policy 不允许 MCP 来源。
+        let denied: Arc<dyn Capability> = Arc::new(DenyOriginCap {
+            id_val: "instance_denied",
+        });
+        reg.register(denied.clone()).unwrap();
+        assert!(matches!(
+            reg.invoke_instance(&denied, serde_json::Value::Null, &context(InvocationOrigin::Mcp))
+                .await
+                .unwrap_err(),
+            CapabilityError::OriginDenied { .. }
+        ));
     }
 }

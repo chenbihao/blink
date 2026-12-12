@@ -184,6 +184,8 @@ export function init() {
         const target = e.target;
 
         let items = [];
+        // 条目菜单的两段（对象本地项 / 管理项）：有目录会话时目录项要插在两段之间。
+        let sections = null;
         const preview = getClipboardPreviewContext(target);
         const li = preview?.anchor ?? closestLi(target);
         const previewError = target.closest?.(".clipboard-text-preview")?.dataset.errorText;
@@ -195,7 +197,8 @@ export function init() {
             items = errorMenu(previewError);
         } else if (li) {
             // 有派生会话时条目自带的内容动作由目录组提供；没有时（错误项等）保留条目动作。
-            items = itemMenu(li, {selectedText: preview?.selectedText, catalogDriven: !!session});
+            sections = itemMenu(li, {selectedText: preview?.selectedText, catalogDriven: !!session});
+            items = joinSections(sections.local, sections.manage);
         } else {
             items = unifiedMenu();
         }
@@ -221,13 +224,14 @@ export function init() {
         if (session) {
             session.menuId = currentMenuId;
             currentGeneration = 0;
-            session.baseItems = items.map(item => ({...item,
-                run: preview && item.run ? () => { if (preview.isCurrent()) return item.run(); } : item.run}));
-            items = [derivedLoadingItem(), {separator: true}, ...items];
+            // 三段式（spec-frontend §5.11）：目录项（回流前是加载占位）夹在对象本地项
+            // 与管理项之间。两段留在会话上，目录回流后按同一顺序重拼（见 updateDerivedActions）。
+            session.sections = sections;
+            items = joinSections(sections.local, [derivedLoadingItem()], sections.manage);
         }
 
         items = items.map(item => ({...item, menuId: currentMenuId, generation: currentGeneration,
-            run: preview && item.run ? () => { if (preview.isCurrent()) return item.run(); } : item.run}));
+            run: previewRun(item, preview)}));
         currentItems = items;
         if (preview) releasePreview = holdClipboardPreview(preview);
 
@@ -334,7 +338,7 @@ function showItemsPopup(items) {
     showPopupWindow(estimatedWidth, estimatedHeight, items);
 }
 
-// ── 内容动作目录（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频）：目录组异步插入菜单顶部 ──
+// ── 内容动作目录（0.31.0 图片；0.31.1 文本与文件；0.31.2 音频）：目录组异步回流，插在对象本地项与管理项之间 ──
 
 /** 打开类目录行目标摘要的截断长度（与 SuggestionBar OPEN_TARGET_PREVIEW_MAX 对齐）。 */
 const TARGET_PREVIEW = 40;
@@ -382,6 +386,34 @@ function derivedSessionFor(li, previewError, preview) {
     return {li, ref, snapshot, preview, inClipboard: clipboardMode.isActive()};
 }
 
+/** 预览浮层上的菜单项：浮层已换到别的条目后（点击后必然关闭），这一项不再执行。 */
+function previewRun(item, preview) {
+    return preview && item.run ? () => { if (preview.isCurrent()) return item.run(); } : item.run;
+}
+
+/**
+ * 三段式拼装（spec-frontend §5.11）：[对象本地项] │ [内容动作集] │ [管理项]。
+ * 段间一条分隔线；空段不出线，也不留首尾或相邻的空分隔线。
+ * @param {...Array} sections 依次为各段的菜单项（段内可自带分隔线）
+ */
+function joinSections(...sections) {
+    const items = [];
+    let divide = false;
+    for (const section of sections) {
+        if (items.length) divide = true;
+        for (const item of section) {
+            if (item.separator) {
+                if (items.length) divide = true;
+                continue;
+            }
+            if (divide) items.push({separator: true});
+            divide = false;
+            items.push(item);
+        }
+    }
+    return items;
+}
+
 function derivedLoadingItem() {
     return {label: contentLoadingLabel(), disabled: true};
 }
@@ -389,14 +421,14 @@ function derivedLoadingItem() {
 /**
  * 异步派生回流：校验菜单会话 / 条目身份 / 锚点连接后更新同一 Popup。
  *
- * 空组移除 loading 分组；派生失败显示不可点击失败态；基础菜单始终可用，
- * 不能把基础操作推迟到派生完成。更新推进内容代次（menuGeneration），
- * 旧内容上的点击由后端代次校验拒绝，前端 currentGeneration 同步比对。
- * 关闭/切换条目/过滤重排/删除/退出模式/主窗隐藏都会使 currentMenuId 变化，
+ * 目录组插在对象本地项与管理项之间（三段式）；空组移除加载占位，派生失败换成
+ * 不可点击失败态；其余两段始终可用，不能把基础操作推迟到派生完成。更新推进内容
+ * 代次（menuGeneration），旧内容上的点击由后端代次校验拒绝，前端 currentGeneration
+ * 同步比对。关闭/切换条目/过滤重排/删除/退出模式/主窗隐藏都会使 currentMenuId 变化，
  * 迟到结果不重开已关闭菜单。
  */
 async function updateDerivedActions(session) {
-    const {menuId, ref, baseItems} = session;
+    const {menuId, ref, sections, preview} = session;
     let group;
     try {
         group = contentMenuItems(await getContentActions(clipboardContent(ref)), session);
@@ -410,10 +442,8 @@ async function updateDerivedActions(session) {
 
     menuGeneration += 1;
     currentGeneration = menuGeneration;
-    const stamp = item => ({...item, menuId, generation: menuGeneration});
-    const items = group.length
-        ? [...group.map(stamp), {separator: true, menuId}, ...baseItems.map(stamp)]
-        : baseItems.map(stamp);
+    const stamp = item => ({...item, menuId, generation: menuGeneration, run: previewRun(item, preview)});
+    const items = joinSections(sections.local, group, sections.manage).map(stamp);
     currentItems = items;
     showItemsPopup(items);
 }
@@ -439,22 +469,25 @@ function contentMenuItems(actions, session) {
             run: () => {
                 // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
                 if (!isDerivedSessionCurrent(session, false)) return;
-                // 复制历史文本后回写频率加权（与条目自带的复制一致，失败不阻塞复制）。
-                if (id === CONTENT_ACTION.textCopy) {
-                    recordClipboardHit(ref.id).catch((e) => console.warn("record_clipboard_hit failed:", e));
-                }
                 // 转写要等引擎与识别：先给持续提示，由结果反馈接替。
                 const pending = PENDING_LABELS[id];
                 if (pending) showFeedback(pending(), {durationMs: 0});
+                // 复制历史文本成功后回写频率加权（与条目自带的复制一致）；复制失败不计。
+                // `text.copy` 的结果策略是 handoff：复制完成即成功，没有 done 提示。
+                const copied = () => {
+                    if (id === CONTENT_ACTION.textCopy) {
+                        recordClipboardHit(ref.id).catch((e) => console.warn("record_clipboard_hit failed:", e));
+                    }
+                };
                 runContentActionOn(clipboardContent(ref), id, {
-                    // 结果在别的窗口或桌面：主窗让位；执行期间条目或选择已变则不隐藏后来的
-                    // 内容（预览浮层点击后必然关闭，不参与让位判定）。没有结果提示来接替时，
-                    // 持续提示在这里收场。
+                    // 让位（隐藏主窗）由后端执行器在开窗前统一完成、失败时恢复，各调用面
+                    // 不各自隐藏。这里只收场没有结果提示接替的持续提示。
                     handoff: () => {
                         if (pending) dismissFeedback();
-                        if (isDerivedContentCurrent(session)) hideWindow();
+                        copied();
                     },
                     done: message => {
+                        copied();
                         if (message) showFeedback(message, {type: "success"});
                         else if (pending) dismissFeedback();
                         // 这两个动作会把内容顶到列表最前；其余动作不改列表。
@@ -493,8 +526,8 @@ function editRecognized(text, editSource) {
         .catch((e) => showActionError("open_content_editor", e));
 }
 
-/** 条目与选择集都没变：动作仍作用于用户右键时的那份内容。让位（隐藏主窗）只看这里——
- *  预览浮层在点击后必然关闭，它的存活不该决定主窗是否让位。 */
+/** 条目与选择集都没变：动作仍作用于用户右键时的那份内容。预览浮层在点击后必然
+ *  关闭，它的存活不在这里判定（由 isDerivedSessionCurrent 另行校验）。 */
 function isDerivedContentCurrent({li, ref, snapshot, inClipboard}) {
     if (!li.isConnected || clipboardMode.isActive() !== inClipboard) return false;
     const current = refFromLi(li), selection = clipboardMode.getSelectionSnapshot();
@@ -711,10 +744,17 @@ function pinEntry(ref, hours) {
  * (c) 0.16.0 止血分支删除，由 actions 派生取代
  *
  * `catalogDriven`：本条目有内容动作目录会话（见 derivedSessionFor）。
+ *
+ * 返回两段而不是一份平铺菜单（三段式，spec-frontend §5.11）：`local` 是对象本地项
+ * （条目自己的动作、暂存到快捷面板、颜色格式），`manage` 是管理项（置顶、删除、
+ * 文件管理）。目录项要插在两者之间——有目录会话时由 updateDerivedActions 拼装，
+ * 没有时调用方用 joinSections 直接接起来。
  */
 function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
     const data = readData(li);
-    if (data.isError) return errorMenu(li.dataset.errorText || li.querySelector(".item-name")?.textContent || "");
+    if (data.isError) {
+        return {local: errorMenu(li.dataset.errorText || li.querySelector(".item-name")?.textContent || ""), manage: []};
+    }
     const inClipboard = clipboardMode.isActive();
     const source = li.dataset.source || "";
     const lnkPath = li.dataset.lnkPath || "";
@@ -730,7 +770,8 @@ function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
     const firstKind = actions[0]?.kind || "";
     // 内置动作（kind=run）不是真实文件路径，隐藏"打开文件夹/复制路径"等文件相关菜单
     const isRealPath = lnkPath && firstKind !== "run";
-    const items = [];
+    const local = [];
+    const manage = [];
 
     // (a) 展开 actions 全部动作（hint 存 i18n key，用 t() 渲染）
     // 0.20.3：颜色项不再跳过 (a) 段——当做文本处理，默认 Copy 动作正常显示。
@@ -749,7 +790,7 @@ function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
         const shortcut = copySelection || isClipboardCopy ? "Ctrl+C"
             : action.runId === "edit_text_item" ? "Alt+E"
             : action.runId === "pin_text_item" ? "Alt+S" : undefined;
-        items.push({
+        local.push({
             label,
             shortcut,
             run: copySelection ? () => copyText(selectedText) : () => activateItem({...data, actions: [action]}),
@@ -760,7 +801,7 @@ function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
         && actions.some(action => (action.kind === "open" && lnkPath)
             || (action.kind === "run" && ["open_path", "open_url"].includes(action.runId)))) {
         const result = {name: li.querySelector(".item-name")?.textContent ?? "", source, lnk_path: lnkPath, actions};
-        items.push({label: t("menu.quickPanelPin"), run: () => pinSearchResult(result)});
+        local.push({label: t("menu.quickPanelPin"), run: () => pinSearchResult(result)});
     }
 
     // P2-#18: edit/pin 已由后端 actions 声明（edit_text_item / pin_text_item），
@@ -779,14 +820,14 @@ function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
     if (colorHex) {
         const colorItems = colorMenuItems(colorHex);
         if (colorItems.length) {
-            items.push({separator: true});
-            items.push(...colorItems);
+            local.push({separator: true});
+            local.push(...colorItems);
         }
     }
 
     // 0.31.0 / 0.31.1：条目的内容动作（打开 / 编辑 / 识别 / 钉图 / 问 AI / 翻译 /
-    // 复制等）由后端目录下发，经派生会话异步插入菜单顶部（见 contentMenuItems）；
-    // 置顶与删除仍由下方的基础菜单提供。
+    // 复制等）由后端目录下发，经派生会话异步插在上面两段对象本地项与下面的管理项
+    // 之间（见 updateDerivedActions）；置顶与删除仍由这里的管理项提供。
 
     // 0.28.14：置顶——三类历史条目（文本/图片/文件）统一支持。档位文案恒为
     // 「置顶 N 天」：已置顶时再点同档位 = 从现在起重新计时（重置语义，
@@ -797,20 +838,20 @@ function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
     if (clipboardRef && PINNABLE_KINDS.has(clipboardRef.kind)) {
         const pinnedUntil = Number(li.dataset.pinnedUntil || 0);
         const isPinned = pinnedUntil > Math.floor(Date.now() / 1000);
-        items.push({separator: true});
+        manage.push({separator: true});
         for (const hours of PIN_TTL_HOURS) {
-            items.push({
+            manage.push({
                 label: t("menu.pin_for_days", {days: hours / 24}),
                 run: () => pinEntry(clipboardRef, hours),
             });
         }
         if (isPinned) {
-            items.push({label: t("menu.unpin"), run: () => pinEntry(clipboardRef, 0)});
+            manage.push({label: t("menu.unpin"), run: () => pinEntry(clipboardRef, 0)});
         }
     }
 
     if (clipboardRef && selectionActions([clipboardRef]).some(action => action.id === 'delete')) {
-        items.push({separator: true}, {label: t('menu.delete'), shortcut: 'Alt+D',
+        manage.push({separator: true}, {label: t('menu.delete'), shortcut: 'Alt+D',
             danger: true, run: () => {
                 if (inClipboard) clipboardMode.batchDelete(task);
                 else manageClipboardEntries('delete', [clipboardRef]).then(outcomes => {
@@ -829,39 +870,39 @@ function itemMenu(li, {selectedText = "", catalogDriven = false} = {}) {
         const dirPath = lnkPath.replace(/[\\/][^\\/]*$/, "");
         const isLnk = lnkPath.toLowerCase().endsWith(".lnk");
 
-        items.push({separator: true});
+        manage.push({separator: true});
         if (isShellPath) {
             // UWP/MSIX 应用：无文件路径，隐藏文件相关菜单项
-            items.push({label: t("menu.copyId"), run: () => copyText(lnkPath)});
+            manage.push({label: t("menu.copyId"), run: () => copyText(lnkPath)});
         } else {
             // 传统桌面应用：完整菜单
-            items.push({
+            manage.push({
                 label: t("menu.openFolder"), run: () => {
                     openContainingFolder(lnkPath).catch((e) => console.error(e));
                 }
             });
             if (isLnk) {
-                items.push({
+                manage.push({
                     label: t("menu.openLnkTarget"), run: () => {
                         openLnkTarget(lnkPath).catch((e) => console.error(e));
                     }
                 });
             }
-            items.push({separator: true});
-            items.push({label: t("menu.copyPath"), run: () => copyText(dirPath)});
-            items.push({label: t("menu.copyFullPath"), run: () => copyText(lnkPath)});
-            items.push({label: t("menu.copyName"), run: () => copyText(baseName)});
-            items.push({label: t("menu.copyFullName"), run: () => copyText(fileName)});
+            manage.push({separator: true});
+            manage.push({label: t("menu.copyPath"), run: () => copyText(dirPath)});
+            manage.push({label: t("menu.copyFullPath"), run: () => copyText(lnkPath)});
+            manage.push({label: t("menu.copyName"), run: () => copyText(baseName)});
+            manage.push({label: t("menu.copyFullName"), run: () => copyText(fileName)});
         }
-        items.push({separator: true});
-        items.push({
+        manage.push({separator: true});
+        manage.push({
             label: t("menu.resetHistory"), run: () => {
                 resetItemHistory(lnkPath).then(() => retrigger()).catch((e) => console.error(e));
             }, danger: true
         });
     }
 
-    return items;
+    return {local, manage};
 }
 
 function errorMenu(text) {

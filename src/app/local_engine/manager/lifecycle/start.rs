@@ -18,19 +18,26 @@ impl EngineManager {
     /// 幂等：如果 desired 已为 Running 且进程活跃，直接返回 Ok。
     /// 迟到的 health/task/exit 不能覆盖新实例。
     pub async fn start(
-        &self,
+        self: &Arc<Self>,
         engine_id: &EngineId,
         config: AdapterConfig,
     ) -> Result<(), LocalEngineError> {
         self.validate_engine_id(engine_id)?;
         let entry = self.get_entry(engine_id).await?;
+        let flight = Arc::clone(&entry.start_flight);
+        let manager = Arc::clone(self);
+        let engine_id = engine_id.clone();
+        flight.run(async move {
+            // 同引擎的启动调用共用已进入的这一轮；其他变更仍与它互斥。
+            let operation_id = generate_operation_id();
+            let _guard = manager.coordinator.try_claim(&engine_id, &operation_id)?;
+            manager.start_internal(&engine_id, &entry, config, &operation_id).await
+        }).await
+    }
 
-        // claim 进程级操作（与 install/repair/模型操作互斥，key = engine_id）
-        let operation_id = generate_operation_id();
-        let _guard = self.coordinator.try_claim(engine_id, &operation_id)?;
-
-        self.start_internal(engine_id, &entry, config, &operation_id)
-            .await
+    /// Wait for a running explicit or implicit startup, without starting the engine on its own.
+    pub(crate) async fn join_start(&self, engine_id: &EngineId) -> Option<Result<(), LocalEngineError>> {
+        self.get_entry(engine_id).await.ok()?.start_flight.join().await
     }
 
     /// start 执行体（供已持有操作 claim 的路径复用：切换事务 stop→start→回滚）。

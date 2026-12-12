@@ -336,9 +336,12 @@ pub trait SurfacePort: Send + Sync {
     /// “对话框选路径”与“调用方给 path”两条分支）。对话框的父窗口由宿主按
     /// 发起调用的 surface 决定，Capability 不接触窗口标签。没有桌面宿主的
     /// 运行时默认返回 `Unavailable`。
+    ///
+    /// `default_name` 是默认文件名的中英两种（`(zh, en)`）：用哪一种、过滤器
+    /// 怎么写由宿主按界面语言决定——域层不读界面语言（0.31.5）。
     async fn save_image_as_dialog(
         &self,
-        _default_name: &str,
+        _default_name: (&str, &str),
     ) -> Result<Option<String>, SurfaceError> {
         Err(SurfaceError::Unavailable { detail: "Save dialog requires the desktop host".into() })
     }
@@ -841,7 +844,10 @@ mod tests {
             fn start_image_editor(&self, _: EditorSourceRef) -> Result<bool, SurfaceError> {
                 Ok(true)
             }
-            async fn save_image_as_dialog(&self, _: &str) -> Result<Option<String>, SurfaceError> {
+            async fn save_image_as_dialog(
+                &self,
+                _: (&str, &str),
+            ) -> Result<Option<String>, SurfaceError> {
                 Ok(None)
             }
             fn start_content_editor(&self, _: OpenEditorRequest) -> Result<(), SurfaceError> {

@@ -26,4 +26,20 @@ describe('Pin 复用会话隔离', () => {
         assert.match(html, /screenshotPinRefreshByLabel\(translatedPng, myLabel, false, expectedSeq\)/);
         assert.match(bodyOf('window.__blinkRefreshPinImage = function'), /currentPinImageSeq\(\) !== expectedSeq/);
     });
+
+    test('复位入口的实参与后端初始化脚本逐位对齐（借用预热窗口与冷建窗共用同一段脚本）', () => {
+        const rust = readFileSync(
+            new URL('../../../crates/blink-infra/src/platform/window/windows.rs', import.meta.url), 'utf8');
+        const script = rust.match(/"window\.__blinkResetPin\(([^"]*)\);"/);
+        assert.ok(script, '后端应经 __blinkResetPin 注入初始化状态');
+        const args = script[1].split(',').map((part) => part.trim());
+        const params = html.match(/window\.__blinkResetPin = function \(([^)]*)\)/)[1]
+            .split(',').map((part) => part.trim());
+        assert.equal(args.length, params.length, '实参个数与形参个数不一致：位置参数会错位');
+        assert.deepEqual(args.slice(5, 7), ['{st}', '{sdpr}']);
+        assert.deepEqual(params.slice(5, 7), ['showTranslating', 'sourceDpr']);
+        // 「以翻译贴图打开」的意图随图片版本交给同一次初始化，事后投递会被会话重置清掉
+        assert.equal(args.at(-1), '{auto}');
+        assert.equal(params.at(-1), 'autoTranslate = false');
+    });
 });

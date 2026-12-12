@@ -227,45 +227,26 @@ test('未声明操作的新类型单选只提供取消选择，不猜测删除�
     assert.equal(menu[0].label, 'menu.deselect');
 });
 
-test('旧图片编辑完成不会隐藏后来的选择', async () => {
+test('内容动作的让位不由前端隐藏主窗（后端执行器开窗前隐藏、失败时恢复），列表与预览发起都一样', async () => {
+    // 列表条目上发起。
     let finish;
     const h = await setup([{kind: 'image', id: 'old'}]);
     h.content.outcome = () => new Promise(resolve => {finish = resolve;});
     h.open([], '', true);
-    const menu = await h.settled();
-    const index = menu.findIndex(item => item.label === '编辑图片');
-    h.events.get('action')({payload: {actionId: index, menuId: menu[index].menuId, generation: menu[index].generation}});
-    h.refs = [{kind: 'text', id: 'new'}];
+    choose(h, await h.settled(), '编辑图片');
     finish({kind: 'handoff'});
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(h.calls.length, 0);
-});
+    assert.deepEqual(h.calls, [], '前端不再各自隐藏主窗');
 
-test('预览上的让位只看条目与选择：浮层点击后关闭不阻止隐藏，选择已变仍阻止', async () => {
-    // 点击后预览面板必然收起（150ms 后 isCurrent 变 false），而 run_content_action 迟于它返回；
-    // 让位不能因为浮层已关而不隐藏主窗。
-    let finish, current = true;
-    const h = await setup([imageRef]);
-    h.content.outcome = () => new Promise(resolve => {finish = resolve;});
-    h.openPreview(imageRef, imageActions, '', () => current);
-    const menu = await h.settled();
-    choose(h, menu, '编辑图片');
-    current = false;
-    finish({kind: 'handoff'});
+    // 预览浮层上发起：点击后浮层必然收起，让位同样不经过前端。
+    let finishPreview;
+    const previewed = await setup([imageRef]);
+    previewed.content.outcome = () => new Promise(resolve => {finishPreview = resolve;});
+    previewed.openPreview(imageRef, imageActions, '', () => true);
+    choose(previewed, await previewed.settled(), '编辑图片');
+    finishPreview({kind: 'handoff'});
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(h.calls.map(call => call.id), ['hide'], '浮层关闭后让位仍隐藏主窗');
-
-    // 负例：执行期间选择快照变化，不隐藏后来的内容。
-    let finish2;
-    const movedOn = await setup([imageRef]);
-    movedOn.content.outcome = () => new Promise(resolve => {finish2 = resolve;});
-    movedOn.openPreview(imageRef, imageActions, '', () => true);
-    const movedMenu = await movedOn.settled();
-    choose(movedOn, movedMenu, '编辑图片');
-    movedOn.refs = [{kind: 'image', id: 'other'}];
-    finish2({kind: 'handoff'});
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(movedOn.calls, [], '执行期间选择已变，不隐藏后来的内容');
+    assert.deepEqual(previewed.calls, []);
 });
 
 const textActions = [
@@ -286,12 +267,13 @@ test('文本预览复用单项菜单，选区只覆盖复制且不接管列表�
     const copied = [];
     const h = await setup([{kind: 'text', id: 'other'}, imageRef], {copyToClipboard: async text => copied.push(text)});
     const menu = h.openPreview(textRef, textActions, '所选片段\n');
-    // 预览右键按所属单项处理：顶部是目录占位（编辑 / 翻译 / 便签 / 问 AI / 复制由目录
-    // 下发）；“复制选中文本”只涉及选中片段，留在随即可用的基础菜单里。
+    // 预览右键按所属单项处理，三段式：“复制选中文本”只涉及选中片段，是对象本地项，
+    // 排在最前；中间回流前是目录占位（编辑 / 翻译 / 便签 / 问 AI / 复制由目录下发）；
+    // 置顶与删除是管理项，始终随即可用。
     assert.deepEqual(menu.filter(item => !item.separator).map(item => item.label),
-        ['content.loading', 'menu.copySelection',
+        ['menu.copySelection', 'content.loading',
             'menu.pin_for_days', 'menu.pin_for_days', 'menu.pin_for_days', 'menu.delete']);
-    assert.equal(menu[0].disabled, true, 'loading 项不可点击');
+    assert.equal(menu.find(item => item.label === 'content.loading').disabled, true, 'loading 项不可点击');
     assert.equal(menu.find(item => item.label === 'menu.copySelection').shortcut, 'Ctrl+C');
     assert.equal(h.prepared.length, 0, 'preview does not mutate the list selection');
     h.holds[0].selectedText = 'changed selection';
@@ -302,7 +284,7 @@ test('文本预览复用单项菜单，选区只覆盖复制且不接管列表�
     h.openPreview(textRef, textActions, '所选片段');
     const settled = await h.settled();
     assert.deepEqual(settled.filter(item => !item.separator).map(item => item.label).slice(0, 6),
-        ['编辑', '翻译', '钉为便签', '问 AI', '复制', 'menu.copySelection']);
+        ['menu.copySelection', '编辑', '翻译', '钉为便签', '问 AI', '复制']);
     for (const label of ['编辑', '钉为便签', 'menu.delete']) {
         // 每次点击都会消费当前菜单：逐项重新打开。
         h.openPreview(textRef, textActions, '所选片段');

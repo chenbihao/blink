@@ -748,6 +748,16 @@ impl PluginEngine {
             .unwrap_or_default()
     }
 
+    /// `key` 是否为该插件声明的密钥字段。
+    fn is_secret_field(&self, plugin_id: &str, key: &str) -> bool {
+        self.get_manifest(plugin_id).is_some_and(|manifest| {
+            manifest
+                .settings_schema
+                .iter()
+                .any(|field| field.secret && field.key == key)
+        })
+    }
+
     /// 密钥字段落地 CM + settings 脱敏（写入咽喉用，0.25.16）。
     ///
     /// settings 中 `secret:true` 字段出现非空字符串值 → 存 CM
@@ -966,6 +976,16 @@ impl super::PluginSettingResolver for PluginEngine {
             .get(key)?
             .as_str()
             .map(|s| s.to_string())
+    }
+
+    /// 读 `configs[id].settings[key]` 的原始值（脱敏版）。密钥字段一律不回读：
+    /// SQLite 里只有空串占位，迁移前的旧明文也不当成参数值交给插件——密钥明文
+    /// 只经 `resolved_settings` 喂插件进程。
+    fn get_value(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
+        if self.is_secret_field(plugin_id, key) {
+            return None;
+        }
+        self.get_settings(plugin_id)?.get(key).cloned()
     }
 
     /// 委托到自身 `is_enabled`（0.8.3 §4.13 P1「运行时查启用态」）。

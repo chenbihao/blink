@@ -3,32 +3,41 @@
 //! Interaction 启动与结果投影。
 //!
 //! 执行路径按条目目标分两类（phase 0.31 §3.4）：Capability 目标绑参后经
-//! `CapabilityRegistry::invoke`（来源恒为 `LocalSurface`，origin / runtime 门禁
-//! 照常）；Interaction 启动型由应用层经领域服务或窗口宿主直接启动——带来源打开
-//! 内容编辑器经 `EditorSessionService`，不走 `SurfacePort::start_content_editor`：
-//! 端口实现会把 `EditorError` 摊平成无结构的 `Unavailable`，丢掉前端按码提示的
-//! `editor_busy`。
+//! `CapabilityRegistry::invoke_instance`（来源恒为 `LocalSurface`，origin / runtime
+//! 门禁照常）——复核、确认与执行绑定同一个能力实例：插件在确认框开着时被禁用
+//! 再启用，同 id 注册的就是新实现，用户同意的不是它。Interaction 启动型由应用层
+//! 经领域服务或窗口宿主直接启动——带来源打开内容编辑器经 `EditorSessionService`，
+//! 不走 `SurfacePort::start_content_editor`：端口实现会把 `EditorError` 摊平成
+//! 无结构的 `Unavailable`，丢掉前端按码提示的 `editor_busy`。
 //!
 //! 音频动作在调用能力前多一步引擎前置：`transcribe_audio` 服务侧不启动引擎，
 //! 就绪由这里的可信入口负责（见 [`SttPrimer`]）。
+//!
+//! 主窗让位由执行器统一负责（0.31.5，见 [`YieldSurface`]）：`Handoff` 结果的动作
+//! 在产生副作用前让位——从主窗发起时先隐藏主窗，失败恢复；从快捷面板、贴图
+//! 窗口发起时不动主窗，能力自带的隐藏请求也一并拦下。
+
+use std::sync::Arc;
 
 use blink_domain::content_action::{
     ActionGate, ContentActionDef, ContentActionInfo, ContentActionOutcome, ContentKind,
-    ContentSurface, ContentTarget, PluginContentAction, PreconditionSnapshot, Unavailable,
-    actions_for, availability, plugin_rows, project_result, project_with, text_condition_met,
+    ContentSurface, ContentTarget, PluginContentAction, PreconditionSnapshot, ResultPolicy,
+    Unavailable, actions_for, availability, plugin_rows, project_result, project_with,
+    text_condition_met,
 };
 use blink_domain::editor::{OpenEditorRequest, SourceDescriptor};
 use blink_domain::plugin::{PluginSettingResolver, resolve_display_target};
 use blink_domain::resource::ResourceUse;
 
 use super::resolve::{self, ContentStore, ResolveError, Resolved, shape_error};
+use super::yield_surface::{MainWindowLifecycle, YieldSurface};
 use crate::app::command_error::CommandError;
 use crate::app::commands::SttEnsureError;
 use crate::app::editor::EditorSessionService;
 use crate::domain::capability::policy::SurfacePort;
 use crate::domain::capability::{
-    CapabilityError, CapabilityRegistry, CapabilityResult, InvocationOrigin, InvokeContext,
-    RuntimeCapabilities,
+    Capability, CapabilityError, CapabilityRegistry, CapabilityResult, InvocationOrigin,
+    InvokeContext, RuntimeCapabilities,
 };
 use crate::domain::chord::ChordRegistry;
 use crate::domain::event::CapabilityEnv;
@@ -37,8 +46,6 @@ use crate::domain::stt::transcribe::category as stt_category;
 
 /// 编辑器窗口标题：说明这段正文的出处，与原“编辑”菜单项的标题一致。
 const EDITOR_TITLE: (&str, &str) = ("编辑剪贴板内容", "Edit clipboard content");
-/// 隐藏主窗的原因码——与 `start_content_editor` 能力同一惯例。
-const EDITOR_HIDE_REASON: &str = "start_content_editor";
 
 fn localized<'a>(pair: (&'a str, &'a str), language: &str) -> &'a str {
     if language.starts_with("en") {
@@ -151,9 +158,9 @@ impl Evaluator<'_> {
         rows
     }
 
-    /// 插件条目此刻是否适用于这段正文：插件启用，且满足声明的文本条件。四道闸
-    /// 之外的补充——禁用插件时能力被撤销，通常已经报“插件不可用”；能力尚未
-    /// 撤销的窗口期与正文条件不满足在这里分得清原因。
+    /// 插件条目此刻是否适用于这段正文：插件启用、必填的设置绑定有值，且满足声明
+    /// 的文本条件。四道闸之外的补充——禁用插件时能力被撤销，通常已经报“插件不可
+    /// 用”；能力尚未撤销的窗口期、设置未配置与正文条件不满足在这里分得清原因。
     fn plugin_applies(
         &self,
         action: &PluginContentAction,
@@ -165,6 +172,9 @@ impl Evaluator<'_> {
             .is_some_and(|settings| !settings.is_enabled(&action.plugin_id))
         {
             return Err(Unavailable::Plugin(action.capability_id.clone()));
+        }
+        if let Some(binding) = action.missing_setting(self.plugin_settings) {
+            return Err(Unavailable::PluginSetting(binding.param.clone()));
         }
         if !text_condition_met(
             action,
@@ -477,6 +487,7 @@ pub(crate) struct Executor<'a> {
     pub(crate) evaluator: Evaluator<'a>,
     pub(crate) env: &'a dyn CapabilityEnv,
     pub(crate) surface: Option<&'a dyn SurfacePort>,
+    pub(super) main_window: Option<(&'a dyn MainWindowLifecycle, u64)>,
     pub(crate) editor: Option<&'a dyn ContentEditorLauncher>,
     pub(crate) stt: Option<&'a dyn SttPrimer>,
     pub(crate) pin_host: Option<&'a dyn PinWindowHost>,
@@ -497,43 +508,68 @@ impl Executor<'_> {
     ) -> Result<ContentActionOutcome, CommandError> {
         self.evaluator
             .check(action, resolved, surface, snapshot, language)?;
+        let yielded = self.yield_surface(surface);
         let outcome = match action.target {
-            ContentTarget::ContentEditor => self.start_editor(action, resolved, language).await,
-            ContentTarget::PinEditor => self.start_pin_editor(action, resolved, language).await,
+            ContentTarget::ContentEditor => {
+                self.start_editor(action, resolved, language, yielded.as_ref())
+                    .await
+            }
+            ContentTarget::PinEditor => {
+                self.start_pin_editor(action, resolved, language, yielded.as_ref())
+                    .await
+            }
             ContentTarget::PinTranslate => {
-                self.start_translated_pin(action, resolved, language, store)
+                self.start_translated_pin(action, resolved, language, store, yielded.as_ref())
                     .await
             }
             ContentTarget::Capability(capability_id) => {
-                self.invoke(action, capability_id, resolved, language, store)
-                    .await
+                self.invoke(
+                    action,
+                    capability_id,
+                    resolved,
+                    language,
+                    store,
+                    yielded.as_ref(),
+                )
+                .await
             }
         };
+        if let Some(yielded) = yielded.as_ref() {
+            yielded.settle(&outcome).await;
+        }
         report(action.id, surface, &outcome);
         outcome
     }
 
-    /// 插件贡献的内容动作（0.31.3）：复核 → 危险 / 敏感时先确认 → 正文绑参交给
-    /// 声明的参数 → Registry 调用 → 按声明的结果形态投影。与内置的 Capability
+    /// 插件贡献的内容动作（0.31.3）：复核 → 危险 / 敏感时先确认 → 正文与设置绑定
+    /// 参数一并绑参 → Registry 调用 → 按声明的结果形态投影。与内置的 Capability
     /// 目标走同一条调用路径，不另开执行体系。
     pub(crate) async fn run_plugin(
         &self,
-        action: &PluginContentAction,
+        invocation: (&PluginContentAction, Option<Arc<dyn Capability>>),
         resolved: &Resolved,
         surface: ContentSurface,
         snapshot: &PreconditionSnapshot,
         language: &str,
     ) -> Result<ContentActionOutcome, CommandError> {
+        let (action, capability) = invocation;
+        let unavailable = |reason: Unavailable| {
+            unavailable_error(&action.id, &action.title(language), reason)
+        };
         self.evaluator
             .check_plugin(action, resolved, surface, snapshot, language)?;
-        if self.needs_confirmation(action) {
+        // 确认与执行绑定同一个能力实例：先解析出来，之后不再按 id 现取。
+        let Some(capability) = capability.filter(|capability| {
+            self.evaluator.registry.is_current(&action.capability_id, capability)
+        }) else {
+            return Err(unavailable(Unavailable::Plugin(
+                action.capability_id.clone(),
+            )));
+        };
+        if capability.policy().requires_confirmation() {
             // 该确认而没有确认入口：按不可用处理，不静默放行。
             let Some(confirmer) = self.confirmer else {
-                return Err(unavailable_error(
-                    &action.id,
-                    &action.title(language),
-                    Unavailable::Capability,
-                ));
+                return Err(unavailable(Unavailable::Capability));
             };
             if !confirmer.confirm(confirm_prompt(action, language)).await {
                 tracing::info!(
@@ -549,12 +585,37 @@ impl Executor<'_> {
             // 变化了就按结构化的“插件不可用”拒绝，而不是让 Registry 报“能力不存在”。
             self.evaluator
                 .check_plugin(action, resolved, surface, snapshot, language)?;
+            // 插件禁用后又被启用：同 id 注册的是新实例，用户同意的不是它——要求
+            // 重新发起，不拿旧确认去调用新实现。
+            if !self
+                .evaluator
+                .registry
+                .is_current(&action.capability_id, &capability)
+            {
+                tracing::info!(
+                    origin = "ContentAction",
+                    surface = ?surface,
+                    action = %action.id,
+                    capability = %action.capability_id,
+                    outcome = "stale_confirmation",
+                    "content action declined: capability replaced while confirming"
+                );
+                return Err(unavailable(Unavailable::Plugin(
+                    action.capability_id.clone(),
+                )));
+            }
         }
         let text = resolved
             .text()
             .ok_or_else(|| shape_error("文本", &resolved.material))?;
+        // 必填参数绑定的设置在确认之后才取值；取不到按结构化原因拒绝。
+        let args = action
+            .bind(text, self.evaluator.plugin_settings)
+            .map_err(unavailable)?;
+        // 插件条目的结果只有文本与完成两种，不让位；能力看到的仍是限定发起会话的端口。
+        let yielded = self.yield_surface(surface);
         let outcome = self
-            .call(&action.capability_id, action.bind(text))
+            .call(&capability, args, yielded.as_ref())
             .await
             .and_then(|result| {
                 project_with(
@@ -570,26 +631,26 @@ impl Executor<'_> {
         outcome
     }
 
-    /// 目标能力声明了危险或敏感：本地 surface 的 Registry 调用没有 AI 工具
-    /// 适配层那道确认，由这里按能力的 policy 补上。
-    fn needs_confirmation(&self, action: &PluginContentAction) -> bool {
-        self.evaluator
-            .registry
-            .get(&action.capability_id)
-            .is_some_and(|capability| capability.policy().requires_confirmation())
+    /// 本次执行交给能力的端口：主窗让位限定在发起会话。运行时没有端口
+    /// （`surface = None`）时没有窗口可让。
+    fn yield_surface(&self, surface: ContentSurface) -> Option<YieldSurface<'_>> {
+        let main_window = self.main_window.filter(|_| surface == ContentSurface::Main);
+        self.surface.map(|inner| YieldSurface::new(inner, main_window))
     }
 
-    /// 来源恒为 `LocalSurface` 的能力调用；origin / runtime 门禁照常。
+    /// 来源恒为 `LocalSurface` 的能力调用：执行手里解析到的那个实例，origin /
+    /// runtime 门禁照常；能力看到的端口是限定发起会话的作用域端口。
     async fn call(
         &self,
-        capability_id: &str,
+        capability: &Arc<dyn Capability>,
         args: serde_json::Value,
+        yielded: Option<&YieldSurface<'_>>,
     ) -> Result<CapabilityResult, CapabilityError> {
         let ctx = InvokeContext {
             env: self.env,
             origin: InvocationOrigin::LocalSurface,
             runtime: RuntimeCapabilities {
-                surface: self.surface,
+                surface: yielded.map(|yielded| yielded as &dyn SurfacePort),
                 main_process: true,
                 desktop_session: true,
             },
@@ -597,11 +658,12 @@ impl Executor<'_> {
         };
         self.evaluator
             .registry
-            .invoke(capability_id, args, &ctx)
+            .invoke_instance(capability, args, &ctx)
             .await
     }
 
     /// 取料签发引用 → 绑参 → Registry 调用 → 按条目的结果策略投影。
+    #[allow(clippy::too_many_arguments)]
     async fn invoke(
         &self,
         action: &'static ContentActionDef,
@@ -609,6 +671,7 @@ impl Executor<'_> {
         resolved: &Resolved,
         language: &str,
         store: &dyn ContentStore,
+        yielded: Option<&YieldSurface<'_>>,
     ) -> Result<ContentActionOutcome, CommandError> {
         self.prime_stt(action, language).await?;
         let resources = self
@@ -616,8 +679,9 @@ impl Executor<'_> {
             .resource_store()
             .ok_or_else(|| CommandError::new("internal_error", "资源库不可用", false))?
             .clone();
-        // 守卫随本函数返回（成功、失败或 `?` 提前返回）一并析构，撤销临时引用。
-        let prepared = resolve::prepare(store, &resources, action, resolved).await?;
+        // 守卫随本函数返回（`?` 提前返回或末尾析构）撤销签出的引用；只有附件随
+        // 草稿交给对话窗之后才解除（见下）。
+        let mut prepared = resolve::prepare(store, &resources, action, resolved).await?;
         let Some(bind) = action.bind else {
             return Err(CommandError::new(
                 "internal_error",
@@ -625,11 +689,22 @@ impl Executor<'_> {
                 false,
             ));
         };
+        let Some(capability) = self.evaluator.registry.get(capability_id) else {
+            return Err(builtin_unavailable(action, language, Unavailable::Capability));
+        };
         let args = bind(&prepared.bound);
-        let result = self
-            .call(capability_id, args)
-            .await
-            .map_err(|error| capability_failure(action, error))?;
+        if action.result == ResultPolicy::Handoff
+            && let Some(yielded) = yielded
+        {
+            yielded.yield_for_handoff(action.id).await;
+        }
+        let called = self.call(&capability, args, yielded).await;
+        // 附件随草稿交给了对话窗：引用归它接管，解除守卫。开窗失败等其余结果都在
+        // 返回时撤销，不在资源库里留到 TTL。
+        if action.keeps_ref && called.is_ok() {
+            prepared.hand_off();
+        }
+        let result = called.map_err(|error| capability_failure(action, error))?;
         drop(prepared);
         project_result(action, result, language).map_err(CommandError::from)
     }
@@ -656,14 +731,14 @@ impl Executor<'_> {
         }
     }
 
-    /// `text.edit`：带来源打开内容编辑器，沿用 GUI starter 的窗口次序——先隐藏
-    /// 主窗再开新窗口；启动失败（如已有异源编辑任务）时恢复主窗，错误留在
-    /// 主窗提示。
+    /// `text.edit`：带来源打开内容编辑器。让位（先隐藏主窗再开新窗口）与失败
+    /// 恢复由执行器统一负责，错误留在主窗提示。
     async fn start_editor(
         &self,
         action: &ContentActionDef,
         resolved: &Resolved,
         language: &str,
+        yielded: Option<&YieldSurface<'_>>,
     ) -> Result<ContentActionOutcome, CommandError> {
         let Some(editor) = self.editor else {
             return Err(builtin_unavailable(
@@ -672,9 +747,6 @@ impl Executor<'_> {
                 Unavailable::Capability,
             ));
         };
-        if let Some(surface) = self.surface {
-            surface.hide_main_window(EDITOR_HIDE_REASON);
-        }
         let request = OpenEditorRequest {
             body: resolved
                 .text()
@@ -685,17 +757,13 @@ impl Executor<'_> {
                 item_ref: resolved.item_ref().map(str::to_string),
             },
         };
-        match editor.launch(request).await {
-            Ok(()) => Ok(ContentActionOutcome::Handoff),
-            Err(error) => {
-                if let Some(surface) = self.surface {
-                    if let Err(reason) = surface.show_main_window() {
-                        tracing::warn!(%reason, "内容动作启动编辑器失败后恢复主窗失败");
-                    }
-                }
-                Err(error)
-            }
+        if let Some(yielded) = yielded {
+            yielded.yield_for_handoff(action.id).await;
         }
+        editor
+            .launch(request)
+            .await
+            .map(|_| ContentActionOutcome::Handoff)
     }
 
     /// `pin.edit`：从贴图窗口打开图片编辑器（贴图来源）。贴图窗口自己不收起，
@@ -705,6 +773,7 @@ impl Executor<'_> {
         action: &ContentActionDef,
         resolved: &Resolved,
         language: &str,
+        yielded: Option<&YieldSurface<'_>>,
     ) -> Result<ContentActionOutcome, CommandError> {
         let Some(host) = self.pin_host else {
             return Err(builtin_unavailable(
@@ -716,6 +785,9 @@ impl Executor<'_> {
         let pin = resolved
             .pin()
             .ok_or_else(|| shape_error("贴图", &resolved.material))?;
+        if let Some(yielded) = yielded {
+            yielded.yield_for_handoff(action.id).await;
+        }
         host.open_pin_editor(pin).await?;
         Ok(ContentActionOutcome::Handoff)
     }
@@ -728,6 +800,7 @@ impl Executor<'_> {
         resolved: &Resolved,
         language: &str,
         store: &dyn ContentStore,
+        yielded: Option<&YieldSurface<'_>>,
     ) -> Result<ContentActionOutcome, CommandError> {
         let Some(host) = self.pin_host else {
             return Err(builtin_unavailable(
@@ -739,6 +812,9 @@ impl Executor<'_> {
         let (png, _) = resolve::load_image(store, &resolved.material)
             .await
             .map_err(ResolveError::into_command_error)?;
+        if let Some(yielded) = yielded {
+            yielded.yield_for_handoff(action.id).await;
+        }
         host.open_translated_pin(png).await?;
         Ok(ContentActionOutcome::Handoff)
     }

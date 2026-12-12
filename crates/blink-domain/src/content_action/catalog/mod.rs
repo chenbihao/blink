@@ -850,6 +850,8 @@ pub enum Unavailable {
     LocalSttNotSelected,
     /// 目标是插件能力而它未注册——插件未启用、未安装或已更新掉这个 tool。
     Plugin(String),
+    /// 插件动作有必填参数绑定到插件设置，而这项设置此刻没有可用的值（参数名）。
+    PluginSetting(String),
     /// 内容种类不适用。
     Kind,
     /// 条目声明不在该 surface 出现。
@@ -867,6 +869,7 @@ impl Unavailable {
             Self::SttDisabled => "stt_disabled",
             Self::LocalSttNotSelected => "local_stt_not_selected",
             Self::Plugin(_) => "plugin_unavailable",
+            Self::PluginSetting(_) => "plugin_setting_missing",
             Self::Kind => "kind_mismatch",
             Self::Surface => "surface_excluded",
         }

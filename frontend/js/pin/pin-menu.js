@@ -4,8 +4,10 @@
 //! 动作的行——出不出、文案、先后——由后端目录按内容种类与开关下发，贴图窗口
 //! 不抄一份规则；这里只负责：
 //! - 把目录行与贴图窗口自己的本地项拼成一份菜单（组间分隔线，空段不出线）；
-//! - 把随窗口状态变化的文案盖到对应目录行上——识别后“关闭识别”、译文覆盖后
-//!   “还原原图”、翻译进行中：目录给的是静态标题，这些状态只有窗口知道；
+//! - 对象本地项由贴图窗口自己的状态给出，不依赖目录：原文层挂着时的“关闭识别”、
+//!   译文覆盖后的“还原原图”。它们所承接的目录行（`image.ocr` / `image.translate`）
+//!   此刻不再出——译文覆盖后即使翻译能力被禁用，原图也还原得回来（0.31.5）；
+//! - 把只有窗口知道的状态盖到对应目录行上——翻译 / 识别进行中；
 //! - mini 态只留重置缩放与关闭。
 //!
 //! 菜单保持纯文本不带图标，与主窗菜单一致（面板菜单才带图标）。
@@ -16,6 +18,10 @@ import {contentMenuRows, contentFailedLabel, contentLoadingLabel, CONTENT_ACTION
 /** 本地项的 id：与目录动作 id 同处一个命名空间，点击分发据此区分。 */
 export const PIN_MENU = Object.freeze({
     copySelection: "pin.copy_selection",
+    /** 原文识别层正挂着：关掉它。 */
+    closeOcr: "pin.close_ocr",
+    /** 译文已覆盖原图：换回覆盖前的那一张。 */
+    restoreOriginal: "pin.restore_original",
     resetZoom: "pin.reset_zoom",
     close: "pin.close",
 });
@@ -24,19 +30,16 @@ function item(id, label, disabled = false) {
     return {id, label, disabled};
 }
 
-/** 目录行贴上窗口状态：只有识别与翻译的文案会随状态变，其余原样下发。 */
+/** 目录行贴上窗口状态：只有进行中的文案会变，其余原样下发。 */
 function catalogRow(action, state) {
     const {id, title} = action;
     // 识别与翻译共用一个进行中指示器：任一进行中两项都不可点。
     const busy = state.recognizing || state.translating;
     if (id === CONTENT_ACTION.ocr) {
-        return item(id, state.sourceLayer ? t("pin.menu.close_ocr") : title, busy);
+        return item(id, title, busy);
     }
     if (id === CONTENT_ACTION.translate) {
-        const label = state.translating
-            ? t("pin.menu.translating")
-            : state.translated ? t("pin.menu.restore_original") : title;
-        return item(id, label, busy);
+        return item(id, state.translating ? t("pin.menu.translating") : title, busy);
     }
     if (id === CONTENT_ACTION.stageQuickPanel) {
         return item(id, title, state.staging || !state.versionKnown);
@@ -51,7 +54,8 @@ function withoutRedundantSeparators(rows) {
 }
 
 /**
- * 贴图菜单的行：[复制选中文字] │ [目录行（按组分隔）] │ [重置缩放 / 关闭]。
+ * 贴图菜单的行：[复制选中文字 / 关闭识别 / 还原原图] │ [目录行（按组分隔）] │
+ * [重置缩放 / 关闭]。
  *
  * 目录未到时内容段是一行不可点的占位；加载失败换成一行失败态——本地项始终
  * 可用，不因目录迟到或失败而点不了。
@@ -80,16 +84,27 @@ export function pinMenuRows({
     // mini 模式只保留重置缩放 + 关闭。
     if (mini) return manage;
 
-    const rows = [];
-    if (hasSelection) rows.push(item(PIN_MENU.copySelection, t("pin.menu.copy_selection")));
-    rows.push({separator: true});
+    // 对象本地项只看贴图窗口自己的状态，不看目录。
+    const local = [];
+    if (hasSelection) local.push(item(PIN_MENU.copySelection, t("pin.menu.copy_selection")));
+    if (sourceLayer) local.push(item(PIN_MENU.closeOcr, t("pin.menu.close_ocr")));
+    if (translated) local.push(item(PIN_MENU.restoreOriginal, t("pin.menu.restore_original"), translating));
+
+    const rows = [...local, {separator: true}];
     if (failed) {
         rows.push(item(null, contentFailedLabel(), true));
     } else if (!Array.isArray(actions)) {
         rows.push(item(null, contentLoadingLabel(), true));
     } else {
+        // 已由本地项承接的两个目录行不再出：原文层挂着时不出“识别文字”，译文
+        // 覆盖后不出“翻译图片”（再翻译的只会是译过的图）。
+        const takenOver = new Set([
+            ...(sourceLayer ? [CONTENT_ACTION.ocr] : []),
+            ...(translated ? [CONTENT_ACTION.translate] : []),
+        ]);
         const state = {sourceLayer, translated, recognizing, translating, staging, versionKnown};
         for (const row of contentMenuRows(actions)) {
+            if (!row.separator && takenOver.has(row.action.id)) continue;
             rows.push(row.separator ? row : catalogRow(row.action, state));
         }
     }

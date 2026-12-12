@@ -65,7 +65,10 @@ export function contentFailedLabel() {
 
 /**
  * 执行一条内容动作，按结果策略交给调用 surface 承接：
- * - `handoff()`：结果在别的窗口或桌面（编辑器、对话窗、贴图），调用面让位；
+ * - `handoff()`：结果在别的窗口或桌面（编辑器、对话窗、贴图）。主窗的让位（开窗前
+ *   隐藏、开窗失败恢复）由后端执行器统一完成，调用面不各自隐藏主窗；这里只做调用
+ *   面自己的收场（快捷面板自己收起、收掉没有结果提示接替的持续提示、清掉发起时
+ *   那张图上的图层）；
  * - `done(message)`：完成即轻提示；
  * - `text({message, text, hint, editSource, copied})`：识别出的文本已写入剪贴板，
  *   带预览与“编辑”入口的提示；`copied=false` 表示没有识别到文字、未写剪贴板；
@@ -74,6 +77,9 @@ export function contentFailedLabel() {
  *   surface 在这里收场。
  *
  * 用户取消（如关掉另存为对话框）不算失败。
+ *
+ * 结果属于发起它的那一次打开：它可能迟于菜单关闭、面板重开或贴图换图到达。调用面
+ * 在回调里只操作发起时的那一份内容（会话 / 图片版本），不重新读取“当前”是哪一条。
  * @param {object} source 内容句柄
  * @param {string} actionId 目录条目 id
  * @param {object} surface 调用面的承接方式

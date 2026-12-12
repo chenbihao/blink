@@ -67,6 +67,7 @@ mod lifecycle;
 mod logs;
 mod models;
 mod recovery;
+mod start_flight;
 mod status;
 mod storage;
 pub(crate) mod switch;
@@ -337,6 +338,7 @@ pub(super) struct LaunchSnapshot {
 /// 承载（key = engine_id），不再使用 per-entry gate。
 pub(crate) struct EngineEntry {
     adapter: Arc<dyn LocalEngineAdapter>,
+    start_flight: Arc<start_flight::StartFlight>,
     /// 状态快照（读多写少，用 RwLock）。
     status: RwLock<EngineStatus>,
     /// 运行实例的 launch snapshot（Running 时存在）。
@@ -615,6 +617,7 @@ impl EngineManager {
                 engine_id.clone(),
                 Arc::new(EngineEntry {
                     adapter,
+                    start_flight: Arc::default(),
                     status: RwLock::new(initial_status),
                     launch: Mutex::new(None),
                     managed_process: Mutex::new(None),

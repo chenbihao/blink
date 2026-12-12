@@ -280,13 +280,26 @@ export function createSidebar({epoch}) {
         return contentMenuRows(actions).flatMap(row => {
             if (row.separator) return [{separator: true}];
             const {id, title, icon} = row.action;
-            return [{label: title, icon, run: () => runContentActionOn(panelImageContent(image), id, {
-                // The editor or the chat window takes over from here: the panel steps aside.
-                handoff: () => void hideQuickPanel(epoch()).catch(error => console.warn("quick panel handoff:", error)),
-                done: message => { if (message) feedback(message); },
-                text: recognized,
-                failed: contentFailure,
-            })}];
+            return [{
+                label: title, icon,
+                // An action belongs to the panel session it starts in: it steps aside
+                // for, and reports in, that one. A result that lands after the panel
+                // was closed and reopened is the business of a panel that has gone.
+                run: () => {
+                    const request = epoch();
+                    if (!request) return;
+                    const live = () => epoch() === request;
+                    return runContentActionOn(panelImageContent(image), id, {
+                        // The editor or the chat window takes over from here: the panel steps aside.
+                        handoff: () => {
+                            if (live()) void hideQuickPanel(request).catch(error => console.warn("quick panel handoff:", error));
+                        },
+                        done: message => { if (message && live()) feedback(message); },
+                        text: result => { if (live()) recognized(result); },
+                        failed: (error, fallback) => { if (live()) contentFailure(error, fallback); },
+                    });
+                },
+            }];
         });
     }
 

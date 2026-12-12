@@ -787,7 +787,17 @@ pub fn precheck_local_file(
     abs_path: &Path,
     max_single_bytes: u64,
 ) -> Result<(), ResourceError> {
-    check_local_file(abs_path, max_single_bytes).map(|_| ())
+    open_local_file_for_precheck(abs_path, max_single_bytes).map(|_| ())
+}
+
+/// 签发前检，连同 [`check_local_file`] 打开的只读句柄与身份一起返回（0.31.5）：
+/// 调用方接着从同一个句柄做有界的格式前检（内容动作集列菜单时读 WAV 头），与
+/// 签发路径同一套打开规则，不另开裸读文件的口子。约束同 [`precheck_local_file`]。
+pub fn open_local_file_for_precheck(
+    abs_path: &Path,
+    max_single_bytes: u64,
+) -> Result<(std::fs::File, FileIdentity), ResourceError> {
+    check_local_file(abs_path, max_single_bytes)
 }
 
 /// hex 编码（16 字节仅此一处，不引入 hex crate）。

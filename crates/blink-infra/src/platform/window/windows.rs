@@ -113,6 +113,21 @@ pub enum PinImage {
     Bgra(Arc<Vec<u8>>, u32, u32),
 }
 
+/// 贴图窗口打开时与「翻译」有关的意图（0.31.5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinTranslate {
+    /// 普通贴出：不显示指示器。
+    None,
+    /// 只显示「翻译中」指示器：翻译由别的窗口做（截图「翻译并钉图」），完成后原地
+    /// 刷新并收起指示器。
+    Indicator,
+    /// 以翻译贴图打开：显示指示器，并由贴图窗口在图片就绪后自己执行翻译覆盖。
+    /// 意图随图片版本交给窗口的同一次初始化，不事后另行投递——冷建窗时全局页面
+    /// 就绪回调可能先于窗口自己的初始化执行，事后投递的请求会被初始化里的会话
+    /// 重置清掉，窗口就一直停在「翻译中」。
+    AutoTranslate,
+}
+
 fn pin_image_registry() -> &'static Mutex<std::collections::HashMap<u64, PinImage>> {
     PIN_IMAGE_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
@@ -960,11 +975,25 @@ pub fn set_last_external_hwnd(hwnd: isize) {
 /// 隐藏：ESC / 看门狗 / 单实例重复启动。
 /// 同时隐藏右键菜单窗口（保留窗口供下次复用）。
 pub fn hide(app: &AppHandle, reason: &str) {
+    let _ = hide_with_revision(app, reason);
+}
+
+/// 在 UI 线程隐藏仍属于发起代次的主窗，返回实际隐藏产生的代次。
+pub fn hide_main_if_current(app: &AppHandle, revision: u64, reason: &str) -> Option<u64> {
+    if main_window_revision() != revision || !is_visible() {
+        return None;
+    }
+    hide_with_revision(app, reason)
+}
+
+fn hide_with_revision(app: &AppHandle, reason: &str) -> Option<u64> {
+    let mut hidden = None;
     if let Some(win) = app.get_webview_window("main") {
         match win.hide() {
             Ok(()) => {
                 tracing::debug!(reason, "hide: state -> HIDDEN");
                 let revision = transition_visibility(false);
+                hidden = Some(revision);
                 let _ = app.emit(EventNames::HIDDEN, serde_json::json!({ "revision": revision }));
             }
             Err(error) => {
@@ -976,6 +1005,7 @@ pub fn hide(app: &AppHandle, reason: &str) {
     if let Some(menu_win) = app.get_webview_window("context-menu") {
         let _ = menu_win.hide();
     }
+    hidden
 }
 
 /// 窗口焦点事件：仅记录诊断，不写 Visible（§3.5）。
@@ -3997,15 +4027,18 @@ pub const PIN_PAD: i32 = 20;
 /// - 窗口左上 = `(screen_x - PAD, screen_y - PAD)`，使图片左上落在选区原位
 /// - 缩放时窗口尺寸跟随变化（`screenshot_pin_transform`），图片用 width/height 不用 scale
 ///
+/// `translate` 决定窗口打开时的翻译意图，见 [`PinTranslate`]——连同图片版本一起
+/// 进初始化脚本，借用预热窗口与冷建窗走的是同一段脚本。
+///
 /// 返回窗口 label，供 `refresh_pin_image` 定位目标窗口。
 pub fn show_pin_window(
     app: &AppHandle,
     image: PinImage,
     screen_x: i32,
     screen_y: i32,
-    show_translating: bool,
+    translate: PinTranslate,
 ) -> Result<String, String> {
-    show_pin_window_inner(app, image, screen_x, screen_y, show_translating, None)
+    show_pin_window_inner(app, image, screen_x, screen_y, translate, None)
 }
 
 pub fn restore_pin_window(
@@ -4015,7 +4048,7 @@ pub fn restore_pin_window(
     y: i32,
     width_dip: f64,
 ) -> Result<String, String> {
-    show_pin_window_inner(app, image, x, y, false, Some(width_dip))
+    show_pin_window_inner(app, image, x, y, PinTranslate::None, Some(width_dip))
 }
 
 fn show_pin_window_inner(
@@ -4023,7 +4056,7 @@ fn show_pin_window_inner(
     image: PinImage,
     mut screen_x: i32,
     mut screen_y: i32,
-    show_translating: bool,
+    translate: PinTranslate,
     width_dip: Option<f64>,
 ) -> Result<String, String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -4088,16 +4121,21 @@ fn show_pin_window_inner(
     let win_w = (png_w * zoom).round() as u32 + 2 * pad as u32;
     let win_h = (png_h * zoom).round() as u32 + 2 * pad as u32;
 
-    // 构造注入 JS（复用窗口与首次创建共用）。sourceDpr 传给前端作为视觉尺寸基准。
+    // 构造注入 JS（复用窗口与首次创建共用）。sourceDpr 传给前端作为视觉尺寸基准；
+    // 末两个实参分别是「显示翻译中指示器」与「图片就绪后自动翻译覆盖」。
     let js = format!(
-        "window.__blinkResetPin('{url}', {w}, {h}, {sx}, {sy}, {st}, {sdpr}, {zoom});",
+        "window.__blinkResetPin('{url}', {w}, {h}, {sx}, {sy}, {st}, {sdpr}, {zoom}, {auto});",
         url = img_url,
         w = png_w,
         h = png_h,
         sx = screen_x,
         sy = screen_y,
-        st = if show_translating { "true" } else { "false" },
+        st = matches!(
+            translate,
+            PinTranslate::Indicator | PinTranslate::AutoTranslate
+        ),
         sdpr = source_dpr,
+        auto = translate == PinTranslate::AutoTranslate,
     );
 
     // 尝试借用空闲 spare
@@ -4129,8 +4167,8 @@ fn show_pin_window_inner(
             png_h,
             screen_x,
             screen_y,
-            show_translating,
             png_bytes = png_len,
+            translate = ?translate,
             "钉图窗口已借用预热 spare"
         );
 
@@ -4256,8 +4294,8 @@ fn show_pin_window_inner(
                 png_h,
                 screen_x,
                 screen_y,
-                show_translating,
                 png_bytes = png_len,
+                translate = ?translate,
                 "pin window: 窗口壳已创建，等待前端 page load"
             );
             Ok(label)

@@ -1850,6 +1850,7 @@ export const zh = {
     "content.failed": "操作加载失败",
     "content.no_text": "没有识别到文字",
     "content.copy_failed": "写入剪贴板失败",
+    "content.action_unavailable": "该操作已不可用",
     "content.transcribing": "正在转写…",
     "content.recognized": "{message}：{text}",
     "content.recognized_hint": "{message}（{hint}）：{text}",

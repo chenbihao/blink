@@ -17,7 +17,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::app::command_error::CommandError;
 
 use crate::domain::ai::attachment::{
-    TEXT_FILE_MAX_BYTES, build_text_injection, classify_text_probe,
+    TEXT_FILE_MAX_BYTES, TextAttachmentReject, TextProbeStatus, build_text_injection,
+    check_text_attachment,
 };
 use crate::domain::resource::{
     DefaultResourceStore, ResourceGrantSpec, ResourceRef, ResourceUse, ResourceUseSet, ReusePolicy,
@@ -137,6 +138,19 @@ pub struct AttachmentCandidates {
 
 // ── 内部：文本签发/预检 ──────────────────────────────────────────────────────
 
+/// 文本附件前检不通过时给用户的原因（签发路径用；@ 面板有自己的短文案）。
+fn attachment_reject_message(rejected: TextAttachmentReject, file_len: u64) -> String {
+    match rejected {
+        TextAttachmentReject::TooLarge => format!(
+            "文件大小 {} KiB 超过 {} KiB 上限",
+            file_len / 1024,
+            TEXT_FILE_MAX_BYTES / 1024
+        ),
+        TextAttachmentReject::Binary => "文件包含二进制内容（NUL 字节），不能按文本附加".into(),
+        TextAttachmentReject::NonUtf8 => "文件不是 UTF-8 编码，请先转换为 UTF-8 再附加".into(),
+    }
+}
+
 /// 签发文本附件 ref（可信入口通用路径）：预检 → 签发 → 元数据。
 ///
 /// 调用方都是可信入口（对话窗文件选择器、@ 面板的最近文件、内容动作集的
@@ -157,20 +171,18 @@ pub(crate) async fn sign_text_file(
     if meta.is_dir() {
         return Err("目录不能作为文本附件".into());
     }
-    if meta.len() > TEXT_FILE_MAX_BYTES {
-        return Err(format!(
-            "文件大小 {} KiB 超过 {} KiB 上限",
-            meta.len() / 1024,
-            TEXT_FILE_MAX_BYTES / 1024
-        ));
-    }
+    // 大小与内容的判定和 @ 面板预检、内容动作集列菜单时的前检是同一个函数：
+    // 先用空采样按大小拦一道（不整读超限文件），整读后再看内容。
+    check_text_attachment(meta.len(), &[])
+        .map_err(|rejected| attachment_reject_message(rejected, meta.len()))?;
     // 整读（≤256 KiB）做完整探测与 token 统计；probe 语义与发送侧一致
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| format!("读取文件失败: {e}"))?;
-    let status = classify_text_probe(&bytes);
+    let status = check_text_attachment(meta.len(), &bytes)
+        .map_err(|rejected| attachment_reject_message(rejected, meta.len()))?;
     let (text_status, token_est, truncated) = match status {
-        crate::domain::ai::attachment::TextProbeStatus::Utf8 => {
+        TextProbeStatus::Utf8 => {
             let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
             let text = std::str::from_utf8(body).map_err(|_| "无效 UTF-8".to_string())?;
             let injection = build_text_injection(text);
@@ -180,11 +192,12 @@ pub(crate) async fn sign_text_file(
                 injection.truncated,
             )
         }
-        crate::domain::ai::attachment::TextProbeStatus::Empty => ("empty".to_string(), 0, false),
-        crate::domain::ai::attachment::TextProbeStatus::Binary => {
+        TextProbeStatus::Empty => ("empty".to_string(), 0, false),
+        // `check_text_attachment` 已把这两种按不可附加拒绝；分支只为穷尽匹配。
+        TextProbeStatus::Binary => {
             return Err("文件包含二进制内容（NUL 字节），不能按文本附加".into());
         }
-        crate::domain::ai::attachment::TextProbeStatus::NonUtf8 => {
+        TextProbeStatus::NonUtf8 => {
             return Err("文件不是 UTF-8 编码，请先转换为 UTF-8 再附加".into());
         }
     };
@@ -254,7 +267,9 @@ async fn precheck_text_path(path: &str) -> RecentFileItem {
     if meta.is_dir() {
         return item(name, Some("目录不能附加".into()));
     }
-    if size > TEXT_FILE_MAX_BYTES {
+    // 大小先拦，不为超限文件读内容；判定与签发路径、内容动作集列菜单时的前检
+    // 是同一个函数。
+    if check_text_attachment(size, &[]) == Err(TextAttachmentReject::TooLarge) {
         return item(name, Some("超过 256 KiB 上限".into()));
     }
     // 首 8 KiB probe——后续部分在签发/发送侧整读校验
@@ -265,14 +280,11 @@ async fn precheck_text_path(path: &str) -> RecentFileItem {
         Err(_) => return fail(name, "文件不可读"),
     };
     sample.truncate(read);
-    match classify_text_probe(&sample) {
-        crate::domain::ai::attachment::TextProbeStatus::NonUtf8 => {
-            item(name, Some("非 UTF-8 编码".into()))
-        }
-        crate::domain::ai::attachment::TextProbeStatus::Binary => {
-            item(name, Some("二进制文件".into()))
-        }
-        _ => item(name, None),
+    match check_text_attachment(size, &sample) {
+        Ok(_) => item(name, None),
+        Err(TextAttachmentReject::NonUtf8) => item(name, Some("非 UTF-8 编码".into())),
+        Err(TextAttachmentReject::Binary) => item(name, Some("二进制文件".into())),
+        Err(TextAttachmentReject::TooLarge) => item(name, Some("超过 256 KiB 上限".into())),
     }
 }
 

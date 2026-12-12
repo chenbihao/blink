@@ -27,6 +27,16 @@ pub fn build_capability_tools(cap_registry: &CapabilityRegistry) -> Vec<ToolSche
         .collect()
 }
 
+/// 一项插件设置是否有可用的值：`null`、空字符串与缺省都算未配置（0.11.1 §2.3b）。
+///
+/// 参数注入（下）与内容动作集给设置绑定的参数取值共用这一判定——同一条绑定在
+/// 两处不能一处算“已配置”、另一处算“未配置”。
+pub fn setting_configured(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|value| {
+        !value.is_null() && !value.as_str().is_some_and(|s| s.is_empty())
+    })
+}
+
 /// 参数 schema 动态注入插件 settings（0.11.1 §2.3b）。
 ///
 /// **投影层改动**：不改 manifest 的 `parameters` 原文，生成新的 `ToolSchema`。
@@ -57,10 +67,8 @@ pub fn inject_plugin_settings(
         let Some(setting_val) = settings.get(setting_key) else {
             continue; // 该 setting 未配置，跳过
         };
-        // 跳过 null 和空字符串——视为"未配置"
-        let is_empty = setting_val.is_null() || setting_val.as_str().is_some_and(|s| s.is_empty());
-        if is_empty {
-            continue;
+        if !setting_configured(Some(setting_val)) {
+            continue; // null / 空字符串视为"未配置"
         }
 
         // 1. required → optional：从 required 数组移除该参数

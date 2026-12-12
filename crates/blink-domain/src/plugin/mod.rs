@@ -80,6 +80,15 @@ pub trait PluginSettingResolver: Send + Sync {
     /// - 该字段值不是字符串
     fn get_string(&self, plugin_id: &str, key: &str) -> Option<String>;
 
+    /// 读插件某个 settings 字段的原始值（不限字符串；脱敏版）。
+    ///
+    /// 0.31.5：内容动作集给 `setting_bindings` 绑定的参数取值用——布尔、数字这类
+    /// 设置读不成字符串。默认实现只认字符串字段，与 `get_string` 同口径。
+    fn get_value(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
+        self.get_string(plugin_id, key)
+            .map(serde_json::Value::String)
+    }
+
     /// 插件是否启用（0.8.3 §4.13 P1）。默认 true——单测里的 mock 无需重写；
     /// 生产环境 `PluginEngine` 实现委托到自身 `is_enabled`。
     fn is_enabled(&self, _plugin_id: &str) -> bool {

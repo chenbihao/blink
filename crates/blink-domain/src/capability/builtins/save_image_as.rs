@@ -19,9 +19,15 @@ use crate::resource::ResourceUse;
 /// `save_image_as` — 另存已存储的图片为 PNG 文件。
 pub struct SaveImageAs;
 
-/// 默认文件名 `图片_<本地时间>.png`（与图片编辑器“另存为”同一命名风格）。
-fn default_file_name() -> String {
-    format!("图片_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S"))
+/// 默认文件名的中英两种：`图片_<本地时间>.png` / `Image_<本地时间>.png`（与
+/// 图片编辑器“另存为”同一命名风格）。用哪一种由端口按界面语言决定——域层
+/// 不读界面语言。
+fn default_file_names() -> (String, String) {
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    (
+        format!("图片_{stamp}.png"),
+        format!("Image_{stamp}.png"),
+    )
 }
 
 /// 校验目标路径：非空且必须是绝对路径（挡脏参数，不解析符号链接）。
@@ -112,9 +118,9 @@ impl Capability for SaveImageAs {
                     required: RuntimeRequirement::GUI_SURFACE.to_string(),
                     actual: ctx.runtime.as_requirement().to_string(),
                 })?;
-                let default_name = default_file_name();
+                let default_name = default_file_names();
                 let Some(path) = surface
-                    .save_image_as_dialog(&default_name)
+                    .save_image_as_dialog((&default_name.0, &default_name.1))
                     .await
                     .map_err(|e| CapabilityError::Internal {
                         detail: format!("保存对话框失败: {e}"),
@@ -133,16 +139,18 @@ impl Capability for SaveImageAs {
         };
 
         let bytes = png.len();
-        let written = path.clone();
-        tokio::task::spawn_blocking(move || write_image_sync(&written, &png))
+        tokio::task::spawn_blocking(move || write_image_sync(&path, &png))
             .await
             .map_err(|e| CapabilityError::Internal {
                 detail: format!("写入任务失败: {e}"),
             })??;
 
-        tracing::info!(path, bytes, from_dialog, "图片已另存为");
+        // 目标路径是用户的文件位置，不进日志；summary 也不带——chord / CLI 出口
+        // 会把 summary 原样打出。路径要么是调用方自己给的，要么是用户在对话框
+        // 里选的，不靠这里告知。
+        tracing::info!(bytes, from_dialog, "图片已另存");
         Ok(CapabilityResult::Done {
-            summary: format!("图片已另存为 {path}"),
+            summary: "图片已另存".into(),
         })
     }
 }
@@ -188,6 +196,19 @@ mod tests {
         assert_eq!(required.len(), 1);
         assert_eq!(required[0], "image_ref");
         assert_eq!(schema.parameters["properties"]["path"]["type"], "string");
+    }
+
+    /// 默认文件名中英各一、共用同一时间戳——用哪种由端口按界面语言挑。
+    #[test]
+    fn default_file_names_come_in_both_languages() {
+        let (zh, en) = default_file_names();
+        assert!(zh.starts_with("图片_") && zh.ends_with(".png"), "{zh}");
+        assert!(en.starts_with("Image_") && en.ends_with(".png"), "{en}");
+        assert_eq!(
+            zh.trim_start_matches("图片_"),
+            en.trim_start_matches("Image_"),
+            "两种语言共用同一时间戳"
+        );
     }
 
     #[test]

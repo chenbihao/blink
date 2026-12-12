@@ -54,7 +54,7 @@ pub use paste::PasteTarget;
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, PinImage, StickySpareCloseCallback,
+    ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, PinImage, PinTranslate, StickySpareCloseCallback,
     VOICE_W, WelcomeCloseCallback,
     ack_chat_prefill, apply_cloak, center_of_active_monitor, clamp_context_menu, clamp_context_menu_at,
     clamp_to_work_area, compute_cursor_titlebar_position, create_main_window, destroy_sticky_window,
@@ -62,7 +62,7 @@ pub use windows::{
     close_pin_if_current, get_or_create_context_menu_window, get_pin_image_png,
     get_pin_snapshot, get_sticky_window, restore_pin_window,
     get_pin_window_rect, get_pin_window_work_area, get_primary_monitor_center, get_or_create_window, hide, hide_chat_window_primitive,
-    hide_for_screenshot, hide_image_editor_window, hide_screenshot_overlay, hide_sticky_window,
+    hide_for_screenshot, hide_image_editor_window, hide_main_if_current, hide_screenshot_overlay, hide_sticky_window,
     hide_voice_overlay, install_sysmenu_blocker, is_app_exiting, is_left_button_down, is_main_ai_active, is_terminal_window,
     is_visible, last_external_foreground_hwnd, mark_pin_spare_ready, mark_spare_ready,
     mark_window_page_loading, mark_window_page_ready, eval_when_window_ready, on_focused, open_settings, place_at_physical,

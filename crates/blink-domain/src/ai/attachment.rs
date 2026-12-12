@@ -205,6 +205,39 @@ pub fn classify_text_probe(sample: &[u8]) -> TextProbeStatus {
     }
 }
 
+/// 文本附件前检不通过的原因（签发、@ 面板预检与内容动作集列菜单时的前检共用
+/// 同一份判定，见 [`check_text_attachment`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAttachmentReject {
+    /// 超过 [`TEXT_FILE_MAX_BYTES`]。
+    TooLarge,
+    /// 含 NUL 字节，按二进制拒绝。
+    Binary,
+    /// 存在非法 UTF-8 字节序列。
+    NonUtf8,
+}
+
+/// 文本附件的前检：大小不超上限，且探测采样不是二进制、不是非 UTF-8。
+///
+/// 签发路径传整读的字节（≤ 上限）或空采样（只按大小先拦一道，不整读超限
+/// 文件）；@ 面板与列菜单时的有界前检只传文件开头 8 KiB——同一个判定函数，
+/// 几处的通过条件不会漂移。开头一段合法、后面才有非法字节的文件仍由签发
+/// 路径的整读拒绝。
+pub fn check_text_attachment(
+    file_len: u64,
+    sample: &[u8],
+) -> Result<TextProbeStatus, TextAttachmentReject> {
+    if file_len > TEXT_FILE_MAX_BYTES {
+        return Err(TextAttachmentReject::TooLarge);
+    }
+    match classify_text_probe(sample) {
+        TextProbeStatus::Utf8 => Ok(TextProbeStatus::Utf8),
+        TextProbeStatus::Empty => Ok(TextProbeStatus::Empty),
+        TextProbeStatus::Binary => Err(TextAttachmentReject::Binary),
+        TextProbeStatus::NonUtf8 => Err(TextAttachmentReject::NonUtf8),
+    }
+}
+
 /// 文本附件注入结果——模型输入里的正文切片与截断元数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextInjection {
@@ -475,6 +508,40 @@ mod tests {
     fn probe_tolerates_truncated_multibyte_tail() {
         // 「你」的 UTF-8 前两字节被采样截断——不算非法
         assert_eq!(classify_text_probe(&[0xE4, 0xBD]), TextProbeStatus::Utf8);
+    }
+
+    /// 文本附件的前检（签发 / @ 面板 / 列菜单共用）：大小与采样内容都过关才通过；
+    /// 空采样只按大小判——签发路径据此先拦超限文件、不整读。
+    #[test]
+    fn text_attachment_check_bounds_size_and_sample() {
+        assert_eq!(check_text_attachment(3, b"abc"), Ok(TextProbeStatus::Utf8));
+        assert_eq!(
+            check_text_attachment(0, b""),
+            Ok(TextProbeStatus::Empty),
+            "空文件可附加"
+        );
+        assert_eq!(
+            check_text_attachment(TEXT_FILE_MAX_BYTES, b""),
+            Ok(TextProbeStatus::Empty),
+            "空采样只按大小判"
+        );
+        assert_eq!(
+            check_text_attachment(TEXT_FILE_MAX_BYTES + 1, b"abc"),
+            Err(TextAttachmentReject::TooLarge)
+        );
+        assert_eq!(
+            check_text_attachment(3, b"a\0b"),
+            Err(TextAttachmentReject::Binary)
+        );
+        assert_eq!(
+            check_text_attachment(2, &[0xC4, 0xD2]),
+            Err(TextAttachmentReject::NonUtf8)
+        );
+        // 采样尾部截断多字节字符：与探测函数同一口径，不算非法。
+        assert_eq!(
+            check_text_attachment(3, &[0xE4, 0xBD]),
+            Ok(TextProbeStatus::Utf8)
+        );
     }
 
     #[test]

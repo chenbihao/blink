@@ -72,6 +72,11 @@ pub trait Capability: Send + Sync {
     /// 唯一标识（如 `"screenshot"`）。
     fn id(&self) -> &str;
 
+    /// Whether this tool was built from the exact loaded plugin supplying its declaration.
+    fn belongs_to_plugin(&self, _plugin: &crate::plugin::PluginHandle) -> bool {
+        false
+    }
+
     /// 能力自述——送 LLM 的 tool schema（纯 JSON Schema）。
     /// 被 `CapabilityRegistry::list()` → `build_capability_tools()` 消费。
     fn schema(&self) -> CapabilitySchema;

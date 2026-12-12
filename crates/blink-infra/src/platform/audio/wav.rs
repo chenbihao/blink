@@ -80,11 +80,81 @@ pub fn decode_wav_with_budget(
     data: &[u8],
     sample_budget: usize,
 ) -> Result<DecodedWav, AudioDecodeError> {
+    // 头部校验（容器、fmt、data 的位置与声明、帧对齐、样本预算）与样本解码分开：
+    // 列菜单时的有界前检只走头部那一半（`inspect_wav_head`），与此处同一份规则。
+    let head = inspect_wav_head(data, data.len(), sample_budget)?
+        .ok_or(AudioDecodeError::FmtMissing("no fmt chunk found in WAV".into()))?;
+    let WavHead {
+        format: source_format,
+        num_frames,
+        duration_secs,
+        data_range: (data_start, data_size),
+        fmt: _,
+    } = head;
+
+    // ── 解码 ───────────────────────────────────────────────────────────
+    let data_bytes = &data[data_start..data_start + data_size];
+    let samples = decode_samples(data_bytes, &head.fmt, num_frames)?;
+
+    Ok(DecodedWav {
+        samples,
+        format: source_format,
+        num_frames,
+        duration_secs,
+    })
+}
+
+// ── 内部结构 ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct FmtInfo {
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    valid_bits: u16,
+    block_align: u16,
+    byte_rate: u32,
+    kind: SampleKind,
+    channel_mask: Option<u32>,
+}
+
+/// WAV 头部检查结果：只看容器与各 chunk 的声明，不解码样本。
+#[derive(Debug, Clone)]
+pub struct WavHead {
+    /// 已验证的来源格式（`fmt` 块）。
+    pub format: SourceFormat,
+    /// 帧数（不含声道维度）。
+    pub num_frames: usize,
+    /// 时长（秒），按 data 块的声明与实际文件长度取较小者。
+    pub duration_secs: f64,
+    /// data 块在文件里的范围：`(起始偏移, 字节数)`。
+    pub data_range: (usize, usize),
+    /// 解码样本用的内部格式信息。
+    fmt: FmtInfo,
+}
+
+/// 只读文件开头的头部检查（0.31.5）：RIFF/WAVE 容器、`fmt` 与 `data` 块的位置与
+/// 声明、采样格式与位深、块对齐、帧对齐与样本预算——与完整解码同一份规则，
+/// 但不解码样本。
+///
+/// `data` 是文件开头的字节，`file_len` 是整个文件的长度（只给了开头一段时
+/// `data.len() < file_len`）。`Ok(None)` 表示开头这一段还没走到 `fmt` 或 `data`
+/// 块，判断不了——调用方可以回退到执行时的完整解码；给了整个文件时不会出现。
+pub fn inspect_wav_head(
+    data: &[u8],
+    file_len: usize,
+    sample_budget: usize,
+) -> Result<Option<WavHead>, AudioDecodeError> {
+    let partial = file_len > data.len();
+
     // ── RIFF header ─────────────────────────────────────────────────────
-    if data.len() < 12 {
+    if file_len < 12 {
         return Err(AudioDecodeError::Truncated(
             "file < 12 bytes (RIFF header)".into(),
         ));
+    }
+    if data.len() < 12 {
+        return Ok(None);
     }
 
     let riff_id = &data[0..4];
@@ -104,14 +174,14 @@ pub fn decode_wav_with_budget(
     let riff_size = read_u32_le(data, 4);
     // RIFF size 声明的是 file_size - 8；允许实际数据比声明少（截断的 data 不影响 header 校验）
     let declared_inner = riff_size as usize;
-    let actual_inner = data.len().saturating_sub(8);
+    let actual_inner = file_len.saturating_sub(8);
     if declared_inner > actual_inner {
         // RIFF 声明比实际多 → 文件被截断，但我们仍尝试解析已有 chunk
         // 只在声明远超实际（如恶意大值）时拒绝
         if declared_inner > actual_inner.saturating_add(8) {
             return Err(AudioDecodeError::RiffSizeMismatch {
                 declared: riff_size,
-                actual: data.len(),
+                actual: file_len,
             });
         }
     }
@@ -149,6 +219,10 @@ pub fn decode_wav_with_budget(
             if fmt_info.is_some() {
                 return Err(AudioDecodeError::DuplicateChunk("fmt"));
             }
+            // 只给了文件开头、而 fmt 恰好被这一段的末尾截断：判断不了，不算坏文件。
+            if partial && payload_end > data.len() {
+                return Ok(None);
+            }
             let info = parse_fmt_chunk(&data[payload_start..actual_payload_end], chunk_size)?;
             fmt_info = Some(info);
         } else if chunk_id == b"data" {
@@ -177,13 +251,25 @@ pub fn decode_wav_with_budget(
     }
 
     // ── 校验 fmt ───────────────────────────────────────────────────────
-    let fmt =
-        fmt_info.ok_or_else(|| AudioDecodeError::FmtMissing("no fmt chunk found in WAV".into()))?;
+    // 只给了文件开头时，fmt / data 可能还在后面：判断不了，不算坏文件。
+    let fmt = match fmt_info {
+        Some(fmt) => fmt,
+        None if partial => return Ok(None),
+        None => {
+            return Err(AudioDecodeError::FmtMissing(
+                "no fmt chunk found in WAV".into(),
+            ));
+        }
+    };
 
-    let (data_start, data_declared) = data_info.ok_or(AudioDecodeError::DataMissing)?;
+    let (data_start, data_declared) = match data_info {
+        Some(data_info) => data_info,
+        None if partial => return Ok(None),
+        None => return Err(AudioDecodeError::DataMissing),
+    };
 
     // data 实际可用字节
-    let data_available = data.len().saturating_sub(data_start);
+    let data_available = file_len.saturating_sub(data_start);
     if data_declared > data_available {
         // data 被截断 → 用实际可用
         // 但如果声明远超实际（恶意大值），拒绝
@@ -227,10 +313,6 @@ pub fn decode_wav_with_budget(
         ));
     }
 
-    // ── 解码 ───────────────────────────────────────────────────────────
-    let data_bytes = &data[data_start..data_start + data_size];
-    let samples = decode_samples(data_bytes, &fmt, num_frames)?;
-
     let duration_secs = if fmt.sample_rate > 0 && fmt.channels > 0 {
         num_frames as f64 / fmt.sample_rate as f64
     } else {
@@ -246,25 +328,13 @@ pub fn decode_wav_with_budget(
         channel_mask: fmt.channel_mask,
     };
 
-    Ok(DecodedWav {
-        samples,
+    Ok(Some(WavHead {
         format: source_format,
         num_frames,
         duration_secs,
-    })
-}
-
-// ── 内部结构 ─────────────────────────────────────────────────────────────
-
-struct FmtInfo {
-    channels: u16,
-    sample_rate: u32,
-    bits_per_sample: u16,
-    valid_bits: u16,
-    block_align: u16,
-    byte_rate: u32,
-    kind: SampleKind,
-    channel_mask: Option<u32>,
+        data_range: (data_start, data_size),
+        fmt,
+    }))
 }
 
 // ── fmt chunk 解析 ───────────────────────────────────────────────────────
@@ -1285,5 +1355,117 @@ mod tests {
         assert!(s.contains("PCM"));
         assert!(s.contains("valid 20"));
         assert!(s.contains("mask=0x3"));
+    }
+
+    // ── 只读文件开头的头部检查（0.31.5）─────────────────────────────────
+
+    #[test]
+    fn head_inspection_matches_the_full_decode() {
+        let cfg = FixtureConfig::default();
+        let wav = build_wav(&cfg);
+        let decoded = decode_wav(&wav).unwrap();
+        let head = inspect_wav_head(&wav, wav.len(), DEFAULT_SAMPLE_BUDGET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.num_frames, decoded.num_frames);
+        assert_eq!(head.duration_secs, decoded.duration_secs);
+        assert_eq!(head.format.sample_rate, decoded.format.sample_rate);
+    }
+
+    /// 只给文件开头一段、外加整个文件的长度：结论与读完整个文件一致——列菜单时
+    /// 的有界前检不必读完音频数据。
+    #[test]
+    fn head_inspection_needs_only_the_start_of_the_file() {
+        let cfg = FixtureConfig {
+            num_frames: 160_000,
+            ..Default::default()
+        };
+        let wav = build_wav(&cfg);
+        let head = inspect_wav_head(&wav[..64], wav.len(), DEFAULT_SAMPLE_BUDGET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.num_frames, 160_000);
+        assert_eq!(head.duration_secs, 10.0);
+        assert_eq!(head.data_range, (44, 320_000));
+    }
+
+    /// 文件比 data 块声明的略短：可用字节按实际文件长度算，不按开头这一段。
+    #[test]
+    fn head_inspection_claims_only_what_the_file_holds() {
+        let wav = build_wav(&FixtureConfig::default());
+        let file_len = wav.len() - 4;
+        let head = inspect_wav_head(&wav[..64], file_len, DEFAULT_SAMPLE_BUDGET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.data_range, (44, 196), "data 声明 200 字节，文件只剩 196");
+    }
+
+    /// 开头这一段还没走到 fmt / data：判断不了（`Ok(None)`），不算坏文件。
+    #[test]
+    fn head_inspection_is_inconclusive_before_fmt_or_data() {
+        let cfg = FixtureConfig::default();
+        // fmt / data 都在开头这一段之外。
+        let big_junk = junk_chunk(&vec![0xAA; 200]);
+        let wav = build_wav_with_extra_chunks(&cfg, &[big_junk], &[]);
+        assert!(
+            inspect_wav_head(&wav[..64], wav.len(), DEFAULT_SAMPLE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        // 开头一段恰好把 fmt 截断。
+        let plain = build_wav(&cfg);
+        assert!(
+            inspect_wav_head(&plain[..30], plain.len(), DEFAULT_SAMPLE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        // 走到了 fmt、还没到 data。
+        assert!(
+            inspect_wav_head(&plain[..40], plain.len(), DEFAULT_SAMPLE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        // 整个文件都给了仍然缺 fmt：这才是坏文件。
+        let mut no_fmt = plain.clone();
+        no_fmt[12..16].copy_from_slice(b"junk");
+        assert!(matches!(
+            inspect_wav_head(&no_fmt, no_fmt.len(), DEFAULT_SAMPLE_BUDGET).unwrap_err(),
+            AudioDecodeError::FmtMissing(_)
+        ));
+    }
+
+    /// 改了扩展名的非 WAV、解码器不认的采样格式、超样本预算：只看文件头就判定，
+    /// 不必等到点击后解码失败。
+    #[test]
+    fn head_inspection_rejects_what_the_decoder_rejects() {
+        let cfg = FixtureConfig::default();
+        let wav = build_wav(&cfg);
+        let prefix = &wav[..64];
+
+        let mut renamed = prefix.to_vec();
+        renamed[0..4].copy_from_slice(b"ID3\x03");
+        assert!(matches!(
+            inspect_wav_head(&renamed, wav.len(), DEFAULT_SAMPLE_BUDGET).unwrap_err(),
+            AudioDecodeError::BadRiffMagic(_)
+        ));
+
+        // μ-law（压缩格式）：转写链路不解。
+        let mut mulaw = prefix.to_vec();
+        mulaw[20..22].copy_from_slice(&0x0007u16.to_le_bytes());
+        assert!(matches!(
+            inspect_wav_head(&mulaw, wav.len(), DEFAULT_SAMPLE_BUDGET).unwrap_err(),
+            AudioDecodeError::UnsupportedCodec { .. }
+        ));
+
+        assert!(matches!(
+            inspect_wav_head(prefix, wav.len(), 10).unwrap_err(),
+            AudioDecodeError::BudgetExceeded(_, 10)
+        ));
+
+        // 文件不足 RIFF 头。
+        assert!(matches!(
+            inspect_wav_head(&wav[..8], 8, DEFAULT_SAMPLE_BUDGET).unwrap_err(),
+            AudioDecodeError::Truncated(_)
+        ));
     }
 }

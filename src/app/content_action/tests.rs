@@ -43,16 +43,26 @@ use serde_json::{Value, json};
 
 // ── 测试替身 ─────────────────────────────────────────────────────────────────
 
-/// 内存四库 + 可控的文件头结论、音频前检结论、面板图片与贴图窗口。
+/// 内存四库 + 可控的文件头结论、音频前检结论、文本前检结论、面板图片与贴图窗口。
 struct FakeStore {
     pools: DbPools,
     /// `Some` 强制文件头结论（不读磁盘）；`None` 走真实嗅探。
     sniff: Mutex<Option<HeaderSniff>>,
-    /// `Some` 强制音频前检结论；`None` 走真实的签发前检。
+    /// `Some` 强制音频前检结论；`None` 走真实的签发前检与 WAV 头检查。
     audio_probe: Mutex<Option<HeaderSniff>>,
+    /// `Some` 强制文本附件前检结论；`None` 走真实探测。
+    text_probe: Mutex<Option<HeaderSniff>>,
     panel_png: Mutex<Option<Vec<u8>>>,
     /// 贴图窗口当前的图片版本与字节；`None` = 窗口已关闭或已回收。
     pin: Mutex<Option<(u64, Vec<u8>)>>,
+}
+
+/// 真实文件 I/O 通道的串行锁：通道只有 2 个额度且不排队，并行用例互相挤占会让
+/// “读图 / 嗅探”随机报忙。走真实通道的路径经它排队，结论只取决于用例自身。
+static FILE_IO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn file_channel() -> tokio::sync::MutexGuard<'static, ()> {
+    FILE_IO.lock().await
 }
 
 impl FakeStore {
@@ -78,6 +88,7 @@ impl FakeStore {
             },
             sniff: Mutex::new(None),
             audio_probe: Mutex::new(None),
+            text_probe: Mutex::new(None),
             panel_png: Mutex::new(None),
             pin: Mutex::new(None),
         }
@@ -90,6 +101,11 @@ impl FakeStore {
 
     fn forcing_audio(self, probe: HeaderSniff) -> Self {
         *self.audio_probe.lock().unwrap() = Some(probe);
+        self
+    }
+
+    fn forcing_text(self, probe: HeaderSniff) -> Self {
+        *self.text_probe.lock().unwrap() = Some(probe);
         self
     }
 
@@ -165,7 +181,10 @@ impl super::resolve::ContentStore for FakeStore {
         let forced = *self.sniff.lock().unwrap();
         match forced {
             Some(sniff) => sniff,
-            None => super::resolve::sniff_path(path).await,
+            None => {
+                let _io = file_channel().await;
+                super::resolve::sniff_path(path).await
+            }
         }
     }
 
@@ -173,7 +192,21 @@ impl super::resolve::ContentStore for FakeStore {
         let forced = *self.audio_probe.lock().unwrap();
         match forced {
             Some(probe) => probe,
-            None => super::resolve::probe_audio_path(path, self.local_file_limit()).await,
+            None => {
+                let _io = file_channel().await;
+                super::resolve::probe_audio_path(path, self.local_file_limit()).await
+            }
+        }
+    }
+
+    async fn probe_text(&self, path: &str) -> HeaderSniff {
+        let forced = *self.text_probe.lock().unwrap();
+        match forced {
+            Some(probe) => probe,
+            None => {
+                let _io = file_channel().await;
+                super::resolve::probe_text_path(path).await
+            }
         }
     }
 
@@ -304,8 +337,23 @@ impl Capability for RecordingCapability {
     async fn invoke(
         &self,
         args: Value,
-        _ctx: &InvokeContext<'_>,
+        ctx: &InvokeContext<'_>,
     ) -> Result<CapabilityResult, CapabilityError> {
+        // 顶替 `open_chat` 时照真实能力的方式做：开窗前自己隐藏主窗（GUI starter
+        // 的惯例），再经端口打开对话窗，端口拒绝就如实失败。主窗让位只属于发起
+        // 会话、交接不上不留附件，都靠它验证。
+        if self.id == "open_chat" {
+            let surface = ctx.runtime.surface.ok_or_else(|| CapabilityError::Unsupported {
+                required: "GUI_SURFACE".into(),
+                actual: "NONE".into(),
+            })?;
+            surface.hide_main_window(self.id);
+            surface
+                .open_chat(&Default::default())
+                .map_err(|error| CapabilityError::Internal {
+                    detail: error.to_string(),
+                })?;
+        }
         // 图片 / 附件 / 音频动作只带引用；文本、路径动作带取料结果本身。
         if let Some(token) = args["image_ref"]
             .as_str()
@@ -415,10 +463,57 @@ fn plugin_text_result() -> CapabilityResult {
 struct WindowLog {
     hides: Mutex<Vec<String>>,
     shows: Mutex<u32>,
+    revision: Mutex<u64>,
 }
 
 struct RecordingSurface {
     log: Arc<WindowLog>,
+    /// 置位后对话窗打不开（`open_chat` 返回创建失败）。
+    fail_chat: std::sync::atomic::AtomicBool,
+}
+
+#[tokio::test]
+async fn an_old_handoff_cannot_hide_or_restore_a_new_main_window_session() {
+    use super::yield_surface::YieldSurface;
+
+    let log = Arc::new(WindowLog::default());
+    let surface = RecordingSurface { log: log.clone(), fail_chat: Default::default() };
+    let late = YieldSurface::new(&surface, Some((&surface, 0)));
+    // 用户在取料期间关闭并重新唤起主窗。
+    *log.revision.lock().unwrap() = 2;
+    late.yield_for_handoff("old").await;
+    assert!(log.hides.lock().unwrap().is_empty());
+
+    let current = YieldSurface::new(&surface, Some((&surface, 2)));
+    current.yield_for_handoff("current").await;
+    assert_eq!(*log.hides.lock().unwrap(), ["current"]);
+    // 这次让位确实成功，但失败回流前又发生了两次显隐切换。
+    *log.revision.lock().unwrap() = 5;
+    let failed: Result<(), CommandError> = Err(CommandError::new("test", "开窗失败", false));
+    current.settle(&failed).await;
+    assert_eq!(*log.shows.lock().unwrap(), 0);
+}
+
+#[async_trait::async_trait]
+impl super::yield_surface::MainWindowLifecycle for RecordingSurface {
+    async fn hide_if_current(&self, expected: u64, reason: &str) -> Result<Option<u64>, String> {
+        let mut revision = self.log.revision.lock().unwrap();
+        if *revision != expected {
+            return Ok(None);
+        }
+        self.hide_main_window(reason);
+        *revision += 1;
+        Ok(Some(*revision))
+    }
+
+    async fn restore_if_current(&self, expected: u64) -> Result<(), String> {
+        let mut revision = self.log.revision.lock().unwrap();
+        if *revision == expected {
+            self.show_main_window()?;
+            *revision += 1;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -433,6 +528,12 @@ impl SurfacePort for RecordingSurface {
         &self,
         _: &crate::domain::ai::attachment::OpenChatDraft,
     ) -> Result<(), SurfaceError> {
+        use std::sync::atomic::Ordering;
+        if self.fail_chat.load(Ordering::SeqCst) {
+            return Err(SurfaceError::CreateFailed {
+                detail: "对话窗口打不开".into(),
+            });
+        }
         Ok(())
     }
     fn open_clipboard_mode(&self) -> Result<(), SurfaceError> {
@@ -450,7 +551,10 @@ impl SurfacePort for RecordingSurface {
     fn start_content_editor(&self, _: OpenEditorRequest) -> Result<(), SurfaceError> {
         Ok(())
     }
-    async fn save_image_as_dialog(&self, _: &str) -> Result<Option<String>, SurfaceError> {
+    async fn save_image_as_dialog(
+        &self,
+        _: (&str, &str),
+    ) -> Result<Option<String>, SurfaceError> {
         Ok(None)
     }
     fn hide_main_window(&self, reason: &str) {
@@ -581,6 +685,7 @@ impl Harness {
             content: FakeStore::new().await,
             surface: RecordingSurface {
                 log: windows.clone(),
+                fail_chat: Default::default(),
             },
             windows,
             primer: RecordingPrimer {
@@ -598,6 +703,22 @@ impl Harness {
 
     fn refs(&self) -> usize {
         self.store.stats().memory_entries
+    }
+
+    /// 主窗隐藏请求的原因码，按先后。
+    fn hides(&self) -> Vec<String> {
+        self.windows.hides.lock().unwrap().clone()
+    }
+
+    /// 主窗被重新显示的次数。
+    fn shows(&self) -> u32 {
+        *self.windows.shows.lock().unwrap()
+    }
+
+    /// 置位后对话窗打不开：`open_chat` 端口返回创建失败。
+    fn fail_chat(&self, fail: bool) {
+        use std::sync::atomic::Ordering;
+        self.surface.fail_chat.store(fail, Ordering::SeqCst);
     }
 
     /// 本地文件腿的残留引用数（文本附件、音频）。
@@ -648,6 +769,8 @@ impl Harness {
         editor: Option<&dyn ContentEditorLauncher>,
         pin_host: Option<&dyn PinWindowHost>,
     ) -> Result<ContentActionOutcome, CommandError> {
+        // 执行期间会走真实文件通道（读图、签发本地文件引用）：与其他用例排队。
+        let _io = file_channel().await;
         let env = FakeDomainEnv::in_memory(Some(self.store.clone())).await;
         let evaluator = Evaluator {
             registry: &self.registry,
@@ -655,10 +778,12 @@ impl Harness {
             plugins: &[],
             plugin_settings: None,
         };
+        let revision = *self.windows.revision.lock().unwrap();
         Executor {
             evaluator,
             env: &env,
             surface: Some(&self.surface),
+            main_window: Some((&self.surface, revision)),
             editor,
             stt: Some(&self.primer),
             pin_host,
@@ -1144,6 +1269,64 @@ async fn ask_ai_ref_survives_for_the_chat_window() {
     assert!(harness.store.list_by_owner("content_action").is_empty());
 }
 
+/// 草稿交接不上（对话窗打不开）：附件引用随这次失败的执行撤销，不在资源库里留
+/// 到 TTL——图片、文本文件与音频附件一样。守卫只在交接成功后才解除。
+#[tokio::test]
+async fn ask_ai_refs_are_revoked_when_the_chat_window_cannot_open() {
+    let harness = Harness::new(vec![("open_chat", ResourceUse::VisionImage, done)]).await;
+    harness.fail_chat(true);
+
+    *harness.content.panel_png.lock().unwrap() = Some(png_bytes(2, 2));
+    let image = resolve(
+        &harness.content,
+        &ContentSource::PanelImage { id: 7, version: 3 },
+    )
+    .await
+    .unwrap();
+    let error = harness
+        .run("image.ask_ai", &image, &AI_ON, None)
+        .await
+        .err()
+        .expect("对话窗打不开应报错");
+    assert_eq!(error.code, "internal_error");
+    assert_eq!(harness.refs(), 0, "图片附件引用随失败的执行撤销");
+    assert!(harness.store.list_by_owner("chat_prefill").is_empty());
+
+    let dir = TempDir::new("ask-ai-revoked");
+    let notes = dir.write("notes.md", "# 标题\n正文".as_bytes());
+    harness.content.save_files("f1", &[&notes]).await;
+    let file = resolve_entry(&harness.content, ClipboardEntryKind::File, "f1")
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .run("file.ask_ai", &file, &AI_ON, None)
+            .await
+            .err()
+            .expect("对话窗打不开应报错")
+            .code,
+        "internal_error"
+    );
+    assert_eq!(harness.local_refs(), 0, "文本附件引用随失败的执行撤销");
+
+    let wav = dir.write("note.wav", &wav_bytes());
+    harness.content.save_files("f2", &[&wav]).await;
+    let audio = resolve_entry(&harness.content, ClipboardEntryKind::File, "f2")
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .run("audio.ask_ai", &audio, &STT_ON, None)
+            .await
+            .err()
+            .expect("对话窗打不开应报错")
+            .code,
+        "internal_error"
+    );
+    assert_eq!(harness.local_refs(), 0, "音频附件引用随失败的执行撤销");
+    assert!(harness.store.list_by_owner("chat_prefill").is_empty());
+}
+
 /// 图片文件继承图片动作：执行时才读文件并转成 PNG 引用，展示名用文件名。
 #[tokio::test]
 async fn image_files_inherit_image_actions_and_read_on_demand() {
@@ -1337,7 +1520,8 @@ async fn file_ask_ai_keeps_a_text_attachment_for_the_chat_window() {
         "文本附件是本地文件引用"
     );
 
-    // 不是文本内容（含 NUL）按附件预检拒绝，不打开对话窗。
+    // 不是文本内容（含 NUL）：列菜单时的前检就判为不可附加，条目只出通用文件
+    // 动作；硬要点“问 AI”被种类闸拦下，不再等到签发时才失败。
     let binary = dir.write("data.md", b"\x00\x01binary");
     let resolved = resolve(
         &harness.content,
@@ -1347,17 +1531,78 @@ async fn file_ask_ai_keeps_a_text_attachment_for_the_chat_window() {
     )
     .await
     .unwrap();
+    assert_eq!(resolved.kind(), ContentKind::File(FileType::Other));
     let error = harness
         .run("file.ask_ai", &resolved, &AI_ON, None)
         .await
         .err()
         .expect("二进制内容不能按文本附加");
-    assert_eq!(error.code, "invalid_state");
-    assert!(error.message.contains("二进制"), "{}", error.message);
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "kind_mismatch");
     assert_eq!(harness.calls().len(), 1);
 }
 
-/// `text.edit`：带条目出处打开编辑器，先隐藏主窗再启动。
+/// 文本附件前检（0.31.5）：只凭扩展名出“问 AI”会让点击注定失败——超限、含 NUL、
+/// 非 UTF-8 的文件在列菜单时就判为不可附加，只出通用文件动作。判定与聊天附件
+/// 签发是同一个函数（`check_text_attachment`），正常文本照常。
+#[tokio::test]
+async fn text_files_resolve_by_the_attachment_precheck() {
+    let dir = TempDir::new("text-precheck");
+    let notes = dir.write("notes.md", "# 标题\n正文".as_bytes());
+    let binary = dir.write("data.csv", b"id,name\n1,\x00\x01");
+    // “你好”的 GBK 编码：不是 UTF-8。
+    let gbk = dir.write("gbk.txt", &[0xC4, 0xE3, 0xBA, 0xC3]);
+    let oversized = dir.write("big.log", &vec![b'a'; 256 * 1024 + 1]);
+    let at_limit = dir.write("edge.log", &vec![b'a'; 256 * 1024]);
+    let empty = dir.write("empty.ini", b"");
+    let gone = dir.write("gone.txt", b"x");
+    std::fs::remove_file(&gone).unwrap();
+    let store = FakeStore::new().await;
+    for (id, path) in [
+        ("notes", &notes),
+        ("binary", &binary),
+        ("gbk", &gbk),
+        ("big", &oversized),
+        ("edge", &at_limit),
+        ("empty", &empty),
+        ("gone", &gone),
+    ] {
+        store.save_files(id, &[path]).await;
+    }
+
+    for id in ["binary", "gbk", "big", "gone"] {
+        let resolved = resolve_entry(&store, ClipboardEntryKind::File, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.kind(),
+            ContentKind::File(FileType::Other),
+            "{id}: 不可附加的文件不出“问 AI”"
+        );
+    }
+    for id in ["notes", "edge", "empty"] {
+        let resolved = resolve_entry(&store, ClipboardEntryKind::File, id)
+            .await
+            .unwrap();
+        assert_eq!(resolved.kind(), ContentKind::File(FileType::Text), "{id}");
+    }
+
+    // 前检结论到种类的映射：瞬时忙 / 超时回退扩展名，真实性留给签发时重检。
+    for (probe, expected) in [
+        (HeaderSniff::Text, FileType::Text),
+        (HeaderSniff::NotReadable, FileType::Other),
+        (HeaderSniff::Unknown, FileType::Text),
+    ] {
+        let forcing = FakeStore::new().await.forcing_text(probe);
+        forcing.save_files("f1", &[r"C:\notes\a.md"]).await;
+        let resolved = resolve_entry(&forcing, ClipboardEntryKind::File, "f1")
+            .await
+            .unwrap();
+        assert_eq!(resolved.kind(), ContentKind::File(expected), "{probe:?}");
+    }
+}
+
+/// `text.edit`：带条目出处打开编辑器；主窗让位由执行器统一负责，原因码是动作 id。
 #[tokio::test]
 async fn edit_opens_the_editor_with_the_entry_source() {
     let harness = Harness::new(vec![]).await;
@@ -1388,11 +1633,8 @@ async fn edit_opens_the_editor_with_the_entry_source() {
             item_ref: Some("t1".into())
         }
     );
-    assert_eq!(
-        *harness.windows.hides.lock().unwrap(),
-        vec!["start_content_editor".to_string()]
-    );
-    assert_eq!(*harness.windows.shows.lock().unwrap(), 0);
+    assert_eq!(harness.hides(), vec!["text.edit".to_string()]);
+    assert_eq!(harness.shows(), 0);
     assert_eq!(harness.refs(), 0);
 }
 
@@ -1420,7 +1662,7 @@ async fn edit_failure_restores_the_main_window_and_keeps_the_error_code() {
         .err()
         .expect("启动失败应报错");
     assert_eq!(error.code, "editor_busy");
-    assert_eq!(*harness.windows.shows.lock().unwrap(), 1, "失败后恢复主窗");
+    assert_eq!(harness.shows(), 1, "失败后恢复主窗");
 }
 
 /// 没有编辑器服务的运行时：按目标不可用处理，不动主窗。
@@ -1443,7 +1685,102 @@ async fn edit_without_an_editor_service_is_unavailable() {
         .expect("无编辑器服务应报错");
     assert_eq!(error.code, "action_unavailable");
     assert_eq!(error.detail.unwrap()["reason"], "capability_unavailable");
-    assert!(harness.windows.hides.lock().unwrap().is_empty());
+    assert!(harness.hides().is_empty());
+}
+
+/// 主窗让位只有一处控制（0.31.5）：从主窗发起的让位动作由执行器先隐藏主窗，能力
+/// 自带的隐藏不重复执行；对话窗打不开时恢复主窗，错误留在主窗提示。
+#[tokio::test]
+async fn handoff_from_the_main_window_hides_once_and_restores_on_failure() {
+    let harness = Harness::new(vec![
+        ("open_chat", ResourceUse::AttachmentText, done),
+        ("write_clipboard", ResourceUse::DecodeImage, done),
+    ])
+    .await;
+    harness.content.save_text("t1", "hello").await;
+    let text = resolve_entry(&harness.content, ClipboardEntryKind::Text, "t1")
+        .await
+        .unwrap();
+
+    harness
+        .run("text.ask_ai", &text, &AI_ON, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.hides(),
+        vec!["text.ask_ai".to_string()],
+        "执行器让位在前，能力自己的 open_chat 隐藏不重复"
+    );
+    assert_eq!(harness.shows(), 0, "交接成功不恢复");
+
+    // 非让位结果的动作不动主窗。
+    harness
+        .run("text.copy", &text, &PreconditionSnapshot::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(harness.hides().len(), 2, "“复制”同样让位");
+    let error = harness
+        .run("text.open_url", &text, &PreconditionSnapshot::default(), None)
+        .await
+        .err()
+        .expect("普通文本不是链接");
+    assert_eq!(error.detail.unwrap()["reason"], "kind_mismatch");
+    assert_eq!(harness.hides().len(), 2, "复核不过不让位");
+
+    // 对话窗打不开：恢复主窗，错误留给调用面。
+    harness.fail_chat(true);
+    let error = harness
+        .run("text.ask_ai", &text, &AI_ON, None)
+        .await
+        .err()
+        .expect("对话窗打不开应报错");
+    assert_eq!(error.code, "internal_error");
+    assert_eq!(harness.hides().len(), 3);
+    assert_eq!(harness.shows(), 1, "失败后恢复主窗");
+}
+
+/// 从快捷面板、贴图窗口发起：主窗不是发起方，能力自带的隐藏请求一律不动主窗；
+/// 开窗失败时主窗本来就没隐藏，也不多余地显示它。
+#[tokio::test]
+async fn handoff_from_other_surfaces_leaves_the_main_window_alone() {
+    let harness = Harness::new(vec![("open_chat", ResourceUse::AttachmentText, done)]).await;
+    harness.content.save_text("t1", "hello").await;
+    let text = resolve_entry(&harness.content, ClipboardEntryKind::Text, "t1")
+        .await
+        .unwrap();
+
+    harness
+        .run_on(
+            "text.ask_ai",
+            &text,
+            ContentSurface::QuickPanel,
+            &AI_ON,
+            None,
+            Some(&harness.pins),
+        )
+        .await
+        .unwrap();
+    assert!(
+        harness.hides().is_empty(),
+        "快捷面板发起，能力自己请求隐藏主窗也不该生效"
+    );
+
+    harness.fail_chat(true);
+    let error = harness
+        .run_on(
+            "text.ask_ai",
+            &text,
+            ContentSurface::QuickPanel,
+            &AI_ON,
+            None,
+            Some(&harness.pins),
+        )
+        .await
+        .err()
+        .expect("对话窗打不开应报错");
+    assert_eq!(error.code, "internal_error");
+    assert!(harness.hides().is_empty());
+    assert_eq!(harness.shows(), 0, "没隐藏过主窗，失败时无从恢复");
 }
 
 /// 执行前复核：目标被用户禁用 → 结构化不可用错误，不调能力、不留引用。
@@ -1671,6 +2008,75 @@ async fn unsupported_audio_extensions_list_no_audio_actions() {
     }
     // 运行时只注册了转写能力：MP3 / FLAC 条目什么都不出，WAV 条目出转写。
     assert_eq!(listed, [vec![], vec![], vec!["audio.transcribe"]]);
+}
+
+/// WAV 头前检（0.31.5）：只认扩展名不够——改了扩展名的非 WAV、转写解码器不认的
+/// 采样格式（μ-law 压缩）都不按音频判定，菜单不出注定失败的转写；头部校验与
+/// 执行时的完整解码是同一份规则。
+#[tokio::test]
+async fn audio_precheck_reads_the_wav_head_with_the_decoder_rules() {
+    let dir = TempDir::new("audio-head");
+    let renamed = dir.write("renamed.wav", b"ID3\x03\x00\x00\x00\x00\x00\x00rest-of-mp3");
+    // 合法 WAV 的 format tag（偏移 20）改成 μ-law（0x0007）。
+    let mut mulaw = wav_bytes();
+    mulaw[20..22].copy_from_slice(&0x0007u16.to_le_bytes());
+    let compressed = dir.write("mulaw.wav", &mulaw);
+    let note = dir.write("note.wav", &wav_bytes());
+    let store = FakeStore::new().await;
+    store.save_files("renamed", &[&renamed]).await;
+    store.save_files("mulaw", &[&compressed]).await;
+    store.save_files("note", &[&note]).await;
+
+    for id in ["renamed", "mulaw"] {
+        let resolved = resolve_entry(&store, ClipboardEntryKind::File, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.kind(),
+            ContentKind::File(FileType::Other),
+            "{id}: 不是转写链路能解的 WAV"
+        );
+    }
+    let ok = resolve_entry(&store, ClipboardEntryKind::File, "note")
+        .await
+        .unwrap();
+    assert_eq!(ok.kind(), ContentKind::File(FileType::Audio));
+}
+
+/// 头部合法但时长或样本数超预算：前检同样判定不可转写，与解码后的校验同一个
+/// 判定；文件头里还没走到 fmt / data 时不下结论。
+#[test]
+fn wav_head_precheck_shares_the_decode_budgets() {
+    use crate::app::audio_transcription_service::{TranscriptionConfig, wav_head_transcribable};
+    let config = TranscriptionConfig {
+        sample_budget: 50_000_000,
+        max_duration_secs: 0.5,
+    };
+    let short = wav_bytes();
+    assert_eq!(
+        wav_head_transcribable(&short, short.len(), &config),
+        Some(true)
+    );
+    let long = crate::domain::stt::wav::pcm_to_wav(&vec![0.0f32; 16000], 16000, 1);
+    assert_eq!(
+        wav_head_transcribable(&long, long.len(), &config),
+        Some(false),
+        "1 秒超过 0.5 秒的时长预算"
+    );
+    let tight = TranscriptionConfig {
+        sample_budget: 100,
+        ..config
+    };
+    assert_eq!(
+        wav_head_transcribable(&short, short.len(), &tight),
+        Some(false),
+        "样本数超过预算"
+    );
+    assert_eq!(
+        wav_head_transcribable(&short[..30], short.len(), &config),
+        None,
+        "开头一段把 fmt 截断：判断不了"
+    );
 }
 
 /// `transcribe_audio` 的返回形态：单项 Items，正文在 `data.text`。
@@ -2315,7 +2721,7 @@ fn plugin_tool(
 #[derive(Default)]
 struct FakePluginSettings {
     disabled: Mutex<Vec<String>>,
-    settings: Mutex<Vec<(String, String, String)>>,
+    settings: Mutex<Vec<(String, String, Value)>>,
 }
 
 impl FakePluginSettings {
@@ -2324,19 +2730,29 @@ impl FakePluginSettings {
     }
 
     fn set(&self, plugin_id: &str, key: &str, value: &str) {
+        self.set_value(plugin_id, key, Value::String(value.to_string()));
+    }
+
+    fn set_value(&self, plugin_id: &str, key: &str, value: Value) {
         self.settings
             .lock()
             .unwrap()
-            .push((plugin_id.to_string(), key.to_string(), value.to_string()));
+            .push((plugin_id.to_string(), key.to_string(), value));
     }
 }
 
 impl PluginSettingResolver for FakePluginSettings {
     fn get_string(&self, plugin_id: &str, key: &str) -> Option<String> {
+        self.get_value(plugin_id, key).and_then(|value| value.as_str().map(str::to_string))
+    }
+
+    fn get_value(&self, plugin_id: &str, key: &str) -> Option<Value> {
+        // 同一项设置多次赋值以最后一次为准。
         self.settings
             .lock()
             .unwrap()
             .iter()
+            .rev()
             .find(|(plugin, setting, _)| plugin == plugin_id && setting == key)
             .map(|(_, _, value)| value.clone())
     }
@@ -2456,6 +2872,15 @@ impl PluginHarness {
         tools: &[(&'static str, fn() -> CapabilityResult)],
         calls: &Arc<Mutex<Vec<(String, Value)>>>,
     ) -> Self {
+        Self::from_manifest(plugin_manifest(content_actions), tools, calls).await
+    }
+
+    /// 整份 manifest 交由用例给——要改 tool 的参数与设置绑定时用。
+    async fn from_manifest(
+        manifest: PluginManifest,
+        tools: &[(&'static str, fn() -> CapabilityResult)],
+        calls: &Arc<Mutex<Vec<(String, Value)>>>,
+    ) -> Self {
         let entries = tools
             .iter()
             .map(|(tool, result)| {
@@ -2471,7 +2896,7 @@ impl PluginHarness {
             .collect();
         Self {
             base: Harness::with_capabilities(entries).await,
-            plugins: actions_from_manifest(&plugin_manifest(content_actions)),
+            plugins: actions_from_manifest(&manifest),
             settings: Arc::new(FakePluginSettings::default()),
             confirmer: RecordingConfirmer {
                 prompts: Mutex::new(Vec::new()),
@@ -2502,14 +2927,16 @@ impl PluginHarness {
             evaluator: self.evaluator(),
             env: &env,
             surface: Some(&self.base.surface),
+            main_window: None,
             editor: None,
             stt: Some(&self.base.primer),
             pin_host: None,
             confirmer,
         };
+        let action = find_plugin_action(&self.plugins, id).unwrap();
         executor
             .run_plugin(
-                find_plugin_action(&self.plugins, id).unwrap(),
+                (action, self.base.registry.get(&action.capability_id)),
                 resolved,
                 ContentSurface::Main,
                 snapshot,
@@ -2860,6 +3287,181 @@ async fn late_confirmation_rechecks_the_plugin_before_invoking() {
     assert!(calls.lock().unwrap().is_empty(), "复核不过就不调用能力");
 }
 
+/// 确认期间换实现的桩：对话框开着的时候插件的能力被撤销又以同 id 重新发布
+/// （禁用后重新启用），同意前换上新实例再放行——与插件发布器的次序一致。
+struct ReplacingConfirmer {
+    registry: Arc<CapabilityRegistry>,
+    owner: &'static str,
+    replacement: Arc<dyn Capability>,
+}
+
+#[async_trait::async_trait]
+impl ActionConfirmer for ReplacingConfirmer {
+    async fn confirm(&self, _prompt: ConfirmPrompt) -> bool {
+        self.registry.revoke_owner(self.owner);
+        self.registry
+            .register_owned(self.owner, self.replacement.clone())
+            .unwrap();
+        true
+    }
+}
+
+/// 替代实例的结果：与原桩的 summary 不同，分辨最终执行的是谁。
+fn replaced_result() -> CapabilityResult {
+    CapabilityResult::Done {
+        summary: "新实现的结果".into(),
+    }
+}
+
+/// 确认与执行绑定同一个能力实例（0.31.5）：对话框开着的时候插件被禁用又启用，
+/// 同 id 注册的是新实现——用户同意的不是它。不拿旧确认调用新实现，按“插件不可
+/// 用”要求重新发起；重新发起的那一次经同一道确认，执行新实现。
+#[tokio::test]
+async fn confirmation_binds_the_capability_instance_it_asked_about() {
+    const OWNER: &str = "plugin:acme.tools";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let manifest = plugin_manifest(json!([decl("publish", "selection_non_empty", "publish")]));
+    let harness = PluginHarness::from_manifest(manifest, &[], &calls).await;
+    let registry = harness.base.registry.clone();
+    registry
+        .register_owned(
+            OWNER,
+            plugin_tool("acme_tools_publish", plugin_policy(true, false), done, &calls),
+        )
+        .unwrap();
+    let text = plugin_text("hello");
+    let snapshot = PreconditionSnapshot::default();
+    let confirmer = ReplacingConfirmer {
+        registry: registry.clone(),
+        owner: OWNER,
+        replacement: plugin_tool(
+            "acme_tools_publish",
+            plugin_policy(true, false),
+            replaced_result,
+            &calls,
+        ),
+    };
+
+    let error = harness
+        .run(
+            "plugin.acme.tools.publish",
+            &text,
+            &snapshot,
+            Some(&confirmer),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "plugin_unavailable");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "旧实例与顶替它的新实例都不被这次确认调用"
+    );
+
+    let approving = RecordingConfirmer {
+        prompts: Mutex::new(Vec::new()),
+        approved: true,
+    };
+    assert_eq!(
+        harness
+            .run(
+                "plugin.acme.tools.publish",
+                &text,
+                &snapshot,
+                Some(&approving),
+            )
+            .await
+            .unwrap(),
+        ContentActionOutcome::Done {
+            message: "新实现的结果".into()
+        },
+        "重新发起：新实现经自己的那道确认后执行"
+    );
+}
+
+/// 设置绑定的参数随调用交给插件（0.31.5）：目录校验允许用设置补齐必填参数，
+/// 调用就得真的带上。必填参数没有可用设置的条目不出菜单，执行按结构化原因拒绝。
+#[tokio::test]
+async fn setting_bound_parameters_carry_their_setting_value_to_the_plugin() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut manifest =
+        plugin_manifest(json!([decl("shout", "selection_non_empty", "summarize")]));
+    let tool = &mut manifest.tools[0];
+    tool.parameters["properties"] = json!({
+        "text": {"type": "string"},
+        "channel": {"type": "string"},
+        "tone": {"type": "integer"},
+    });
+    tool.parameters["required"] = json!(["text", "channel"]);
+    tool.setting_bindings = Some(
+        [
+            ("channel", "sync_channel"),
+            ("tone", "formality"),
+            ("text", "default_text"),
+        ]
+        .into_iter()
+        .map(|(param, setting)| (param.to_string(), setting.to_string()))
+        .collect(),
+    );
+    let harness = PluginHarness::from_manifest(
+        manifest,
+        &[("summarize", plugin_text_result)],
+        &calls,
+    )
+    .await;
+    let text = plugin_text("hello");
+    let snapshot = PreconditionSnapshot::default();
+
+    // 必填参数绑定的设置没有值（含空串 / null）：条目不出菜单，执行同样拦下。
+    assert_eq!(harness.listed(&text, &snapshot, "zh"), ["text.edit"]);
+    let error = harness
+        .run("plugin.acme.tools.shout", &text, &snapshot, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "plugin_setting_missing");
+    for empty in [json!(""), Value::Null] {
+        harness
+            .settings
+            .set_value("acme.tools", "sync_channel", empty);
+        assert_eq!(harness.listed(&text, &snapshot, "zh"), ["text.edit"]);
+    }
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 配置之后：条目出菜单，调用带上设置值；未配置的可选参数不发送。
+    harness.settings.set("acme.tools", "sync_channel", "#general");
+    assert_eq!(
+        harness.listed(&text, &snapshot, "zh"),
+        ["text.edit", "plugin.acme.tools.shout"]
+    );
+    harness
+        .run("plugin.acme.tools.shout", &text, &snapshot, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(
+            "acme_tools_summarize".to_string(),
+            json!({"text": "hello", "channel": "#general"})
+        )],
+        "必填参数由设置补齐；可选参数没配置就不发"
+    );
+
+    // 可选参数绑定的非字符串设置原样带上，正文不被同名设置覆盖。
+    harness.settings.set("acme.tools", "default_text", "ignored");
+    harness
+        .settings
+        .set_value("acme.tools", "formality", json!(2));
+    harness
+        .run("plugin.acme.tools.shout", &text, &snapshot, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().unwrap()[1].1,
+        json!({"text": "hello", "channel": "#general", "tone": 2})
+    );
+}
+
 /// `text_is_non_target_lang` 的目标语言与 Context 触发规则同一解析：先看插件
 /// 设置，`auto` / 缺省回退应用语言；已是目标语言的文本不出这条，执行同样拦下。
 #[tokio::test]
@@ -2927,6 +3529,33 @@ async fn plugin_actions_come_from_every_loaded_plugin() {
         ["plugin.acme.tools.summarize"]
     );
     assert!(super::plugin_actions(None).is_empty());
+}
+
+#[tokio::test]
+async fn plugin_invocation_rejects_a_new_adapter_while_the_old_manifest_is_current() {
+    use crate::domain::plugin::PluginCapabilityAdapter;
+
+    let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await.unwrap();
+    let handle = |version: &str| {
+        let mut manifest = plugin_manifest(json!([
+            decl("summarize", "selection_non_empty", "summarize"),
+        ]));
+        manifest.version = version.into();
+        Arc::new(PluginHandle::new(Arc::new(manifest), PathBuf::new(), None))
+    };
+    let old = handle("1.0.0");
+    let new = handle("2.0.0");
+    let engine = PluginEngine::new(vec![old], pool, None);
+    let registry = CapabilityRegistry::default();
+    let tool = new.manifest().tools.iter().find(|tool| tool.name == "summarize").unwrap();
+    registry.register(Arc::new(PluginCapabilityAdapter::new(new.clone(), tool))).unwrap();
+
+    let id = "plugin.acme.tools.summarize";
+    let (_, mismatched) = super::plugin_invocation(&engine, &registry, id).unwrap();
+    assert!(mismatched.is_none());
+    engine.replace_plugins(vec![new]);
+    let (_, matched) = super::plugin_invocation(&engine, &registry, id).unwrap();
+    assert!(matched.is_some());
 }
 
 /// 功能目录投影（0.31.3）：插件贡献的内容动作与内置条目一样，按目标能力挂到

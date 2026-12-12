@@ -5,16 +5,18 @@
 //! 分工（phase 0.31 §3.3）：目录（domain，纯数据）说明“做什么、绑什么参数”，
 //! 本层只把句柄解析成能力输入——按动作签发只授予所需 `ResourceUse` 的
 //! ResourceStore 引用，内容字节不进 IPC 载荷；Capability 目标经
-//! `CapabilityRegistry::invoke` 执行（来源恒为 `LocalSurface`，origin / runtime
-//! 门禁照常），Interaction 启动型经编辑器领域服务或贴图窗口宿主启动。surface 由
-//! 调用窗口标签派生，不接受前端传参。
+//! `CapabilityRegistry::invoke_instance` 执行（来源恒为 `LocalSurface`，origin / runtime
+//! 门禁照常；复核、确认与执行绑定同一个能力实例），Interaction 启动型经编辑器领域
+//! 服务或贴图窗口宿主启动。surface 由调用窗口标签派生，不接受前端传参。
 //!
 //! 引用生命周期：每次执行现签、用完即撤（RAII 守卫覆盖成功 / 失败 / 取消）。
-//! 唯一例外是“问 AI”的附件引用——它要活到对话窗采纳，签给临时 owner
-//! `chat_prefill` 并带 TTL，由 `adopt_chat_attachments` 转移归属。
+//! 唯一例外是“问 AI”的附件引用——草稿成功交给对话窗之后守卫才解除，它要活到
+//! 对话窗采纳：签给临时 owner `chat_prefill` 并带 TTL，由 `adopt_chat_attachments`
+//! 转移归属；`open_chat` 开窗失败时引用随本次执行撤销。
 
 mod execute;
 mod resolve;
+mod yield_surface;
 
 #[cfg(test)]
 mod tests;
@@ -30,9 +32,10 @@ use resolve::ResolveError;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::app::command_error::CommandError;
+use crate::app::dialogs::ui_language;
 use crate::app::domain_env::TauriDomainEnv;
 use crate::app::editor::EditorSessionService;
-use crate::domain::capability::CapabilityRegistry;
+use crate::domain::capability::{Capability, CapabilityRegistry};
 use crate::domain::chord::ChordRegistry;
 use crate::domain::event::CapabilityEnv;
 use crate::domain::plugin::{PluginEngine, PluginSettingResolver};
@@ -128,15 +131,6 @@ async fn precondition_snapshot(app: &AppHandle) -> PreconditionSnapshot {
     }
 }
 
-async fn ui_language(app: &AppHandle) -> String {
-    let pool = &app.state::<DbPools>().config;
-    crate::domain::config::store::ConfigStore::get::<
-        crate::domain::config::shards::AppearanceConfig,
-    >(pool)
-    .await
-    .language
-}
-
 fn chord_registry(app: &AppHandle) -> Arc<ChordRegistry> {
     app.try_state::<Arc<ChordRegistry>>()
         .map(|registry| registry.inner().clone())
@@ -155,6 +149,22 @@ fn plugin_actions(engine: Option<&Arc<PluginEngine>>) -> Vec<PluginContentAction
         .flat_map(|engine| engine.all_plugins())
         .flat_map(|plugin| actions_from_manifest(plugin.manifest()))
         .collect()
+}
+
+/// 在同一插件句柄上解析声明与 adapter。发布新集合时，Registry 和插件快照可能
+/// 短暂交错，只有 adapter 确实来自声明所属句柄才交给执行器。
+fn plugin_invocation(
+    engine: &PluginEngine,
+    registry: &CapabilityRegistry,
+    action_id: &str,
+) -> Option<(PluginContentAction, Option<Arc<dyn Capability>>)> {
+    engine.all_plugins().into_iter().find_map(|plugin| {
+        let action = actions_from_manifest(plugin.manifest())
+            .into_iter().find(|action| action.id == action_id)?;
+        let capability = registry.get(&action.capability_id)
+            .filter(|capability| capability.belongs_to_plugin(&plugin));
+        Some((action, capability))
+    })
 }
 
 /// 列出内容句柄在调用窗口上可用的动作（phase 0.31 §3.5）。
@@ -206,19 +216,25 @@ pub async fn run_content_action(
 ) -> Result<ContentActionOutcome, CommandError> {
     let surface = calling_surface(&window)?;
     let app = window.app_handle();
+    let main_window = (surface == ContentSurface::Main).then(|| {
+        (app as &dyn yield_surface::MainWindowLifecycle, crate::infra::platform::window::main_window_revision())
+    });
     let env = app.state::<Arc<TauriDomainEnv>>().inner().clone();
     // 先在内置目录与已加载插件的条目里认这个 id，再读存储：认不出的不解析内容。
     let builtin = find_action(&action_id);
     let engine = env.plugin_engine();
-    let plugins = plugin_actions(engine);
-    let plugin = find_plugin_action(&plugins, &action_id);
-    if builtin.is_none() && plugin.is_none() {
-        return Err(CommandError::with_detail(
+    let unknown = || {
+        CommandError::with_detail(
             "not_found",
             format!("未知内容动作: {action_id}"),
             false,
             serde_json::json!({ "action": action_id }),
-        ));
+        )
+    };
+    if builtin.is_none()
+        && find_plugin_action(&plugin_actions(engine), &action_id).is_none()
+    {
+        return Err(unknown());
     }
     let store = AppStore(app);
     let resolved = resolve(&store, &source)
@@ -226,16 +242,22 @@ pub async fn run_content_action(
         .map_err(ResolveError::into_command_error)?;
     let registry = app.state::<Arc<CapabilityRegistry>>().inner().clone();
     let chords = chord_registry(app);
+    let (snapshot, language) = tokio::join!(precondition_snapshot(app), ui_language(app));
+    let plugin = if builtin.is_none() {
+        engine.and_then(|engine| plugin_invocation(engine, &registry, &action_id))
+    } else {
+        None
+    };
     let executor = Executor {
         evaluator: Evaluator {
             registry: registry.as_ref(),
             chords: chords.as_ref(),
-            plugins: &plugins,
-            plugin_settings: engine
-                .map(|engine| engine.as_ref() as &dyn PluginSettingResolver),
+            plugins: &[],
+            plugin_settings: engine.map(|engine| engine.as_ref() as &dyn PluginSettingResolver),
         },
         env: env.as_ref(),
         surface: Some(env.as_ref()),
+        main_window,
         editor: app
             .try_state::<Arc<EditorSessionService>>()
             .map(|service| service.inner().as_ref() as &dyn ContentEditorLauncher),
@@ -246,26 +268,23 @@ pub async fn run_content_action(
         // 危险 / 敏感的插件动作在发起窗口上弹原生确认框。
         confirmer: Some(app as &dyn ActionConfirmer),
     };
-    let (snapshot, language) = tokio::join!(precondition_snapshot(app), ui_language(app));
     // 窗口标签只在本次执行的作用域内可见（另存为与确认对话框取父窗口用）。
     CALLER_WINDOW
-        .scope(
-            window.label().to_string(),
-            async {
-                match (builtin, plugin) {
-                    (Some(action), _) => {
-                        executor
-                            .run(action, &resolved, surface, &snapshot, &language, &store)
-                            .await
-                    }
-                    (None, Some(action)) => {
-                        executor
-                            .run_plugin(action, &resolved, surface, &snapshot, &language)
-                            .await
-                    }
-                    (None, None) => unreachable!("两个目录都认不出的 id 已在前面拒绝"),
+        .scope(window.label().to_string(), async {
+            match (builtin, plugin) {
+                (Some(action), _) => {
+                    executor
+                        .run(action, &resolved, surface, &snapshot, &language, &store)
+                        .await
                 }
-            },
-        )
+                (None, Some((action, capability))) => {
+                    executor
+                        .run_plugin((&action, capability), &resolved, surface, &snapshot, &language)
+                        .await
+                }
+                // 解析内容期间插件被卸载：条目随之消失，按未知动作处理。
+                (None, None) => Err(unknown()),
+            }
+        })
         .await
 }

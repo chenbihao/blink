@@ -89,6 +89,10 @@ impl PluginCapabilityAdapter {
 
 #[async_trait::async_trait]
 impl Capability for PluginCapabilityAdapter {
+    fn belongs_to_plugin(&self, plugin: &super::PluginHandle) -> bool {
+        std::ptr::eq(self.plugin.as_ref(), plugin)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

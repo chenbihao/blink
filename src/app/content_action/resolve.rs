@@ -6,15 +6,21 @@
 //! 有界 I/O 通道与 magic 白名单，不另开裸读文件的口子。列菜单只取判定种类所需
 //! 的轻量内容（条目原文、路径、文件头、贴图版本）；图片字节在执行具体动作时才
 //! 读取，签成只授予该动作所需 `ResourceUse` 的 ResourceStore 引用，能力返回即
-//! 撤销（问 AI 的附件除外，见 [`prepare`]）。
+//! 撤销——留给对话窗的附件（问 AI）要等草稿交接成功才解除守卫（见 [`prepare`]）。
 //!
 //! 音频只来自文件，引用是本地文件腿：列菜单时按引用签发的同一份校验前检
-//! （文件已删、超过上限就不出转写），执行时才签发——转写用一次性授权，发送到
-//! AI 聊天用留给对话窗的音频附件。
+//! （文件已删、超过上限就不出转写），并读 WAV 头过转写解码器的同一份头部校验，
+//! 执行时才签发——转写用一次性授权，发送到 AI 聊天用留给对话窗的音频附件。
+//! 文本文件的“问 AI”同理：大小与开头的内容过聊天附件签发的同一份判定，超限、
+//! 二进制、非 UTF-8 不出这条动作（0.31.5）。两处前检都只读文件开头，走有界
+//! I/O 通道；读法与各自的执行路径一致（音频用资源库打开本地文件的规则，文本
+//! 附件与聊天附件签发一样不设受限路径防御）。
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use blink_domain::ai::attachment::check_text_attachment;
 use blink_domain::clipboard::history::ClipboardEntryKind;
 use blink_domain::content_action::{
     BoundContent, BoundFile, BoundImage, ContentActionDef, ContentInput, ContentKind,
@@ -23,17 +29,24 @@ use blink_domain::content_action::{
 use blink_infra::data::DbPools;
 use blink_infra::data::clipboard_files::{self as clipboard_files, FilePreviewError, ImageHeader};
 
+use crate::app::audio_transcription_service::{
+    TranscriptionConfig, wav_head_transcribable,
+};
 use crate::app::command_error::CommandError;
 // “问 AI”附件引用的临时 owner 与 TTL 真源在 attachments.rs：内容动作与聊天
 // 附件走同一条签发路径，owner 由对话窗 `adopt_chat_attachments` 转移到会话名下。
 use crate::app::commands::{ATTACHMENT_TTL, PREFILL_OWNER};
 use crate::domain::resource::{
     DefaultResourceStore, ResourceError, ResourceErrorKind, ResourceGrantSpec, ResourceRef,
-    ResourceStoreConfig, ResourceUse, ReusePolicy, precheck_local_file,
+    ResourceStoreConfig, ResourceUse, ReusePolicy, open_local_file_for_precheck,
 };
 
 /// 其余内容动作引用的 owner（能力返回即撤销，正常情况下不残留）。
 const TRANSIENT_OWNER: &str = "content_action";
+
+/// 文件头读取上限：覆盖 RIFF 头、`fmt` 与常见的 LIST / JUNK 前置块、`data`
+/// 块头；也是文本附件探测的采样长度（与 `classify_text_probe` 同口径）。
+const HEAD_BYTES: u64 = 8 * 1024;
 
 /// 句柄解析失败（结构化：前端按 code / reason 区分“内容没了”“内容变了”
 /// “文件读不了”）。
@@ -130,10 +143,15 @@ pub(crate) trait ContentStore: Send + Sync {
         sniff_path(path).await
     }
 
-    /// 音频的签发前检——与音频引用签发同一份校验、同一个上限，经文件预览的
-    /// 有界 I/O 通道。
+    /// 音频的签发前检连同 WAV 头检查——与音频引用签发同一份校验、同一个上限，
+    /// 头部校验与转写解码同一份，经文件预览的有界 I/O 通道。
     async fn probe_audio(&self, path: &str) -> HeaderSniff {
         probe_audio_path(path, self.local_file_limit()).await
+    }
+
+    /// 文本附件的前检——与聊天附件签发同一个判定，探测采样取文件开头。
+    async fn probe_text(&self, path: &str) -> HeaderSniff {
+        probe_text_path(path).await
     }
 
     /// 快捷面板右栏图片（会话型来源，按版本复核）。
@@ -158,34 +176,104 @@ pub(super) async fn sniff_path(path: &str) -> HeaderSniff {
     }
 }
 
-/// 音频前检的结论归类：此刻能签发引用即 `Audio`；过不了签发校验（文件已删、
-/// 不是常规文件、超过 `max_single_bytes` 上限——调用方传入，与引用签发同源）
-/// 归 `NotReadable`；I/O 通道忙 / 等待超时是“此刻没查到”，归 `Unknown` 由
-/// 调用方回退扩展名判定，真实性留给执行时的签发重检。
+/// 音频前检的结论归类：此刻能签发引用，且 WAV 头过了转写解码器的头部校验
+/// （采样格式、位深、帧对齐）、在时长与样本预算内，才算 `Audio`——改了扩展名
+/// 的非 WAV、压缩 WAV、超长录音不出转写与“发送到 AI 聊天”。过不了签发校验
+/// （文件已删、不是常规文件、超过 `max_single_bytes` 上限——调用方传入，与引用
+/// 签发同源）与头部校验不过都归 `NotReadable`；I/O 通道忙 / 等待超时，或文件头
+/// 里还看不到 `fmt` / `data` 块，归 `Unknown` 由调用方回退扩展名判定，真实性
+/// 留给执行时的完整解码。
 pub(super) async fn probe_audio_path(path: &str, max_single_bytes: u64) -> HeaderSniff {
     let path = path.to_string();
     match clipboard_files::bounded_file_check(move || {
-        precheck_local_file(Path::new(&path), max_single_bytes).is_ok()
+        transcribable_now(Path::new(&path), max_single_bytes)
     })
     .await
     {
-        Ok(true) => HeaderSniff::Audio,
-        Ok(false) => HeaderSniff::NotReadable,
+        Ok(Transcribable::Yes) => HeaderSniff::Audio,
+        Ok(Transcribable::No) => HeaderSniff::NotReadable,
+        Ok(Transcribable::Unknown) | Err(_) => HeaderSniff::Unknown,
+    }
+}
+
+enum Transcribable {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// 一次同步检查（调用方放在有界 I/O 通道上）：用签发前检打开的同一个只读句柄
+/// 读文件头，与签发路径同一套打开规则。
+fn transcribable_now(path: &Path, max_single_bytes: u64) -> Transcribable {
+    let Ok((file, identity)) = open_local_file_for_precheck(path, max_single_bytes) else {
+        return Transcribable::No;
+    };
+    let mut head = Vec::new();
+    if file.take(HEAD_BYTES).read_to_end(&mut head).is_err() {
+        return Transcribable::No;
+    }
+    match wav_head_transcribable(&head, identity.size as usize, &TranscriptionConfig::default()) {
+        Some(true) => Transcribable::Yes,
+        Some(false) => Transcribable::No,
+        None => Transcribable::Unknown,
+    }
+}
+
+/// 文本附件前检的结论归类：与聊天附件签发同一个判定（`check_text_attachment`），
+/// 探测采样取文件开头。超限、含 NUL、非 UTF-8 归 `NotReadable`——只凭扩展名出
+/// “问 AI”会让点击注定失败；文件已删、读不出同样归 `NotReadable`。I/O 通道
+/// 忙 / 等待超时归 `Unknown`，由调用方回退扩展名判定。
+pub(super) async fn probe_text_path(path: &str) -> HeaderSniff {
+    let path = path.to_string();
+    match clipboard_files::bounded_file_check(move || attachable_now(Path::new(&path))).await {
+        Ok(sniff) => sniff,
         Err(_) => HeaderSniff::Unknown,
     }
 }
 
-/// 已签发引用并完成绑参的待执行输入；析构时撤销不留给别处的引用。
+/// 一次同步检查（调用方放在有界 I/O 通道上）：读法与 `sign_text_file` 一致
+/// （打开、取属性、读开头一段）。
+fn attachable_now(path: &Path) -> HeaderSniff {
+    let Ok(file) = std::fs::File::open(path) else {
+        return HeaderSniff::NotReadable;
+    };
+    let Ok(len) = file.metadata().map(|metadata| metadata.len()) else {
+        return HeaderSniff::NotReadable;
+    };
+    let mut head = Vec::new();
+    if file.take(HEAD_BYTES).read_to_end(&mut head).is_err() {
+        return HeaderSniff::NotReadable;
+    }
+    if check_text_attachment(len, &head).is_ok() {
+        HeaderSniff::Text
+    } else {
+        HeaderSniff::NotReadable
+    }
+}
+
+/// 已签发引用的撤销材料：引用以 token 记，与能力收到的参数同形；撤销时还原。
+type RefToRevoke = (Arc<DefaultResourceStore>, String);
+
+/// 已签发引用并完成绑参的待执行输入；析构时撤销签出的引用，不留给别处的引用
+/// 留在资源库。留给对话窗的附件（问 AI）例外：草稿交接成功后由执行器调用
+/// [`PreparedAction::hand_off`] 解除守卫，交接失败则照常撤销。
 pub(crate) struct PreparedAction {
     pub(crate) bound: BoundContent,
-    /// 能力返回后要撤销的引用；交给别的窗口接管的引用（问 AI）为 `None`。
-    revoke_after_run: Option<(Arc<DefaultResourceStore>, ResourceRef)>,
+    /// 签出引用的撤销材料；不签引用的动作（文本、路径、打开与定位）为 `None`。
+    revoke_on_drop: Option<RefToRevoke>,
+}
+
+impl PreparedAction {
+    /// 引用已随草稿交给别的窗口接管（对话窗采纳后转移归属）：解除守卫。
+    pub(crate) fn hand_off(&mut self) {
+        self.revoke_on_drop = None;
+    }
 }
 
 impl Drop for PreparedAction {
     fn drop(&mut self) {
-        if let Some((store, reference)) = self.revoke_after_run.take() {
-            store.revoke(&reference);
+        if let Some((store, token)) = self.revoke_on_drop.take() {
+            store.revoke(&ResourceRef::from_token(token.as_str()));
         }
     }
 }
@@ -396,8 +484,10 @@ async fn resolve_paths(
                 FileType::Image | FileType::AnimatedImage => {
                     refine_file_type(by_extension, store.sniff(path).await)
                 }
-                // 音频沿用引用签发的校验：文件已删或超过上限就不给转写与发送到 AI 聊天。
+                // 音频：签发前检加 WAV 头——改了扩展名的非 WAV、压缩 WAV 不出转写。
                 FileType::Audio => refine_file_type(by_extension, store.probe_audio(path).await),
+                // 文本文件：“问 AI”按聊天附件的签发判定前检，超限 / 非 UTF-8 不出。
+                FileType::Text => refine_file_type(by_extension, store.probe_text(path).await),
                 _ => by_extension,
             };
             Ok(Resolved::build(
@@ -467,13 +557,14 @@ pub(super) async fn load_image(
 }
 
 /// 把图片字节签成为该动作定制的引用：只授予条目声明的唯一用途；问 AI 的
-/// 附件引用额外带展示名与 TTL，签给 `chat_prefill`。
+/// 附件引用额外带展示名与 TTL，签给 `chat_prefill`。两种引用都带回撤销材料，
+/// 是否留给对话窗由执行器按交接结果决定。
 fn issue_image_ref(
     store: &Arc<DefaultResourceStore>,
     action: &'static ContentActionDef,
     png: Vec<u8>,
     display: &str,
-) -> Result<(String, Option<(Arc<DefaultResourceStore>, ResourceRef)>), CommandError> {
+) -> Result<(String, RefToRevoke), CommandError> {
     if png.is_empty() {
         return Err(CommandError::new("invalid_state", "图片数据为空", false));
     }
@@ -518,30 +609,31 @@ fn issue_image_ref(
 
     Ok((
         reference.as_str().to_string(),
-        (!action.keeps_ref).then(|| (store.clone(), reference)),
+        (store.clone(), reference.as_str().to_string()),
     ))
 }
 
 /// 按条目声明的输入形态取料并绑参。
 ///
 /// 图片此时才读取字节并签发引用；文本文件的“问 AI”走聊天附件的签发路径
-/// （预检 ≤256 KiB、UTF-8、非目录），引用签给 `chat_prefill` 并保留给对话窗；
-/// 音频走本地文件腿——一次性转写引用或留给对话窗的音频附件（见 [`sign_audio`]）。
+/// （预检 ≤256 KiB、UTF-8、非目录），引用签给 `chat_prefill`；音频走本地文件腿
+/// ——一次性转写引用或留给对话窗的音频附件（见 [`sign_audio`]）。签出的引用
+/// 都带回撤销材料：能力返回即撤销，留给对话窗的附件在草稿交接成功后才解除。
 pub(crate) async fn prepare(
     store: &dyn ContentStore,
     resources: &Arc<DefaultResourceStore>,
     action: &'static ContentActionDef,
     resolved: &Resolved,
 ) -> Result<PreparedAction, CommandError> {
-    let (bound, revoke_after_run) = match action.input {
+    let (bound, revoke_on_drop) = match action.input {
         ContentInput::Image => {
             let (png, display) = load_image(store, &resolved.material)
                 .await
                 .map_err(ResolveError::into_command_error)?;
-            let (image_ref, revoke_after_run) = issue_image_ref(resources, action, png, &display)?;
+            let (image_ref, revoke_on_drop) = issue_image_ref(resources, action, png, &display)?;
             (
                 BoundContent::Image(BoundImage { image_ref, display }),
-                revoke_after_run,
+                Some(revoke_on_drop),
             )
         }
         ContentInput::Text => (
@@ -558,15 +650,17 @@ pub(crate) async fn prepare(
                 .single_file()
                 .ok_or_else(|| shape_error("单文件", &resolved.material))?;
             // 引用按条目声明的用途签发；无需引用的动作（打开、定位）只带路径。
-            let (file_ref, revoke_after_run) = match action.resource_use {
+            let (file_ref, revoke_on_drop) = match action.resource_use {
                 None => (None, None),
                 Some(ResourceUse::AttachmentText) => {
-                    (Some(sign_text_attachment(resources, path).await?), None)
+                    let (reference, revoke_on_drop) =
+                        sign_text_attachment(resources, path).await?;
+                    (Some(reference), Some(revoke_on_drop))
                 }
                 Some(ResourceUse::TranscribeAudio) => {
-                    let (reference, revoke_after_run) =
+                    let (reference, revoke_on_drop) =
                         sign_audio(resources, action, path).await?;
-                    (Some(reference), revoke_after_run)
+                    (Some(reference), Some(revoke_on_drop))
                 }
                 Some(_) => {
                     return Err(CommandError::new(
@@ -582,7 +676,7 @@ pub(crate) async fn prepare(
                     display: display.to_string(),
                     file_ref,
                 }),
-                revoke_after_run,
+                revoke_on_drop,
             )
         }
         ContentInput::Paths => (
@@ -597,23 +691,27 @@ pub(crate) async fn prepare(
     };
     Ok(PreparedAction {
         bound,
-        revoke_after_run,
+        revoke_on_drop,
     })
 }
 
-/// 文本文件的“问 AI”：复用聊天附件的可信入口签发路径，引用随草稿流进对话窗。
+/// 文本文件的“问 AI”：复用聊天附件的可信入口签发路径，引用随草稿流进对话窗；
+/// 交接不上时由守卫撤销。
 async fn sign_text_attachment(
     resources: &Arc<DefaultResourceStore>,
     path: &str,
-) -> Result<String, CommandError> {
-    crate::app::commands::sign_text_file(resources, std::path::Path::new(path), PREFILL_OWNER)
-        .await
-        .map(|signed| signed.attachment.r#ref)
-        .map_err(|reason| CommandError::new("invalid_state", reason, false))
+) -> Result<(String, RefToRevoke), CommandError> {
+    let reference = crate::app::commands::sign_text_file(
+        resources,
+        std::path::Path::new(path),
+        PREFILL_OWNER,
+    )
+    .await
+    .map_err(|reason| CommandError::new("invalid_state", reason, false))?
+    .attachment
+    .r#ref;
+    Ok((reference.clone(), (resources.clone(), reference)))
 }
-
-/// 一次性引用及其撤销材料——能力返回后由 [`PreparedAction`] 的守卫撤销。
-type RefToRevoke = Option<(Arc<DefaultResourceStore>, ResourceRef)>;
 
 /// 在 blocking pool 里签发本地文件引用：签发要同步打开文件取身份，不能在异步
 /// 工作线程上裸跑（慢盘、断连的网络路径会拖住调度器）。
@@ -631,45 +729,45 @@ async fn issue_off_runtime<T: Send + 'static>(
 
 /// 签发音频文件引用，按条目声明的消费方分两种（用途恒为 `TranscribeAudio`）：
 /// - **即时转写**（`keeps_ref = false`）：`OneShot` 的一次性授权，签给临时 owner，
-///   转写消费后即失效；能力没消费就失败时由守卫撤销，所以同样返回撤销材料。
+///   转写消费后即失效；能力没消费就失败时由守卫撤销。
 /// - **发送到 AI 聊天**（`keeps_ref = true`）：`Reusable` 的音频附件，签给
 ///   `chat_prefill` 并带 TTL，由对话窗采纳后转移归属——与对话窗的音频选择器
-///   同一条签发路径（转写重试不烧引用），不在本次执行后撤销。
+///   同一条签发路径（转写重试不烧引用）；草稿交接成功才解除守卫。
+///
+/// 两种引用都带回撤销材料。
 async fn sign_audio(
     resources: &Arc<DefaultResourceStore>,
     action: &'static ContentActionDef,
     path: &str,
-) -> Result<(String, RefToRevoke), CommandError> {
-    if action.keeps_ref {
+    ) -> Result<(String, RefToRevoke), CommandError> {
+        let revoke = |reference: &str| (resources.clone(), reference.to_string());
+        if action.keeps_ref {
+            let store = resources.clone();
+            let path = path.to_string();
+            let reference = issue_off_runtime("音频附件签发", move || {
+                crate::app::commands::sign_chat_audio_attachment(
+                    &store,
+                    Path::new(&path),
+                    PREFILL_OWNER,
+                )
+                .map(|signed| signed.audio_ref)
+            })
+            .await?;
+            return Ok((reference.clone(), revoke(&reference)));
+        }
         let store = resources.clone();
         let path = path.to_string();
-        let reference = issue_off_runtime("音频附件签发", move || {
-            crate::app::commands::sign_chat_audio_attachment(
-                &store,
-                Path::new(&path),
-                PREFILL_OWNER,
-            )
-            .map(|signed| signed.audio_ref)
+        let spec = ResourceGrantSpec::new(
+            ResourceUse::TranscribeAudio,
+            ReusePolicy::OneShot,
+            TRANSIENT_OWNER,
+        );
+        let reference = issue_off_runtime("音频引用签发", move || {
+            store.issue_local_file(Path::new(&path), spec)
         })
         .await?;
-        return Ok((reference, None));
+        Ok((reference.as_str().to_string(), revoke(reference.as_str())))
     }
-    let store = resources.clone();
-    let path = path.to_string();
-    let spec = ResourceGrantSpec::new(
-        ResourceUse::TranscribeAudio,
-        ReusePolicy::OneShot,
-        TRANSIENT_OWNER,
-    );
-    let reference = issue_off_runtime("音频引用签发", move || {
-        store.issue_local_file(Path::new(&path), spec)
-    })
-    .await?;
-    Ok((
-        reference.as_str().to_string(),
-        Some((resources.clone(), reference)),
-    ))
-}
 
 /// 音频引用签发失败的 IPC 投影：原因码沿用 `ResourceError` 的稳定 kind（不含
 /// 路径原文）。列菜单时的前检用的是同一份校验，走到这里说明文件在菜单打开后

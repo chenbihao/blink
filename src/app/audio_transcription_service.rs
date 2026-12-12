@@ -38,7 +38,7 @@ use crate::domain::stt::{SttEngine, SttEngineConnection};
 use crate::domain::stt::{SttTransport, SttTransportError};
 use crate::infra::platform::audio::format::AudioDecodeError;
 use crate::infra::platform::audio::normalize::{AudioNormalizer, NormalizationSummary};
-use crate::infra::platform::audio::wav::decode_wav_with_budget;
+use crate::infra::platform::audio::wav::{decode_wav_with_budget, inspect_wav_head};
 
 // ── 配置 ─────────────────────────────────────────────────────────────────
 
@@ -60,6 +60,29 @@ impl Default for TranscriptionConfig {
             sample_budget: 50_000_000,
             max_duration_secs: 600.0, // 10 分钟
         }
+    }
+}
+
+/// 时长是否在预算内——文件转写的解码与列菜单时的文件头前检同一个判定。
+fn within_duration_budget(duration_secs: f64, config: &TranscriptionConfig) -> bool {
+    duration_secs <= config.max_duration_secs
+}
+
+/// 只看文件头的可转写判定（0.31.5）：内容动作集列菜单时的有界前检，与真正解码
+/// 同一份头部校验（`inspect_wav_head`）、同一组预算——改了扩展名的非 WAV、
+/// 解码器不认的采样格式、超时长或样本预算的文件不出转写动作。
+///
+/// `head` 是文件开头的字节，`file_len` 是整个文件的长度。`None` 表示文件头里
+/// 还没走到 `fmt` / `data` 块，判断不了（留给执行时的完整解码）。
+pub(crate) fn wav_head_transcribable(
+    head: &[u8],
+    file_len: usize,
+    config: &TranscriptionConfig,
+) -> Option<bool> {
+    match inspect_wav_head(head, file_len, config.sample_budget) {
+        Ok(Some(wav)) => Some(within_duration_budget(wav.duration_secs, config)),
+        Ok(None) => None,
+        Err(_) => Some(false),
     }
 }
 
@@ -839,7 +862,7 @@ impl AudioTranscriptionService {
         let decoded =
             decode_wav_with_budget(file_bytes, config.sample_budget).map_err(map_decode_error)?;
 
-        if decoded.duration_secs > config.max_duration_secs {
+        if !within_duration_budget(decoded.duration_secs, config) {
             return Err(AudioTranscriptionError::AudioBudgetExceeded {
                 detail: format!(
                     "duration {:.1}s exceeds max {:.0}s",

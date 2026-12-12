@@ -241,7 +241,8 @@ pub fn screenshot_cancel(app: tauri::AppHandle) {
 /// 让钉图窗口定位到截图原位（"就地贴住"）。
 ///
 /// `show_translating`：true 时在 pin 窗口中心显示「翻译中」指示器
-/// （用于「翻译并 pin」流程——先 pin 原图，后台翻译完原地替换）。
+/// （用于「翻译并 pin」流程——先 pin 原图，后台翻译完原地替换）。翻译由截图窗口做，
+/// 这里只要指示器，贴图窗口不自己发起翻译。
 #[tauri::command]
 pub fn screenshot_pin(
     app: tauri::AppHandle,
@@ -258,7 +259,11 @@ pub fn screenshot_pin(
         crate::infra::platform::window::PinImage::Png(std::sync::Arc::new(png_data)),
         screen_x,
         screen_y,
-        show_translating,
+        if show_translating {
+            crate::infra::platform::window::PinTranslate::Indicator
+        } else {
+            crate::infra::platform::window::PinTranslate::None
+        },
     )?;
     finish_screenshot_session(&app);
     tracing::info!(
@@ -304,7 +309,7 @@ pub async fn screenshot_pin_region(
         crate::infra::platform::window::PinImage::Bgra(std::sync::Arc::new(bgra), cw, ch),
         screen_x,
         screen_y,
-        false,
+        crate::infra::platform::window::PinTranslate::None,
     )?;
     tracing::info!(
         w,
@@ -893,9 +898,11 @@ pub fn pin_work_area(app: tauri::AppHandle, label: String) -> Option<serde_json:
 /// 0.31.3：以翻译贴图打开——内容动作 `image.translate` 在非贴图面上的宿主实现。
 ///
 /// 先按显式选屏策略落到光标所在显示器的工作区中心（与 `pin_image` 能力的兜底
-/// 落点一致），窗口显示“翻译中”；页面就绪后请求贴图窗口在自己的会话里执行翻译
-/// 覆盖（OCR → 翻译 → 嵌图渲染 → 原地替换）——请求投递失败时关闭刚贴出的窗口，
-/// 不留下永远停在“翻译中”的贴图。译文由贴图窗口合成，这里只确认已贴出。
+/// 落点一致），窗口显示“翻译中”；翻译由贴图窗口在自己的会话里执行（OCR → 翻译 →
+/// 嵌图渲染 → 原地替换）。0.31.5：这份意图随图片版本交给窗口的同一次初始化
+/// （[`PinTranslate::AutoTranslate`]），不再事后另行投递——冷建窗时全局页面就绪回调
+/// 先于窗口自己的初始化执行，事后投递的请求会被初始化里的会话重置清掉，窗口就一直
+/// 停在“翻译中”。译文由贴图窗口合成，这里只确认已贴出。
 pub(crate) fn open_translated_pin(app: &tauri::AppHandle, png: Vec<u8>) -> Result<(), String> {
     let (width, height) = crate::infra::platform::screenshot::parse_png_size(&png)
         .and_then(|(width, height)| {
@@ -918,22 +925,8 @@ pub(crate) fn open_translated_pin(app: &tauri::AppHandle, png: Vec<u8>) -> Resul
         crate::infra::platform::window::PinImage::Png(std::sync::Arc::new(png)),
         x,
         y,
-        true,
+        crate::infra::platform::window::PinTranslate::AutoTranslate,
     )?;
-    // 借用预热 spare 时页面已就绪、复位脚本已投递；冷建窗时等页面 Ready 再投递。
-    // 请求与复位脚本的先后不影响结果：贴图窗口记下请求，等图片加载完成再执行。
-    // 投递失败时没有任何东西会再清掉“翻译中”指示——关闭刚贴出的窗口再如实报错。
-    if let Err(error) = crate::infra::platform::window::eval_when_window_ready(
-        app,
-        &label,
-        "if (window.__blinkTranslatePin) window.__blinkTranslatePin();".to_string(),
-    ) {
-        tracing::warn!(label = %label, %error, "翻译贴图的翻译请求投递失败，关闭该贴图");
-        if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.close();
-        }
-        return Err(error);
-    }
     tracing::info!(label = %label, "翻译贴图已打开");
     Ok(())
 }

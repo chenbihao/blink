@@ -27,7 +27,7 @@ pub use catalog::{
     availability, find_action, project_result, project_with,
 };
 pub use plugin::{
-    PluginContentAction, actions_from_manifest, find_plugin_action, plugin_rows,
+    PluginContentAction, SettingBinding, actions_from_manifest, find_plugin_action, plugin_rows,
     text_condition_met,
 };
 
@@ -193,24 +193,28 @@ pub enum HeaderSniff {
     Static,
     /// 动图（GIF / 动态 WebP）。
     Animated,
-    /// 此刻可转写的音频（常规文件、可读、未超引用上限）。
+    /// 此刻可转写的音频：常规文件、可读、未超引用上限，且 WAV 头过了解码器的
+    /// 头部校验、在时长与样本预算内。
     Audio,
+    /// 此刻可作文本附件：未超附件大小上限，文件开头不是二进制、不是非 UTF-8。
+    Text,
     /// 不是受支持的内容，或按策略不读取其内容（受限路径、已删除、超限）。
     NotReadable,
-    /// 本次没能完成检查（I/O 通道忙、等待超时）。
+    /// 本次没能完成检查（I/O 通道忙、等待超时，或文件头里还看不到结论）。
     Unknown,
 }
 
 /// 用前检结论复核扩展名判定的文件类型。
 ///
 /// 明确读不到可用的内容时归 `Other`——菜单只提供此刻能执行的动作，而不是
-/// 先给出图片 / 音频动作、点击后才报错。只有 `Unknown`（瞬时的忙 / 超时）回退
-/// 扩展名，真实性留给执行时的重检。
+/// 先给出图片 / 音频动作、点击后才报错。只有 `Unknown`（瞬时的忙 / 超时，或
+/// 文件头里还看不到结论）回退扩展名，真实性留给执行时的重检。
 pub fn refine_file_type(by_extension: FileType, sniff: HeaderSniff) -> FileType {
     match sniff {
         HeaderSniff::Static => FileType::Image,
         HeaderSniff::Animated => FileType::AnimatedImage,
         HeaderSniff::Audio => FileType::Audio,
+        HeaderSniff::Text => FileType::Text,
         HeaderSniff::NotReadable => FileType::Other,
         HeaderSniff::Unknown => by_extension,
     }
