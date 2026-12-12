@@ -4,10 +4,10 @@ import {
 } from "../shared/api.js";
 import {commandErrorText, listen, normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
-import {getLang} from "../i18n/index.js";
+import {getLang, t} from "../i18n/index.js";
 import {STICKY_COLORS} from "../sticky/palette.js";
 import {
-    contentFailedLabel, contentLoadingLabel, contentMenuRows, oneLine, panelImageContent, recognizedNotice,
+    CONTENT_ACTION, contentFailedLabel, contentLoadingLabel, contentMenuRows, oneLine, panelImageContent, recognizedNotice,
     runContentActionOn,
 } from "../shared/content-menu.js";
 import {button, byId, feedback, narrow as windowIsNarrow} from "./view.js";
@@ -15,8 +15,9 @@ import {chooseSidebarNote, confirmPanelAction, error as dialogError, isOpen} fro
 import {createImagePreview, imageTitle} from "./image-preview.js";
 import {tr} from "./strings.js";
 
-/** Recognized text shown in the one-line notice; the rest is on the clipboard. */
+/** Recognized text shown in the one-line summary; the rest is on the clipboard and in the editor. */
 const RECOGNIZED_PREVIEW = 40;
+const imageKey = ({id, version}) => `${id}:${version}`;
 
 const aside = byId("sidebar");
 const list = byId("sidebar-scroll");
@@ -32,6 +33,19 @@ function paragraph(text) {
     const node = document.createElement("p");
     node.textContent = text;
     return node;
+}
+
+/** A line in the list with its available actions. */
+function notice(name, text, ...controls) {
+    const row = document.createElement("div");
+    row.className = "qp-sidebar-notice";
+    row.dataset.sidebarNotice = name;
+    row.setAttribute("role", "status");
+    row.append(paragraph(text));
+    for (const control of controls) {
+        if (control) row.append(control);
+    }
+    return row;
 }
 
 function cardText(card, title, detail) {
@@ -54,10 +68,20 @@ export function createSidebar({epoch}) {
     // Whether the window is too narrow for the sidebar beside the grid. The
     // threshold follows the density's cell, so it is measured again on a change.
     let narrow = false;
+    // The last read of the sidebar failed while a list was on show, so what is
+    // on show may be out of date.
+    let stale = false;
+    // Keep the result beside its image, including when the clipboard write failed.
+    let recognized, recognizedSerial = 0, recognitionRequest = 0;
+    // The images as the list last drew them, for finding what took a card's place.
+    let shownImages = [];
     let displayed, observer, reloadTimer, picker = 0;
     const thumbnailUrls = new Set();
     const pendingActions = new Map();
-    const preview = createImagePreview({epoch, act: imageAction, focus, isDialogOpen: isOpen});
+    const preview = createImagePreview({
+        epoch, act: imageAction, focus: returnFocus, isDialogOpen: isOpen,
+        visible: id => data?.visible_images.includes(id) ?? false,
+    });
 
     function clearList() {
         observer?.disconnect();
@@ -79,14 +103,15 @@ export function createSidebar({epoch}) {
     /** Measure the window. A sidebar that stopped fitting closes, and what had focus returns to its toggle. */
     function measure() {
         const next = windowIsNarrow();
-        if (next === narrow) return;
+        if (next === narrow) return preview.refit();
         narrow = next;
         setDrawer(false, aside.contains(document.activeElement));
+        preview.refit();
     }
 
     function render(force = false) {
         force ||= getLang() !== displayed?.language;
-        const signature = JSON.stringify([tab, data]);
+        const signature = JSON.stringify([tab, data, stale, recognized?.serial]);
         if (!force && signature === displayed?.signature) return;
         if (force) {
             button(tr("sidebar"), "pin", false, toggle);
@@ -101,34 +126,71 @@ export function createSidebar({epoch}) {
             control.setAttribute("aria-pressed", String((tab ?? "images") === key));
         }
         displayed = {signature, language: getLang()};
-        const selected = document.activeElement?.dataset.sidebarItem;
+        const active = document.activeElement;
+        const selected = active?.dataset.sidebarItem;
         const oldIndex = [...list.querySelectorAll("[data-sidebar-item]")].findIndex(node => node.dataset.sidebarItem === selected);
+        // A notice's button is part of the list too: the keyboard stays on it.
+        const held = active?.closest("[data-sidebar-notice]")?.dataset.sidebarNotice;
         const scroll = list.scrollTop;
         clearList();
         list.replaceChildren();
-        if (!data) return;
-        if (data.blocked) {
+        if (stale) list.append(staleNotice());
+        if (data?.blocked) {
             list.append(paragraph(tr(data.has_backup ? "sidebarBackup" : "sidebarUnreadable")));
             if (data.has_backup) {
                 const recover = button(tr("restore"));
                 recover.addEventListener("click", () => void edit({kind: "recover"}));
                 list.append(recover);
-            } else return;
+            }
         }
-        if (tab === "images") renderImages();
-        else renderNotes();
+        if (data && (!data.blocked || data.has_backup)) {
+            if (tab === "images") renderImages();
+            else renderNotes();
+        }
         list.scrollTop = scroll;
+        if (held) {
+            const back = list.querySelector(`[data-sidebar-notice="${held}"] button`) ?? tabs[tab ?? "images"];
+            back?.focus({preventScroll: true});
+            return;
+        }
         if (selected && !focus(selected, false)) {
             const items = list.querySelectorAll("[data-sidebar-item]");
             (items[Math.min(oldIndex, items.length - 1)] ?? tabs[tab]).focus({preventScroll: true});
         }
     }
 
+    /** The list on show is what was last read: say so where the list is, and offer to read again. */
+    function staleNotice() {
+        const retry = button(tr("retry"));
+        retry.addEventListener("click", () => void refresh());
+        return notice("stale", tr(data ? "sidebarStale" : "sidebarUnreadable"), retry);
+    }
+
+    /** What the last recognition found: a line of it here, and beside it the way into the editor. */
+    function recognizedRow() {
+        const {result} = recognized;
+        let edit, retry;
+        if (result.retryCopy) {
+            retry = button(t("content.retry_copy"));
+            retry.addEventListener("click", () => void result.retryCopy());
+        }
+        if (result.editSource) {
+            edit = button(tr("editRecognized"));
+            edit.addEventListener("click", () => void openContentEditor({body: result.text, source: result.editSource})
+                .catch(error => report(error, "openFailed")));
+        }
+        const text = recognizedNotice(result.message, result.copied ? result.hint : null,
+            oneLine(result.text, RECOGNIZED_PREVIEW));
+        return notice("recognized", text, retry, edit);
+    }
+
     function renderImages() {
+        shownImages = data.images.map(image => image.id);
         if (!data.images.length) {
             list.append(paragraph(tr("imageEmpty")));
             return;
         }
+        if (recognized) list.append(recognizedRow());
         const date = new Intl.DateTimeFormat(getLang() === "zh" ? "zh-CN" : "en-US", {
             month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
         });
@@ -207,6 +269,17 @@ export function createSidebar({epoch}) {
         return true;
     }
 
+    /**
+     * The keyboard comes back from image `id`: to its card, to the card that
+     * now stands where it did (`at`, its place among the images as they were),
+     * or to the Images tab when the list has nothing left.
+     */
+    function returnFocus(id, at = shownImages.indexOf(id)) {
+        if (focus(`image:${id}`, false)) return;
+        const items = [...list.querySelectorAll("[data-sidebar-item]")].filter(node => node.dataset.sidebarItem.startsWith("image:"));
+        (items[Math.min(Math.max(at, 0), items.length - 1)] ?? tabs.images).focus({preventScroll: true});
+    }
+
     async function refresh(request = epoch()) {
         if (!request) return;
         const sequence = ++loadSequence;
@@ -215,15 +288,15 @@ export function createSidebar({epoch}) {
             if (epoch() !== request || sequence !== loadSequence) return;
             data = result;
             tab ??= result.tab;
+            stale = false;
+            // A recognition belongs to the image as it was: a copy that changed is another image.
+            if (recognized && !result.images.some(image => imageKey(image) === recognized.key)) recognized = null;
             preview.reconcile(data.images);
             render();
         } catch {
-            if (epoch() === request && sequence === loadSequence && !data) {
-                list.replaceChildren(paragraph(tr("sidebarUnreadable")));
-                const retry = button(tr("retry"));
-                retry.addEventListener("click", () => void refresh(request));
-                list.append(retry);
-            }
+            if (epoch() !== request || sequence !== loadSequence || stale) return;
+            stale = true;
+            render();
         }
     }
 
@@ -251,21 +324,27 @@ export function createSidebar({epoch}) {
      * A content action that did not run to a result. The image being gone or
      * replaced has the panel's own wording; otherwise the backend says why.
      */
-    function contentFailure(error, fallback) {
+    function contentFailure(error) {
         const code = normalizeError(error);
         if (code.message === "old_session") return;
         const changed = code.detail?.reason === "content_missing" || code.detail?.reason === "content_changed";
-        complain(changed ? tr("sidebarChanged") : fallback ?? commandErrorText(error, tr("actionFailed")));
+        complain(changed ? tr("sidebarChanged") : commandErrorText(error, tr("actionFailed")));
     }
 
-    /** Recognized text is on the clipboard: say so with a one-line preview and a way into the editor. */
-    function recognized({message, text, hint, editSource, copied}) {
-        if (!copied) return feedback(message);
-        const edit = editSource
-            ? [[tr("editRecognized"), () => void openContentEditor({body: text, source: editSource})
-                .catch(error => report(error, "openFailed"))]]
-            : [];
-        feedback(recognizedNotice(message, hint, oneLine(text, RECOGNIZED_PREVIEW)), edit);
+    /** Whether this image still has a place for a recognition result. */
+    function recognitionVisible(key) {
+        return tab === "images" && !aside.hidden && data?.images.some(item => imageKey(item) === key);
+    }
+
+    function recognizedText(result, image) {
+        const key = imageKey(image);
+        if (!recognitionVisible(key)) return;
+        // A recognition replaces the one before it, whatever it found: a line
+        // left from an earlier go would read as what this one came up with.
+        const had = recognized;
+        recognized = result.text ? {key, serial: ++recognizedSerial, result} : null;
+        if (recognized || had) render();
+        if (!result.text) feedback(result.message);
     }
 
     /** The catalog's rows for a stashed image, each run as a content action on the panel's behalf. */
@@ -279,9 +358,11 @@ export function createSidebar({epoch}) {
         }
         return contentMenuRows(actions).flatMap(row => {
             if (row.separator) return [{separator: true}];
-            const {id, title, icon} = row.action;
+            const {id, title} = row.action;
             return [{
-                label: title, icon,
+                // The menu is redrawn when these rows arrive: each keeps its
+                // place for the keyboard by what it does, not by where it is.
+                key: id, label: title,
                 // An action belongs to the panel session it starts in: it steps aside
                 // for, and reports in, that one. A result that lands after the panel
                 // was closed and reopened is the business of a panel that has gone.
@@ -289,21 +370,33 @@ export function createSidebar({epoch}) {
                     const request = epoch();
                     if (!request) return;
                     const live = () => epoch() === request;
+                    const recognition = id === CONTENT_ACTION.ocr ? ++recognitionRequest : recognitionRequest;
+                    if (id === CONTENT_ACTION.ocr && recognized?.result.retryCopy) {
+                        // Starting another recognition supersedes the previous copy retry.
+                        recognized = null;
+                        render();
+                    }
+                    const key = imageKey(image);
+                    const textIsCurrent = () => live() && recognition === recognitionRequest && recognitionVisible(key);
                     return runContentActionOn(panelImageContent(image), id, {
+                        textIsCurrent,
                         // The editor or the chat window takes over from here: the panel steps aside.
                         handoff: () => {
                             if (live()) void hideQuickPanel(request).catch(error => console.warn("quick panel handoff:", error));
                         },
                         done: message => { if (message && live()) feedback(message); },
-                        text: result => { if (live()) recognized(result); },
-                        failed: (error, fallback) => { if (live()) contentFailure(error, fallback); },
+                        text: result => { if (live()) recognizedText(result, image); },
+                        failed: error => {
+                            if (id === CONTENT_ACTION.ocr ? textIsCurrent() : live()) contentFailure(error);
+                        },
                     });
                 },
             }];
         });
     }
 
-    async function perform(key, run, fallback, success = "") {
+    /** `after` runs once the sidebar has been read again — late enough for a dialog the action was confirmed in to be gone. */
+    async function perform(key, run, fallback, success = "", after = null) {
         if (pendingActions.has(key) || !epoch()) return false;
         const request = epoch();
         pendingActions.set(key, request);
@@ -312,6 +405,9 @@ export function createSidebar({epoch}) {
             if (epoch() !== request) return false;
             if (success) feedback(tr(success));
             await refresh(request);
+            if (after && epoch() === request) setTimeout(() => {
+                if (epoch() === request && !isOpen() && tab === "images" && !aside.hidden) after();
+            }, 0);
             return epoch() === request;
         } catch (error) {
             if (epoch() === request) {
@@ -329,7 +425,11 @@ export function createSidebar({epoch}) {
     function imageAction(image, action) {
         const success = action === "copy" ? "imageCopied" : "";
         const fallback = action === "restore" ? "restoreImageFailed" : action === "copy" ? "copyFailed" : "sidebarSaveFailed";
-        return perform(`image:${image.id}`, request => actOnQuickPanelImage(request, image, action), fallback, success);
+        // A card taken out leaves a gap the keyboard should not fall through: its
+        // neighbours close ranks, and the one now at its place is where focus goes.
+        const at = data?.images.indexOf(image) ?? -1;
+        const after = action === "remove" ? () => returnFocus(image.id, at) : null;
+        return perform(`image:${image.id}`, request => actOnQuickPanelImage(request, image, action), fallback, success, after);
     }
     const manageTrash = note => edit({kind: "manage_trash", id: note.id});
     const openNote = note => perform(`note:${note.id}`, () =>
@@ -357,6 +457,9 @@ export function createSidebar({epoch}) {
     function switchTab(next, write = true) {
         if (tab === next) return;
         tab = next;
+        // A recognition is the images' business: leaving them leaves it.
+        recognized = null;
+        recognitionRequest++;
         preview.close(false);
         list.scrollTop = 0;
         render();
@@ -370,9 +473,9 @@ export function createSidebar({epoch}) {
     }
 
     /**
-     * The menu for a card in the list or for the preview: what the panel does
-     * with the item itself, then what can be done with its content, then the
-     * one that takes it out of the panel.
+     * The menu for a card in the list or for the preview, in words only: what
+     * the panel does with the item itself, then what can be done with its
+     * content, then the one that takes it out of the panel.
      */
     function menuItems(key, {preview: inside = false} = {}) {
         const item = (label, run, options) => ({label: tr(label), run, ...options});
@@ -383,18 +486,23 @@ export function createSidebar({epoch}) {
             const visible = data.visible_images.includes(image.id);
             // The menu window takes the pointer off the preview: what it shows has to stay until the menu is done.
             if (inside) preview.lock();
+            // The content rows arrive after the rest and are drawn into the same
+            // menu. A `key` is what a row is wherever it ends up, so the
+            // keyboard keeps hold of the row it was on across that.
             return [
                 // The preview is already on screen when its own menu is asked for.
-                ...(inside ? [] : [item("previewImage", () => preview.open(image, true), {icon: "eye"})]),
-                item(visible ? "focusDesktopImage" : "showDesktopImage", () => imageAction(image, "restore"), {icon: "pin"}),
+                ...(inside ? [] : [item("previewImage", () => preview.open(image, true), {key: "preview"})]),
+                // Off the desktop, the image goes back to where it was; on it, the user is taken to that window.
+                item(visible ? "focusDesktopImage" : "restoreDesktopImage", () => imageAction(image, "restore"), {key: "desktop"}),
                 {separator: true},
                 // What can be done with the image is the backend's to say (phase 0.31).
                 {label: contentLoadingLabel(), disabled: true, pending: contentItems(image)},
                 {separator: true},
                 ...(!data.blocked ? [item("removeImage", () => {
-                    preview.close(false);
+                    // A dialog is about to take the panel: the preview's card takes the keyboard first.
+                    preview.close(true);
                     confirmPanelAction(tr("removeImage"), tr("removeImageDetail"), tr("removeImage"), () => imageAction(image, "remove"));
-                }, {danger: true, icon: "trash-2"})] : []),
+                }, {key: "remove", danger: true})] : []),
             ];
         }
         const note = data.notes.find(note => `note:${note.id}` === key);
@@ -420,6 +528,7 @@ export function createSidebar({epoch}) {
         setDrawer(!drawer);
         if (drawer) tabs[tab ?? "images"].focus();
     });
+    // The preview is drawn to the room the window leaves it, which changes with the window and the density.
     window.addEventListener("resize", measure);
     list.addEventListener("keydown", event => {
         const step = {ArrowUp: -1, ArrowDown: 1}[event.key];
@@ -439,15 +548,13 @@ export function createSidebar({epoch}) {
         unlockPreview: () => preview.unlock(),
         measure,
         async start(request, intent) {
-            const target = {sidebar_image: "images", sidebar_note: "notes"}[intent?.kind];
-            if (target) {
-                setDrawer(true);
-            }
+            if (intent?.kind === "sidebar_note") setDrawer(true);
             await refresh(request);
             if (epoch() !== request) return;
-            if (target) switchTab(target);
-            if (intent?.kind === "sidebar_image") focus(`image:${intent.id}`);
-            if (intent?.kind === "sidebar_note") focus(`note:${intent.id}`);
+            if (intent?.kind === "sidebar_note") {
+                switchTab("notes");
+                focus(`note:${intent.id}`);
+            }
         },
         hide() {
             ++loadSequence;
@@ -456,7 +563,9 @@ export function createSidebar({epoch}) {
             clearList();
             clearTimeout(reloadTimer);
             pendingActions.clear();
-            data = tab = displayed = undefined;
+            data = tab = displayed = recognized = undefined;
+            stale = false;
+            shownImages = [];
             list.replaceChildren();
             setDrawer(false);
         },

@@ -111,42 +111,32 @@
 }
 .qp-image-header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .qp-image-header .icon { width: 15px; height: 15px; }
+/* The picture itself is the shared image viewer (components/image-viewer.css):
+   it draws to the room this frame leaves and keeps its own overflow. */
 .qp-image-frame {
-    overflow: auto;
+    overflow: hidden;
     min-height: 0;
     border-radius: var(--radius-sm);
-    overscroll-behavior: contain;
-    scrollbar-width: thin;
 }
-.qp-image-frame[data-mode="fit"] { display: grid; place-items: center; }
-.qp-image-frame[data-mode="fit"] img { display: block; width: 100%; height: 100%; object-fit: contain; min-height: 0; }
-.qp-image-frame[data-mode="original"] img { display: block; max-width: none; }
-.qp-preview-actions { display: flex; flex-wrap: wrap; gap: var(--space-2xs); padding-block: var(--space-2xs); }
+.qp-window .qp-image-frame:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.qp-preview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2xs); padding-block: var(--space-2xs); }
 .qp-preview-actions button { padding-block: var(--space-2xs); }
+/* A picture that did not load is said on a line of its own, above what can still be done. */
+.qp-preview-notice { flex-basis: 100%; color: var(--warning); font-size: var(--text-sm); }
 
-.qp-receipt {
-    display: grid;
-    align-content: center;
-    gap: var(--space-xs);
-    padding: var(--space-sm) var(--space-md);
+/* A line said in the list itself with the one button that acts on it: what the
+   last recognition found, or that what is on show may be out of date. */
+.qp-window .qp-sidebar-notice {
+    margin-bottom: var(--space-xs);
+    padding: var(--space-xs);
     border: 1px solid var(--qp-line);
-    border-radius: var(--qp-frame-radius);
-    background: var(--qp-raised);
-}
-.qp-receipt header, .qp-receipt-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-xs); }
-.qp-receipt button {
-    border: 0;
     border-radius: var(--qp-control-radius);
-    padding: var(--space-xs) var(--space-sm);
-    color: var(--text);
-    background: var(--surface);
-    cursor: pointer;
+    background: var(--qp-group);
 }
-.qp-receipt button:hover { background: var(--surface-2); }
-.qp-receipt button:focus-visible { outline: 2px solid var(--accent); }
-.qp-receipt-actions button:first-child { background: var(--accent-bg); color: var(--accent); }
-.qp-receipt header button { display: grid; place-items: center; background: transparent; }
-.qp-receipt header .icon { width: 16px; height: 16px; }
+.qp-sidebar-notice p { margin: 0; overflow-wrap: anywhere; }
+.qp-sidebar-notice button { margin-top: var(--space-2xs); padding-block: var(--space-2xs); }
+.qp-sidebar-notice[data-sidebar-notice="stale"] { border-color: var(--warning); }
+.qp-sidebar-notice[data-sidebar-notice="stale"] p { color: var(--warning); }
 
 /* Too narrow for the sidebar beside the grid. The page marks its root from the
    window's width, the density's cell and the sidebar's width (see density.js),

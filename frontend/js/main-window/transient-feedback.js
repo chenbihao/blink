@@ -13,6 +13,7 @@ const ERROR_DURATION_MS = 3500;
 
 let el = null;
 let timer = null;
+let revision = 0;
 
 /** 初始化：绑定 DOM。main.js 启动时调一次。 */
 export function init() {
@@ -24,9 +25,11 @@ export function init() {
  * @param {string} message 已本地化的消息文本
  * @param {{type?: "info"|"success"|"error", durationMs?: number, actions?: {label: string, run: Function}[]}} [opts]
  *   type 影响配色（error 走 accent 强调色）；durationMs=0 表示持续显示直到被替换
+ * @returns {Function|undefined} 关闭本次反馈的回调。
  */
 export function show(message, opts = {}) {
     if (!el) return;
+    const shown = ++revision;
     if (timer) {
         clearTimeout(timer);
         timer = null;
@@ -54,11 +57,13 @@ export function show(message, opts = {}) {
     if (duration > 0) {
         timer = setTimeout(dismiss, duration);
     }
+    return () => { if (revision === shown) dismiss(); };
 }
 
 /** 立即消失（loading 被 success/error 接替前由调用方使用）。 */
 export function dismiss() {
     if (!el) return;
+    revision++;
     const restoreFocus = el.contains(document.activeElement);
     if (timer) {
         clearTimeout(timer);

@@ -1857,6 +1857,7 @@ export const en = {
     "content.failed": "Couldn't load actions",
     "content.no_text": "No text was recognized",
     "content.copy_failed": "Couldn't copy to the clipboard",
+    "content.retry_copy": "Retry Copy",
     "content.action_unavailable": "This action is no longer available",
     "content.transcribing": "Transcribing…",
     "content.recognized": "{message}: {text}",

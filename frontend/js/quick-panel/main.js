@@ -38,6 +38,7 @@ let inFlight = null;
 let onTop = false;
 let settingOnTop = false;
 let appearanceRevision = 0;
+let layoutRead = 0;
 // Launch counts as they stood when the panel opened. Launching a tile raises
 // its count, and a folder sorted by use must not move its tiles under the
 // pointer: the new order waits for the next time the panel opens.
@@ -166,11 +167,15 @@ function showError(error, fallback = "saveFailed") {
 async function refresh(showEpoch, restore = false, synchronized = false) {
     if (restore && busy) return;
     if (restore) busy = true;
+    const read = ++layoutRead;
     try {
         const result = await getQuickPanel(restore, showEpoch || null);
         if (showEpoch !== epoch || (!restore && !result.recovery && result.layout?.revision < layout?.revision)) return;
         if (synchronized) {
-            if (layout?.revision === result.layout?.revision && recovery === result.recovery) return;
+            if (layout?.revision === result.layout?.revision && recovery === result.recovery) {
+                banner(showEpoch);
+                return;
+            }
             cancelDrag();
             external.cancel();
             closeMenu();
@@ -192,22 +197,30 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
                 activeWorkspaceId = usage.active_workspace;
             }
         }
-        if (recovery) {
-            const message = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
-            const actions = recovery === "backup" ? [[tr("restore"), () => refresh(epoch, true)]] : [];
-            view.feedback(tr(message), actions, true);
-        } else if (restore) view.feedback("");
+        // Why the layout cannot be worked on, and the way back, stays above the
+        // layout for as long as that is so: a notice would go by itself.
+        banner(showEpoch);
         render();
         // A sync can bring cards this device has nothing to open. Offer to go
         // through them while the user is looking at what it did.
         if (synchronized) offerMatch();
     } catch (error) {
         if (showEpoch !== epoch) return;
-        view.feedback(tr(restore ? "saveFailed" : "loadFailed"),
-            [[tr("retry"), () => refresh(epoch, restore)]], true);
+        // A restore that did not take leaves the layout as it was, and its way
+        // back with it. A read that failed is said where the layout is, with a
+        // way to try again that stays until one does.
+        if (restore) view.feedback(tr("saveFailed"), [], true);
+        else if (read === layoutRead) view.recovery({message: tr("loadFailed"), action: [tr("retry"), () => refresh(showEpoch)]});
     } finally {
         if (restore && showEpoch === epoch) busy = false;
     }
+}
+
+/** The strip above the layout while the layout cannot be worked on, and the way back from that. */
+function banner(request) {
+    const reason = {backup: "recovery", newer_version: "newer", unreadable: "unreadable"}[recovery];
+    view.recovery(reason && {message: tr(reason),
+        action: recovery === "backup" ? [tr("restore"), () => refresh(request, true)] : null});
 }
 
 /** Offer a review of the cards this device has nothing to open, once there is a list of them. */
@@ -261,7 +274,9 @@ function notice(edit, result, added) {
         return [ws ? tr("workspaceMoved", {title: ws.title}) : "", actions];
     }
     const card = added.find(card => card.id === result.focus) ?? added[0];
-    return [edit.kind === "add" && card ? tr("placed", {place: placeLabel(layout, card.place)}) : "", actions];
+    // A card that has landed can be seen where it is: it says so only when
+    // there is something to do about it.
+    return [edit.kind === "add" && card && actions.length ? tr("placed", {place: placeLabel(layout, card.place)}) : "", actions];
 }
 
 async function applyCommit(apply, edit, {focus = null, onCollision} = {}) {
@@ -549,6 +564,7 @@ function dismiss() {
     renderOnTop();
     opening.clear();
     view.feedback("");
+    view.recovery(null);
 }
 
 window.hideQuickPanel = dismiss;
@@ -567,7 +583,7 @@ window.showQuickPanel = async (session, intent) => {
     await refresh(session);
     if (!current(session)) return;
     noteViewport();
-    if (intent?.kind === "sidebar_image" || intent?.kind === "sidebar_note") {
+    if (intent?.kind === "sidebar_note") {
         await sidebarReady;
     } else if (intent?.kind === "focus" && layout?.cards.some(card => card.id === intent.id)) {
         focusCard(intent.id);

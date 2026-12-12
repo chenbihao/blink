@@ -70,9 +70,9 @@ export function contentFailedLabel() {
  *   面自己的收场（快捷面板自己收起、收掉没有结果提示接替的持续提示、清掉发起时
  *   那张图上的图层）；
  * - `done(message)`：完成即轻提示；
- * - `text({message, text, hint, editSource, copied})`：识别出的文本已写入剪贴板，
- *   带预览与“编辑”入口的提示；`copied=false` 表示没有识别到文字、未写剪贴板；
- * - `failed(error, fallback)`：执行或写剪贴板失败，`fallback` 为该场景的兜底文案；
+ * - `text({message, text, hint, editSource, copied, retryCopy})`：文本结果与剪贴板
+ *   状态。写入失败时保留全文和编辑来源，`retryCopy` 只重试写入。
+ * - `failed(error)`：内容动作执行失败；
  * - `cancelled()`（可选）：用户取消，没有结果反馈来接替——点击后挂了持续提示的
  *   surface 在这里收场。
  *
@@ -87,7 +87,7 @@ export function contentFailedLabel() {
 export async function runContentActionOn(source, actionId, surface) {
     let outcome;
     try {
-        outcome = await runContentAction(source, actionId);
+        outcome = await runContentAction(source, actionId, surface.mainHandoff);
     } catch (error) {
         const failure = normalizeError(error);
         if (failure.code === "cancelled") return surface.cancelled?.();
@@ -100,15 +100,31 @@ export async function runContentActionOn(source, actionId, surface) {
 
 async function presentText({text, message, hint, edit_source: editSource}, surface) {
     const value = String(text ?? "");
+    const current = surface.textIsCurrent ?? (() => true);
+    if (!current()) return;
     if (!value.trim()) {
         return surface.text({message: t("content.no_text"), text: "", hint, editSource, copied: false});
     }
-    try {
-        await copyToClipboard(value);
-    } catch (error) {
-        return surface.failed(normalizeError(error), t("content.copy_failed"));
+
+    let copying = false;
+    async function copy() {
+        if (copying || !current()) return;
+        copying = true;
+        let copied = false;
+        try {
+            await copyToClipboard(value);
+            copied = true;
+        } catch {
+            // 保留结果，用户可编辑全文或直接重试这一次写入。
+        } finally {
+            copying = false;
+        }
+        if (!current()) return;
+        const retryCopy = copied ? undefined : copy;
+        return surface.text({message: copied ? message : t("content.copy_failed"),
+            text: value, hint, editSource, copied, retryCopy});
     }
-    return surface.text({message, text: value, hint, editSource, copied: true});
+    return copy();
 }
 
 /** 提示里的一段文本单行：折叠空白，超过 `max` 截断并加省略号。 */

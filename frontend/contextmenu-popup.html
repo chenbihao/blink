@@ -27,14 +27,23 @@
     }
 
     /** 渲染菜单项（复用窗口时可反复调用）。 */
+    let displayedKeys = [];
     function renderMenu(items) {
-        displayedMenuId = items.find(item => item.menuId)?.menuId || '';
-        displayedGeneration = items.find(item => typeof item.generation === 'number')?.generation ?? null;
         const menuEl = document.getElementById('menu');
-        const focusIndex = menuEl.contains(document.activeElement)
+        const menuId = items.find(item => item.menuId)?.menuId || '';
+        // 同一菜单原地重绘（占位行换成目录行）时，键盘停在原来那一行：按行的 key 找，
+        // 不按位置找——目录行插进来以后，后面的行都会下移。换了一个菜单则从头开始，
+        // 上一个菜单停在哪一行与它无关。
+        const same = !!menuId && menuId === displayedMenuId;
+        const focusIndex = same && menuEl.contains(document.activeElement)
             ? Number(document.activeElement.dataset.action) : null;
+        const held = focusIndex === null ? undefined : displayedKeys[focusIndex];
+        displayedMenuId = menuId;
+        displayedGeneration = items.find(item => typeof item.generation === 'number')?.generation ?? null;
+        displayedKeys = [];
         const fragment = document.createDocumentFragment();
         items.forEach((item, index) => {
+            displayedKeys.push(item.separator ? undefined : item.key);
             if (item.separator) {
                 const sep = document.createElement('div');
                 sep.className = 'context-menu-sep';
@@ -49,7 +58,7 @@
             row.setAttribute('aria-disabled', String(!!item.disabled));
             row.tabIndex = -1;
             row.dataset.action = index;
-            // 菜单项 icon 字段渲染 Lucide 图标（协议保留；当前主窗各菜单已回归纯文本）
+            // 菜单项 icon 字段渲染 Lucide 图标（协议保留；各窗口的菜单现为纯文本）
             if (item.icon) {
                 try { row.appendChild(renderIcon(item.icon)); } catch { /* sprite 未就绪时退化为纯文本 */ }
             }
@@ -87,7 +96,9 @@
         menuEl.replaceChildren(fragment);
         if (items.some(item => item.keyboard) || focusIndex !== null) {
             const rows = enabledRows();
-            (rows.find(row => Number(row.dataset.action) === focusIndex) ?? rows[0])?.focus();
+            // 原地重绘先按 key 找回原来那一行；那一行已不在，才退回原位置或首行。
+            const kept = held && rows.find(row => displayedKeys[Number(row.dataset.action)] === held);
+            (kept ?? rows.find(row => Number(row.dataset.action) === focusIndex) ?? rows[0])?.focus();
         }
         scheduleHeightFit();
     }

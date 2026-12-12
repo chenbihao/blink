@@ -1,0 +1,36 @@
+/* ── 图片查看器（0.31.6）─────────────────────────────────────────────────────
+ * 一张图占一个视口：先适应，滚轮绕指针缩放，放大后可拖拽，双击复位。
+ * 剪贴板预览与快捷面板的钉图预览共用，脚本在 js/shared/image-viewer.js。
+ * 图片的几何由脚本以内联 transform 写入；这里只管视口与说明栏。 */
+
+.image-viewer-viewport {
+    position: relative;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+}
+
+.image-viewer-viewport.is-zoomed { cursor: grab; }
+.image-viewer-viewport.is-dragging { cursor: grabbing; }
+
+.image-viewer-viewport img {
+    display: block;
+    position: absolute;
+    left: 0;
+    top: 0;
+    max-width: none;
+    max-height: none;
+    transform-origin: 0 0;
+    user-select: none;
+    -webkit-user-drag: none;
+}
+
+.image-viewer-caption {
+    margin-top: 6px;
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.7;
+}

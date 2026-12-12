@@ -4,10 +4,12 @@ import {listen} from "../shared/tauri.js";
 import * as view from "./view.js";
 
 /**
- * A row is `{label, run, danger, disabled, icon}` or `{separator: true}`. A row
+ * A row is `{label, run, danger, disabled, key}` or `{separator: true}`. A row
  * that carries `pending` — a promise of the rows that take its place — is shown
  * at once with its own label and swapped in when they arrive, so the rest of the
  * menu never waits on it (the content-action catalog is read from the backend).
+ * A row's `key` names what it does; the menu window keeps the keyboard on the
+ * row with the same key when it is drawn again, wherever that row has moved to.
  * `onClose` runs each time the current menu ends (item chosen, dismissed, or
  * replaced by the next one).
  */
@@ -40,10 +42,10 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         const stamp = {menuId: token.id, generation: token.generation, keyboard: token.keyboard};
         const payload = token.items.map(item => item.separator
             ? {separator: true, ...stamp}
-            : {label: item.label, danger: item.danger, disabled: item.disabled, icon: item.icon, ...stamp});
+            : {label: item.label, danger: item.danger, disabled: item.disabled, key: item.key, ...stamp});
         const rows = token.items.filter(item => !item.separator);
-        const width = Math.min(330, Math.max(174,
-            ...rows.map(({label, icon}) => label.length * 13 + 48 + (icon ? 27 : 0))));
+        // The window is sized for the words alone: a little past the longest line.
+        const width = Math.min(330, Math.max(174, ...rows.map(({label}) => label.length * 13 + 48)));
         const height = rows.length * 31 + (token.items.length - rows.length) * 9 + 14;
         void showQuickPanelMenu(width, height, payload, token.epoch,
             anchor ? [anchor.left, anchor.bottom] : null).catch(error => {
@@ -70,10 +72,11 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
     }
 
     async function open(event, keyboard) {
+        const request = state().epoch;
         // An inline rename commits when this menu takes the window's focus.
         // Wait for that commit so the items come from the resulting layout.
         await idle?.();
-        if (!allowed()) return;
+        if (!isCurrent(request) || !event.target.isConnected || !allowed()) return;
         // A folder's more tile and its empty cells open the folder's own menu.
         const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item],[data-folder]");
         const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup ?? object?.dataset.folder) || null;
@@ -116,8 +119,12 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
                 const selector = `[data-sidebar-item="${CSS.escape(token.shelf)}"]`;
                 const {shelfRoot} = token;
                 const current = shelfRoot?.matches(selector) ? shelfRoot : shelfRoot?.querySelector(selector);
+                // Gone, or not the copy of the image the menu was opened on: nothing is done to it.
                 if (!current || current.dataset.sidebarRevision !== token.shelfRevision) return;
-                current.focus({preventScroll: true});
+                // A card takes the keyboard back before the action runs. The
+                // preview leaves it where the menu found it, and hands it back
+                // to the card when it closes.
+                if (shelfRoot !== view.byId("image-preview")) current.focus({preventScroll: true});
             } else if (token.revision !== state().layout?.revision) return;
             const item = token.items[payload.actionId];
             if (!item?.run || item.disabled) return;
@@ -136,7 +143,9 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         open(event, false);
     });
     document.addEventListener("keydown", event => {
-        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) open(event, true);
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        open(event, true);
     });
     document.addEventListener("pointerdown", close);
     return close;

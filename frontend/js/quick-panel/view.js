@@ -86,18 +86,119 @@ export function resetCanvasExpansion() {
     updateCanvas();
 }
 
+// How long a notice stays, by what it is for (0.31.6): a confirmation goes by
+// itself, a failure a little longer, and an offer with something to click long
+// enough to be taken. Pointing at it, or tabbing into it, stops the clock.
+const NOTICE_MS = {confirmation: 2500, failure: 3500, offer: 6000};
+const feedbackElement = byId("feedback");
+const feedbackDismiss = byId("dismiss-status");
+let feedbackTimer;
+let feedbackDuration = 0;
+let pauseOnHover = false;
+// Which notice is on show. A timer set for an earlier one, or for a panel
+// session that has gone, clears nothing of the one on show now.
+let feedbackSerial = 0;
+// The control the keyboard came from into the notice, for when the notice
+// changes under it or goes away.
+let feedbackReturn;
+// Whether the pointer is over the notice, and whether the keyboard is in it:
+// either stops its clock, and a notice that replaces another inherits both.
+let overNotice = false, inNotice = false;
+
+function stopNotice() {
+    clearTimeout(feedbackTimer);
+    feedbackTimer = undefined;
+}
+
+/** The clock runs only while the notice has time left and neither the pointer nor the keyboard is on it. */
+function keepNotice() {
+    stopNotice();
+    if (!feedbackDuration || inNotice || (pauseOnHover && overNotice)) return;
+    const serial = feedbackSerial;
+    feedbackTimer = setTimeout(() => { if (serial === feedbackSerial) feedback(""); }, feedbackDuration);
+}
+
+/** The keyboard leaves a notice that no longer has what it was on: back to where it came from. */
+function leaveNotice(back) {
+    feedbackReturn = null;
+    if (back && back !== document.body && back.isConnected && !back.closest("[hidden]")) back.focus({preventScroll: true});
+    else focusObject(lastFocus);
+}
+
+/**
+ * Say something at the foot of the panel, above the dock. It covers the grid
+ * there without moving anything, goes by itself after `NOTICE_MS`, and is
+ * replaced by the next thing said — without its clock starting under a pointer
+ * or a keyboard that is still on it.
+ *
+ * A confirmation has no close button: it is on its way out anyway. A failure
+ * and an offer (`actions`, such as Undo) keep one, and an offer stays longest.
+ */
 export function feedback(message, actions = [], error = false) {
-    const element = byId("feedback");
-    const wasFocused = element.contains(document.activeElement);
+    const wasFocused = feedbackElement.contains(document.activeElement);
+    const returnTo = feedbackReturn;
+    stopNotice();
     byId("status").textContent = message;
-    element.hidden = !message;
-    element.toggleAttribute("data-error", error);
+    feedbackElement.hidden = !message;
+    feedbackElement.toggleAttribute("data-error", error);
+    feedbackDismiss.hidden = !error && !actions.length;
     byId("status-actions").replaceChildren(...actions.map(([label, run]) => {
         const control = button(label);
         control.addEventListener("click", run);
         return control;
     }));
-    if (!message && wasFocused) focusObject(lastFocus);
+    // A button the keyboard was on may be gone with what replaced it; nothing
+    // is said when the notice goes, so where the pointer is is for it to say again.
+    if (!message) overNotice = false;
+    inNotice = Boolean(message) && feedbackElement.contains(document.activeElement);
+    if (wasFocused && !inNotice) leaveNotice(returnTo);
+    // Reckoned after the keyboard has been sent on its way: leaving the notice
+    // must not start a clock that is about to be stopped or left stopped.
+    pauseOnHover = actions.length > 0;
+    feedbackDuration = message ? (pauseOnHover ? NOTICE_MS.offer : error ? NOTICE_MS.failure : NOTICE_MS.confirmation) : 0;
+    ++feedbackSerial;
+    keepNotice();
+}
+
+feedbackElement.addEventListener("pointerenter", () => {
+    overNotice = true;
+    if (pauseOnHover) stopNotice();
+});
+feedbackElement.addEventListener("pointerleave", () => {
+    overNotice = false;
+    if (pauseOnHover) keepNotice();
+});
+feedbackElement.addEventListener("focusin", event => {
+    if (!feedbackElement.contains(event.relatedTarget)) feedbackReturn = event.relatedTarget;
+    inNotice = true;
+    stopNotice();
+});
+feedbackElement.addEventListener("focusout", event => {
+    if (feedbackElement.contains(event.relatedTarget)) return;
+    feedbackReturn = null;
+    inNotice = false;
+    keepNotice();
+});
+
+/**
+ * Why the layout cannot be worked on, and the way back from it, kept above the
+ * layout for as long as that is so: it is a state to act on, not a notice that
+ * goes by itself. `action` is a `[label, run]` pair, or none when there is
+ * nothing to do here but restart or upgrade.
+ */
+export function recovery(state) {
+    const banner = byId("recovery");
+    const restore = byId("recovery-restore");
+    const wasFocused = document.activeElement === restore;
+    banner.hidden = !state;
+    byId("recovery-message").textContent = state?.message ?? "";
+    // The same button is drawn again each time: one handler, not one more.
+    restore.hidden = !state?.action;
+    restore.onclick = null;
+    if (state?.action) {
+        button(state.action[0], null, true, restore);
+        restore.onclick = () => state.action[1]();
+    } else if (wasFocused) focusObject();
 }
 
 let lastFocus = null;

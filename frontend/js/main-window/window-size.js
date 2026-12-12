@@ -28,6 +28,10 @@ export function acceptsWindowRevision(nextRevision) {
     return Number.isSafeInteger(nextRevision) && nextRevision >= revision;
 }
 
+export function visibleWindowRevision() {
+    return windowVisible ? revision : null;
+}
+
 /** 后端是可见性真源；返回 false 表示旧事件，调用方须连同 UI 复位一起丢弃。 */
 export function setWindowVisibility(visible, nextRevision) {
     if (!acceptsWindowRevision(nextRevision)) return false;

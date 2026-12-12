@@ -42,7 +42,11 @@ async function setup(initialRefs, overrides = {}) {
         listen: (name, callback) => events.set(name, callback),
         // api.js 的两个封装：走同一份 invoke 记录（含测试覆盖的 invoke）。
         getContentActions: source => context.invoke('content_actions', {source}),
-        runContentAction: (source, actionId) => context.invoke('run_content_action', {source, actionId}),
+        runContentAction: (source, actionId, handoff) =>
+            context.invoke('run_content_action', {source, actionId, confirm: handoff?.confirm}),
+        confirmContentHandoff: (ticket, current) => context.invoke('confirm_content_handoff', {ticket, current}),
+        visibleWindowRevision: () => 1,
+        getSelectedIndex: () => 0,
         recordClipboardHit: () => Promise.resolve(),
         invoke: async (command, args) => {
             ipc.push({command, args});
@@ -227,14 +231,18 @@ test('未声明操作的新类型单选只提供取消选择，不猜测删除�
     assert.equal(menu[0].label, 'menu.deselect');
 });
 
-test('内容动作的让位不由前端隐藏主窗（后端执行器开窗前隐藏、失败时恢复），列表与预览发起都一样', async () => {
+test('取料后核对选区再让位，关闭的预览不影响核对', async () => {
     // 列表条目上发起。
     let finish;
     const h = await setup([{kind: 'image', id: 'old'}]);
     h.content.outcome = () => new Promise(resolve => {finish = resolve;});
     h.open([], '', true);
     choose(h, await h.settled(), '编辑图片');
-    finish({kind: 'handoff'});
+    const old = h.ipc.find(call => call.command === 'run_content_action');
+    h.refs = [imageRef];
+    await old.args.confirm(41);
+    assert.equal(h.ipc.at(-1).args.current, false, '取料期间换了选区，原动作不能让位');
+    finish(Promise.reject({code: 'cancelled', message: '已取消'}));
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(h.calls, [], '前端不再各自隐藏主窗');
 
@@ -242,8 +250,13 @@ test('内容动作的让位不由前端隐藏主窗（后端执行器开窗前�
     let finishPreview;
     const previewed = await setup([imageRef]);
     previewed.content.outcome = () => new Promise(resolve => {finishPreview = resolve;});
-    previewed.openPreview(imageRef, imageActions, '', () => true);
+    let previewOpen = true;
+    previewed.openPreview(imageRef, imageActions, '', () => previewOpen);
     choose(previewed, await previewed.settled(), '编辑图片');
+    previewOpen = false;
+    const current = previewed.ipc.find(call => call.command === 'run_content_action');
+    await current.args.confirm(42);
+    assert.equal(previewed.ipc.at(-1).args.current, true, '条目与选区未变，允许原动作让位');
     finishPreview({kind: 'handoff'});
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(previewed.calls, []);

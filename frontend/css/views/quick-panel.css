@@ -658,7 +658,40 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     box-shadow: 0 4px 18px var(--shadow);
 }
 .qp-feedback[data-error] #status { color: var(--warning); }
+.qp-feedback #status { min-width: 0; overflow-wrap: anywhere; }
 #status-actions { display: flex; flex-wrap: wrap; }
+#status-actions:empty { display: none; }
+/* While a preview is on show, a notice stops short of it: the preview's own
+   actions stay within reach, in a narrow window too, where the two share a row. */
+.qp-window:has(#image-preview:not([hidden])) .qp-feedback {
+    --qp-preview-width: min(390px, calc(100% - 2 * var(--qp-gutter) - var(--qp-sidebar-width)));
+    max-width: calc(100% - var(--qp-sidebar-width) - var(--qp-preview-width) - 4 * var(--qp-gutter));
+}
+:root[data-narrow] .qp-window:has(#image-preview:not([hidden])) .qp-feedback {
+    --qp-preview-width: min(390px, max(210px, calc(100% - 2 * var(--qp-gutter) - var(--qp-sidebar-width))));
+    left: calc(2 * var(--qp-gutter) + var(--qp-preview-width));
+    max-width: calc(100% - var(--qp-preview-width) - 4 * var(--qp-gutter));
+}
+
+/* Why the layout cannot be worked on, and the way back from that. It takes a
+   row of the layout's own space above the layout for as long as that is so. */
+.qp-recovery {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+    margin-bottom: var(--space-xs);
+    padding: var(--space-2xs) var(--space-xs) var(--space-2xs) var(--space-sm);
+    border: 1px solid var(--qp-line);
+    border-radius: var(--qp-control-radius);
+    color: var(--warning);
+    background: var(--bg);
+}
+.qp-recovery span { flex: 1; min-width: 0; }
+.qp-recovery button { flex: none; color: var(--text); background: var(--surface); }
+.qp-content:has(> .qp-recovery:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
+.qp-content:has(> .qp-recovery:not([hidden])) > .qp-image-preview,
+:root[data-narrow] .qp-content:has(> .qp-recovery:not([hidden])) > .qp-sidebar { grid-row: 2; }
 
 /* Center modal: only for tasks that do not depend on the grid behind them. */
 .qp-dialog {

@@ -1,4 +1,5 @@
 import {getQuickPanelImage} from "../shared/api.js";
+import {createImageViewer} from "../shared/image-viewer.js";
 import {button, byId} from "./view.js";
 import {tr} from "./strings.js";
 
@@ -10,136 +11,264 @@ const closeButton = byId("preview-image-close");
 const imageKey = ({id, version}) => `${id}:${version}`;
 export const imageTitle = image => tr("imageTitle", image);
 
-export function createImagePreview({epoch, act, focus, isDialogOpen}) {
+// How long the pointer rests on a card before its image shows, and how long
+// it may be off a hovered preview before that closes.
+const SHOW_DELAY = 180;
+const LEAVE_DELAY = 240;
+// The thumbnails kept in memory for the list and for hovering.
+const THUMBNAILS = 24;
+
+/**
+ * The preview of a stashed image, over the grid beside the list.
+ *
+ * Hovering a card shows its thumbnail in the shared image viewer; opening a
+ * preview on purpose (a click, or Preview in the menu) keeps it on screen and
+ * reads the original. If the original cannot be read the thumbnail stays and
+ * the preview offers to try again.
+ *
+ * What the panel does around it is the sidebar's: `act` runs an action on the
+ * image, `focus` returns the keyboard to the list once the preview closes,
+ * `visible` says whether the image is on show on the desktop, and
+ * `isDialogOpen` whether a dialog has the panel.
+ */
+export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
+    // The image on show and all that has been loaded for it.
     let current, hover, opening, closing;
     // The preview a menu was opened on: the image stays on show only while that menu exists.
     let menuHeld = null;
-    // Whether the pointer is over the preview right now.
-    let hovered = false;
+    // Whether the pointer is over the preview, and whether a drag of the picture is under way.
+    let hovered = false, dragging = false;
     const thumbnails = new Map();
 
+    /** A stashed image's thumbnail, fetched once and shared by the list and the preview. */
     function thumbnail(image) {
         const key = imageKey(image);
         if (thumbnails.has(key)) return thumbnails.get(key);
         const pending = getQuickPanelImage(epoch(), image, true).then(bytes => new Blob([bytes], {type: "image/png"}));
         thumbnails.set(key, pending);
-        if (thumbnails.size > 24) thumbnails.delete(thumbnails.keys().next().value);
+        if (thumbnails.size > THUMBNAILS) thumbnails.delete(thumbnails.keys().next().value);
         void pending.catch(() => {
             if (thumbnails.get(key) === pending) thumbnails.delete(key);
         });
         return pending;
     }
 
-    function clearFrame() {
-        const img = frame.querySelector("img");
-        if (img) URL.revokeObjectURL(img.src);
-        frame.replaceChildren();
-        delete frame.dataset.mode;
+    /** Let a loaded picture go: nothing refers to its bytes after this. */
+    function release(img) {
+        img.onload = img.onerror = null;
+        URL.revokeObjectURL(img.src);
     }
 
-    function showBlob(blob, mode) {
-        clearFrame();
-        const img = new Image();
-        img.alt = "";
-        img.src = URL.createObjectURL(blob);
-        frame.dataset.mode = mode;
-        frame.append(img);
-        frame.scrollTo(0, 0);
+    /** Read `bytes` as a picture. Whoever asked lets it go with `release`. */
+    function decode(bytes) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.alt = "";
+            img.onload = () => resolve(img);
+            img.onerror = () => {
+                release(img);
+                reject(new Error("image_decode_failed"));
+            };
+            img.src = URL.createObjectURL(bytes);
+        });
+    }
+
+    // A result is its preview's only while that preview is on show in the session that asked.
+    const stale = token => current !== token || epoch() !== token.epoch;
+
+    /** Draw the picture to the room the frame has now, less what the viewer takes around it. */
+    function fit(token) {
+        const room = [frame.clientWidth, frame.clientHeight];
+        if (!token.viewer || (token.room && room[0] === token.room[0] && room[1] === token.room[1])) return;
+        // The caption under the picture, and the space above it: a margin is
+        // not part of the caption's own height, so the whole viewer is measured.
+        const chrome = (token.viewer.root.offsetHeight ?? 0) - (token.viewer.viewport.offsetHeight ?? 0);
+        token.room = room;
+        token.viewer.refit(room[0], Math.max(1, room[1] - chrome));
+    }
+
+    /** Put a loaded picture in the frame. */
+    function mount(token, img) {
+        token.picture = img;
+        token.viewer = createImageViewer(img, {
+            width: frame.clientWidth, maxHeight: frame.clientHeight,
+            // A thumbnail's pixels are not the image's: how much of the image is
+            // on show is worth saying only once the original is.
+            describe: scale => [token.shown === "original" ? `${Math.round(scale * 100)}%` : "", tr("imageControls")],
+            onDragStart() { dragging = true; clearTimeout(opening); clearTimeout(closing); },
+            // The drag is over: a hovered preview goes back to closing by itself.
+            onDragEnd() { dragging = false; if (!hovered) leave(); },
+        });
+        frame.replaceChildren(token.viewer.root);
+        fit(token);
+    }
+
+    /** The picture on show, and everything still loading for it, is dropped. */
+    function drop() {
+        const token = current;
+        current = null;
+        token?.viewer?.dispose();
+        if (token?.picture) release(token.picture);
+        frame.replaceChildren();
+        actions.replaceChildren();
+    }
+
+    /** Read the picture again, in the preview's own way. */
+    function retry(token) {
+        if (stale(token)) return;
+        if (token.picture) return void loadOriginal(token);
+        void showThumbnail(token);
+        // Only a preview opened on purpose reads the original.
+        if (token.locked) void loadOriginal(token);
+    }
+
+    /** What can be done with the image on show, and what to do about a picture that did not load. */
+    function bar(token) {
+        const held = actions.contains(document.activeElement) ? document.activeElement.dataset.act : null;
+        const controls = [];
+        const add = (name, label, run) => {
+            const control = button(label);
+            control.dataset.act = name;
+            control.addEventListener("click", run);
+            controls.push(control);
+        };
+        if (token.failure) {
+            const note = document.createElement("span");
+            note.className = "qp-preview-notice";
+            note.setAttribute("role", "status");
+            note.textContent = tr(token.failure === "original" && token.picture ? "originalUnreadable" : "imageUnreadable");
+            controls.push(note);
+            add("retry", tr("retry"), () => retry(token));
+        }
+        add("copy", tr("copyImage"), () => void act(token.image, "copy"));
+        // The same state the card's menu goes by: an image already on the desktop is gone to, not put back.
+        token.onDesktop = visible(token.image.id);
+        add("restore", tr(token.onDesktop ? "focusDesktopImage" : "restoreDesktopImage"),
+            () => void act(token.image, "restore"));
+        actions.replaceChildren(...controls);
+        if (held) (actions.querySelector(`[data-act="${held}"]`) ?? frame).focus({preventScroll: true});
+    }
+
+    /** A picture that did not load is said in the preview, with a way to try again. */
+    function setFailure(token, value) {
+        token.failure = value;
+        bar(token);
+        // The notice takes a line of its own: the picture is drawn to what is left.
+        fit(token);
+    }
+
+    async function showThumbnail(token) {
+        if (token.loadingThumbnail) return;
+        token.loadingThumbnail = true;
+        try {
+            const blob = await thumbnail(token.image);
+            if (stale(token) || token.shown === "original") return;
+            const img = await decode(blob);
+            // The original may have got here first: the thumbnail has nothing left to show.
+            if (stale(token) || token.shown === "original") return release(img);
+            token.shown = "thumbnail";
+            mount(token, img);
+            if (token.failure) {
+                if (token.failure === "thumbnail") token.failure = null;
+                bar(token);
+                fit(token);
+            }
+        } catch {
+            if (!stale(token) && token.shown !== "original" && !token.failure) setFailure(token, "thumbnail");
+        } finally {
+            token.loadingThumbnail = false;
+        }
+    }
+
+    /** The original, for a preview opened on purpose. It takes the thumbnail's place without moving the view. */
+    async function loadOriginal(token) {
+        if (token.loadingOriginal) return;
+        token.loadingOriginal = true;
+        try {
+            const bytes = await getQuickPanelImage(token.epoch, token.image, false);
+            if (stale(token)) return;
+            const img = await decode(new Blob([bytes], {type: "image/png"}));
+            if (stale(token)) return release(img);
+            const shown = token.viewer?.image;
+            token.shown = "original";
+            if (token.viewer) {
+                token.viewer.setImage(img);
+                if (shown) release(shown);
+                token.picture = img;
+            }
+            token.failure = null;
+            if (!token.viewer) mount(token, img);
+            // A notice that went away gives the picture its line back; if
+            // nothing moved, the view the user had stays as it is.
+            bar(token);
+            fit(token);
+        } catch {
+            // What there is to show stays on show: the thumbnail if it arrived, a notice otherwise.
+            if (!stale(token)) setFailure(token, "original");
+        } finally {
+            token.loadingOriginal = false;
+        }
     }
 
     function leave() {
         clearTimeout(opening);
         clearTimeout(closing);
         hover = null;
-        if (current && !current.locked && current !== menuHeld) closing = setTimeout(() => close(), 240);
+        // A preview that was opened on purpose, that a menu is about, or whose
+        // picture is being dragged stays; a hovered one closes after a buffer.
+        if (current && !current.locked && current !== menuHeld && !dragging) closing = setTimeout(() => close(), LEAVE_DELAY);
     }
 
-    function close(restoreFocus = false) {
-        const wasOpen = Boolean(current);
-        const id = current?.image.id;
-        current = hover = menuHeld = null;
+    /** The keyboard goes back to the image's card unless the caller says not to. */
+    function close(restoreFocus = preview.contains(document.activeElement)) {
+        const token = current;
+        const back = restoreFocus && token != null;
+        drop();
+        hover = menuHeld = null;
         clearTimeout(opening);
         clearTimeout(closing);
         preview.hidden = true;
         // Without an image on show the preview is no longer the menu's object.
         delete preview.dataset.sidebarItem;
         delete preview.dataset.sidebarRevision;
-        clearFrame();
-        if (restoreFocus && id != null) focus(`image:${id}`);
-        return wasOpen;
+        if (back) focus(token.image.id);
+        return token != null;
     }
 
     function label() {
         button(tr("close"), "x", false, closeButton);
         frame.setAttribute("aria-label", tr("previewImage"));
-        if (current) {
-            title.textContent = imageTitle(current.image);
-            updateActions(current);
-        }
+        if (!current) return;
+        title.textContent = imageTitle(current.image);
+        bar(current);
     }
 
-    function updateActions(token) {
-        const original = button(tr(token.mode === "original" ? "imageFit" : "imageOriginal"));
-        original.disabled = token.loading;
-        original.addEventListener("click", async () => {
-            token.locked = true;
-            clearTimeout(closing);
-            const mode = token.mode === "original" ? "fit" : "original";
-            token.loading = true;
-            original.disabled = true;
-            try {
-                const blob = mode === "fit"
-                    ? await thumbnail(token.image)
-                    : new Blob([await getQuickPanelImage(token.epoch, token.image, false)], {type: "image/png"});
-                if (current !== token || epoch() !== token.epoch) return;
-                token.mode = mode;
-                showBlob(blob, mode);
-            } catch {
-                if (current === token && epoch() === token.epoch) {
-                    clearFrame();
-                    frame.textContent = tr("imageUnreadable");
-                }
-            } finally {
-                if (current === token && epoch() === token.epoch) {
-                    token.loading = false;
-                    updateActions(token);
-                    actions.firstElementChild?.focus({preventScroll: true});
-                }
-            }
-        });
-        const copy = button(tr("copyImage"));
-        copy.addEventListener("click", () => void act(token.image, "copy"));
-        const restore = button(tr("showDesktopImage"));
-        restore.addEventListener("click", () => void act(token.image, "restore"));
-        actions.replaceChildren(original, copy, restore);
-    }
-
-    async function open(image, locked = false) {
+    function open(image, locked = false) {
         if (!epoch() || isDialogOpen()) return;
         clearTimeout(opening);
         clearTimeout(closing);
         if (current && imageKey(current.image) === imageKey(image)) {
-            if (locked) {
+            if (locked && !current.locked) {
+                // A hovered image made a point of: it stays, and the original is read for it.
                 current.locked = true;
                 closeButton.focus({preventScroll: true});
+                if (current.shown !== "original") void loadOriginal(current);
             }
             return;
         }
-        const token = current = {image, epoch: epoch(), locked, mode: "fit", loading: false};
+        drop();
+        const token = current = {image, epoch: epoch(), locked, shown: null, failure: null, viewer: null, picture: null};
         preview.hidden = false;
         // The context menu reads the preview as the image it shows, the same
         // identity and revision a card in the list carries.
         preview.dataset.sidebarItem = `image:${image.id}`;
         preview.dataset.sidebarRevision = image.version;
-        clearFrame();
-        label();
+        title.textContent = imageTitle(image);
+        bar(token);
         if (locked) closeButton.focus({preventScroll: true});
-        try {
-            const blob = await thumbnail(image);
-            if (current === token && epoch() === token.epoch && token.mode === "fit") showBlob(blob, "fit");
-        } catch {
-            if (current === token && epoch() === token.epoch && token.mode === "fit") frame.textContent = tr("imageUnreadable");
-        }
+        void showThumbnail(token);
+        // Only a preview opened on purpose reads the original.
+        if (locked) void loadOriginal(token);
     }
 
     /** Keep the image on show until the menu opened on it is done; hover closing takes over after. */
@@ -155,13 +284,13 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
     }
 
     function enter(image) {
-        if (current?.locked || menuHeld || isDialogOpen()) return;
+        if (current?.locked || menuHeld || dragging || isDialogOpen()) return;
         clearTimeout(opening);
         clearTimeout(closing);
         const token = hover = {image, epoch: epoch()};
         opening = setTimeout(() => {
-            if (hover === token && epoch() === token.epoch) void open(image);
-        }, 180);
+            if (hover === token && epoch() === token.epoch) open(image);
+        }, SHOW_DELAY);
     }
 
     preview.addEventListener("pointerenter", () => {
@@ -180,8 +309,13 @@ export function createImagePreview({epoch, act, focus, isDialogOpen}) {
 
     return {
         enter, leave, open, close, thumbnail, label, lock, unlock,
+        /** The frame changed size under the preview, as after the window was resized. */
+        refit() { if (current) fit(current); },
         reconcile(images) {
-            if (current && !images.some(image => imageKey(image) === imageKey(current.image))) close(false);
+            if (!current) return;
+            if (!images.some(image => imageKey(image) === imageKey(current.image))) close();
+            // Whether the image is on the desktop decides what the bar offers.
+            else if (visible(current.image.id) !== current.onDesktop) bar(current);
         },
         reset() {
             close(false);

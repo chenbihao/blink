@@ -1,6 +1,5 @@
 use super::{
-    LABEL, ShowIntent, blocking, panel, request_with, require_panel,
-    sidebar_store::{ImagePlacement, SidebarError, StagedImage},
+    LABEL, blocking, panel, require_panel, sidebar_store::{ImagePlacement, SidebarError},
 };
 use crate::{
     app::window_orchestrator::on_ui,
@@ -13,12 +12,8 @@ use std::{
     io::Cursor,
     sync::{Arc, Mutex},
 };
-use tauri::{
-    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, ipc::Response,
-};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, ipc::Response};
 
-const RECEIPT_WINDOW: &str = "quick-panel-receipt";
-const RECEIPT_SIZE: (f64, f64) = (340.0, 94.0);
 const THUMBNAIL_EDGE: u32 = 768;
 
 #[derive(Clone)]
@@ -28,24 +23,10 @@ struct LivePin {
     version: u64,
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct Receipt {
-    id: u64,
-    version: u64,
-}
-
-#[derive(Default)]
-struct ReceiptState {
-    ready: bool,
-    current: Option<Receipt>,
-    origin: Option<(i32, i32)>,
-}
-
 #[derive(Default)]
 pub(super) struct ImageShelf {
     gate: tokio::sync::Mutex<()>,
     live: Mutex<HashMap<u64, LivePin>>,
-    receipt: Mutex<ReceiptState>,
 }
 
 impl ImageShelf {
@@ -109,12 +90,28 @@ fn make_thumbnail(png: &[u8]) -> Result<((u32, u32), Vec<u8>), String> {
     Ok((dimensions, bytes.into_inner()))
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StageOutcome {
     Staged,
     StillOnDesktop,
     WindowChanged,
+}
+
+impl StageOutcome {
+    /// 副本落盘之后原钉图的去向。此时图片已在面板钉图区，原窗只在自己仍是
+    /// 被暂存的那张图时让开。
+    fn after_hiding(close: Result<bool, &str>, was_visible: bool) -> Self {
+        // 收起成功，或原本就不在桌面上。
+        if matches!(close, Ok(true)) || !was_visible {
+            return Self::Staged;
+        }
+        match close {
+            // 窗口还在，但显示的已不是被暂存的那张图。
+            Ok(_) => Self::WindowChanged,
+            Err(_) => Self::StillOnDesktop,
+        }
+    }
 }
 
 #[tauri::command]
@@ -176,29 +173,21 @@ pub async fn quick_panel_stage_image(
     );
     let id = saved.id;
     let result = on_ui(&app, move |app| {
+        // 副本此时已落盘，原窗让开。原窗消失、图片出现在面板钉图区，就是全部
+        // 确认：不弹出任何窗口，也不唤起面板。
         let source = app.get_webview_window(&label);
         let visible_before_close = source
             .as_ref()
             .is_some_and(|window| window.is_visible().unwrap_or(false));
-        let focused_before_close = source.is_some_and(|window| window.is_focused().unwrap_or(false));
         let close = window::close_pin_if_current(app, &label, source_session, version);
-        if matches!(close, Ok(true)) || !visible_before_close {
-            if window::is_app_exiting() {
-                return Ok(StageOutcome::Staged);
-            }
-            if let Err(error) = show_receipt(app, &saved) {
-                tracing::warn!(id, %error, "quick panel image receipt failed");
-                if focused_before_close {
-                    request_with(app, Some(ShowIntent::SidebarImage { id }));
-                }
-            }
-            return Ok(StageOutcome::Staged);
-        }
-        if let Err(error) = close {
+        let outcome = StageOutcome::after_hiding(
+            close.as_ref().map_err(|error| error.as_str()).copied(),
+            visible_before_close,
+        );
+        if visible_before_close && let Err(error) = &close {
             tracing::warn!(id, %error, "quick panel image saved but pin hide failed");
-            return Ok(StageOutcome::StillOnDesktop);
         }
-        Ok(StageOutcome::WindowChanged)
+        Ok(outcome)
     })
     .await;
     sidebar_changed(&app);
@@ -245,8 +234,8 @@ pub(crate) async fn panel_image_png(
 
 /// 按内容暂存——内容动作 `stage_quick_panel_image` 的宿主实现。
 ///
-/// 与贴图暂存命令不同：没有原贴图可关闭，也不弹暂存回执（调用方按内容动作的
-/// 结果策略给轻提示）。落点取光标所在显示器的工作区中心，按原始尺寸还原。
+/// 与贴图暂存命令不同：没有原贴图可收起，也不知道图片原来在哪；结果由调用方
+/// 按内容动作的结果策略提示。落点取光标所在显示器的工作区中心，按原始尺寸还原。
 pub(crate) async fn stage_image_by_content(app: &AppHandle, png: Vec<u8>) -> Result<u64, String> {
     let state = panel(app);
     let _gate = state.image_shelf.gate.lock().await;
@@ -443,116 +432,35 @@ fn focus_live(
     Ok(true)
 }
 
-fn show_receipt(app: &AppHandle, saved: &StagedImage) -> Result<(), String> {
-    let panel = panel(app);
-    let mut receipt = panel.image_shelf.receipt.lock().unwrap();
-    receipt.current = Some(Receipt {
-        id: saved.id,
-        version: saved.version,
-    });
-    receipt.origin = Some((saved.placement.x, saved.placement.y));
-    if app.get_webview_window(RECEIPT_WINDOW).is_none() {
-        receipt.ready = false;
-        let window = WebviewWindowBuilder::new(
-            app,
-            RECEIPT_WINDOW,
-            WebviewUrl::App("quick-panel-receipt.html".into()),
-        )
-        .title("Blink")
-        .inner_size(RECEIPT_SIZE.0, RECEIPT_SIZE.1)
-        .decorations(false)
-        .resizable(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .visible(false)
-        .build()
-        .map_err(|error| error.to_string())?;
-        let handle = app.clone();
-        window.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && !window::is_app_exiting()
-            {
-                api.prevent_close();
-                let _ = dismiss_receipt(&handle, None);
-            }
-        });
-    }
-    present_receipt(app, &receipt)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn present_receipt(app: &AppHandle, state: &ReceiptState) -> Result<(), String> {
-    let (Some(receipt), true) = (state.current, state.ready) else {
-        return Ok(());
-    };
-    let view = app
-        .get_webview_window(RECEIPT_WINDOW)
-        .ok_or("window_missing")?;
-    let value = serde_json::to_string(&receipt).map_err(|error| error.to_string())?;
-    view.eval(format!("window.showStageReceipt?.({value})"))
-        .map_err(|error| error.to_string())?;
-    let (x, y, width, height) =
-        window::clamp_context_menu_at(RECEIPT_SIZE.0, RECEIPT_SIZE.1, state.origin);
-    if let Ok(hwnd) = view.hwnd() {
-        let hwnd = windows::Win32::Foundation::HWND(hwnd.0 as _);
-        window::place_at_physical(hwnd, x, y, width, height);
-        window::enable_rounded_corners(hwnd);
+    // 副本落盘后原钉图的去向：三种结果都保证图片找得回——在桌面，或在面板钉图区。
+    #[test]
+    fn a_pin_that_stepped_aside_is_staged() {
+        assert_eq!(StageOutcome::after_hiding(Ok(true), true), StageOutcome::Staged);
     }
-    view.show().map_err(|error| error.to_string())
-}
 
-fn dismiss_receipt(app: &AppHandle, expected: Option<u64>) -> Result<(), String> {
-    let panel = panel(app);
-    let mut receipt = panel.image_shelf.receipt.lock().unwrap();
-    if expected.is_some_and(|version| receipt.current.is_none_or(|item| item.version != version)) {
-        return Ok(());
+    #[test]
+    fn a_pin_already_out_of_sight_is_staged_whatever_closing_it_says() {
+        assert_eq!(StageOutcome::after_hiding(Ok(false), false), StageOutcome::Staged);
+        assert_eq!(
+            StageOutcome::after_hiding(Err("hide failed"), false),
+            StageOutcome::Staged
+        );
     }
-    if let Some(view) = app.get_webview_window(RECEIPT_WINDOW) {
-        view.hide().map_err(|error| error.to_string())?;
-    }
-    receipt.current = None;
-    Ok(())
-}
 
-#[tauri::command]
-pub async fn quick_panel_receipt_ready(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != RECEIPT_WINDOW {
-        return Err("wrong_window".into());
+    #[test]
+    fn a_pin_that_will_not_close_stays_on_the_desktop() {
+        assert_eq!(
+            StageOutcome::after_hiding(Err("hide failed"), true),
+            StageOutcome::StillOnDesktop
+        );
     }
-    on_ui(window.app_handle(), |app| {
-        let panel = panel(app);
-        let mut receipt = panel.image_shelf.receipt.lock().unwrap();
-        receipt.ready = true;
-        present_receipt(app, &receipt)
-    })
-    .await
-}
 
-#[tauri::command]
-pub async fn quick_panel_receipt_action(
-    window: WebviewWindow,
-    version: u64,
-    action: String,
-) -> Result<(), String> {
-    if window.label() != RECEIPT_WINDOW {
-        return Err("wrong_window".into());
+    #[test]
+    fn a_pin_that_moved_on_to_another_image_is_said_to_have_changed() {
+        assert_eq!(StageOutcome::after_hiding(Ok(false), true), StageOutcome::WindowChanged);
     }
-    let app = window.app_handle().clone();
-    let state = panel(&app);
-    let _gate = state.image_shelf.gate.lock().await;
-    let current = state
-        .image_shelf
-        .receipt
-        .lock()
-        .unwrap()
-        .current
-        .filter(|item| item.version == version)
-        .ok_or("old_session")?;
-    match action.as_str() {
-        "view" => request_with(&app, Some(ShowIntent::SidebarImage { id: current.id })),
-        "restore" => restore(&app, current.id, version, None).await?,
-        "dismiss" => {}
-        _ => return Err("invalid_action".into()),
-    }
-    on_ui(&app, move |app| dismiss_receipt(app, Some(version))).await
 }

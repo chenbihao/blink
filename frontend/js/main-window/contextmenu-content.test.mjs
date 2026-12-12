@@ -52,7 +52,7 @@ async function setup(options = {}) {
     const actions = 'actions' in options ? options.actions : catalogs[ref.kind];
     let selection = (refs ?? [ref]).map(item => ({...item}));
     // 选择集变化推进 revision：派生会话按 epoch + revision 判定快照是否仍有效。
-    let revision = 7;
+    let revision = 7, windowRevision = 7, visible = true, displayed;
     // content.recognized* 的标点在模板里（与 i18n zh / en 同文），随 h.lang 切换。
     let lang = 'zh';
     const recognizedTemplates = {
@@ -73,7 +73,12 @@ async function setup(options = {}) {
         document: {addEventListener: (name, callback) => events.set(name, callback)},
         listen: (name, callback) => events.set(name, callback),
         getContentActions: source => context.invoke('content_actions', {source}),
-        runContentAction: (source, actionId) => context.invoke('run_content_action', {source, actionId}),
+        runContentAction: (source, actionId, handoff) =>
+            context.invoke('run_content_action', {source, actionId, confirm: handoff?.confirm}),
+        confirmContentHandoff: (ticket, current) => context.invoke('confirm_content_handoff', {ticket, current}),
+        acceptsWindowRevision: next => Number.isSafeInteger(next) && next >= windowRevision,
+        visibleWindowRevision: () => visible ? windowRevision : null,
+        getSelectedIndex: () => 0,
         recordClipboardHit: id => {calls.push({id: 'hit', ref: id}); return Promise.resolve();},
         copyToClipboard: async text => context.invoke('copy_to_clipboard', {text}),
         openContentEditor: async request => {calls.push({id: 'editor', request});},
@@ -87,6 +92,7 @@ async function setup(options = {}) {
                 if (failure) throw failure;
                 return typeof outcome === 'function' ? outcome(args) : outcome;
             }
+            if (command === 'get_main_window_layout_state') return {revision: windowRevision, visible};
         },
         normalizeError: error => error?.code ? error : {code: 'unknown_error', message: String(error), retryable: false},
         runBuiltinAction: async () => calls.push({id: 'run_builtin_action'}),
@@ -100,8 +106,16 @@ async function setup(options = {}) {
         getLang: () => 'zh', parseColor: () => null, resultsEl: {contains: () => true}, queryEl: {},
         activateItem: () => calls.push({id: 'activate'}),
         hideWindow: () => calls.push({id: 'hide'}),
-        showFeedback: (message, options) => calls.push({id: 'feedback', message, options}),
-        dismissFeedback: () => calls.push({id: 'dismiss'}),
+        showFeedback: (message, options) => {
+            const feedback = {id: 'feedback', message, options};
+            displayed = feedback;
+            calls.push(feedback);
+            return () => {
+                if (displayed !== feedback) return;
+                displayed = undefined;
+                calls.push({id: 'dismiss'});
+            };
+        },
         showActionError: (action, error) => calls.push({id: 'error', action, error}),
         console, Promise, Math, Date, JSON, setTimeout, clearTimeout,
         ...overrides,
@@ -112,6 +126,11 @@ async function setup(options = {}) {
     await Promise.resolve();
     return {
         events, ipc, calls, context,
+        window(next, shown) {
+            windowRevision = next;
+            visible = shown;
+            events.get(shown ? 'shown' : 'hidden')({payload: {revision: next}});
+        },
         set refs(value) {selection = value.map(item => ({...item})); revision += 1;},
         set lang(value) {lang = value;},
         /** 右键指定条目（缺省为本会话的条目）。 */
@@ -292,16 +311,6 @@ test('没有识别到文字：不写剪贴板，给信息提示', async () => {
     await h.choose('识别文字');
     assert.ok(!h.ipc.some(call => call.command === 'copy_to_clipboard'));
     assert.deepEqual(plain(h.calls), [{id: 'feedback', message: 'content.no_text', options: {type: 'info'}}]);
-});
-
-test('写剪贴板失败按复制失败提示，不谎报已复制', async () => {
-    const h = await setup({
-        outcome: {kind: 'text', text: '文字', message: '已识别文字并复制',
-            edit_source: {kind: 'capability_result', capabilityId: 'ocr_image'}},
-        overrides: {copyToClipboard: async () => {throw 'clipboard busy';}},
-    });
-    await h.choose('识别文字');
-    assert.deepEqual(plain(h.calls), [{id: 'feedback', message: 'content.copy_failed', options: {type: 'error'}}]);
 });
 
 test('目录返回空或异常形态时还原基础菜单；读取失败显示不可点击失败态', async () => {
@@ -668,6 +677,74 @@ test('转写为文字：点击先给持续提示，转写文本写入剪贴板�
     assert.deepEqual(plain(h.calls.find(call => call.id === 'editor').request),
         {body: '  第一句。\n第二句。  ', source: editSource});
     assert.ok(!h.calls.some(call => call.id === 'dismiss'), '结果提示直接接替持续提示');
+});
+
+test('重新唤起后，迟到的转写不写剪贴板、不覆盖新任务', async () => {
+    const complete = new Map();
+    const second = {kind: 'file', id: 'f2'};
+    const h = await setup({ref: fileRef, actions: audioCatalog,
+        outcome: ({source}) => new Promise(resolve => complete.set(source.entry.id, resolve))});
+    await h.choose('转写为文字');
+    h.window(8, false);
+    h.window(9, true);
+    h.refs = [second];
+    h.open(second);
+    await h.settle();
+    const row = h.items().find(item => item.label === '转写为文字');
+    const actionId = h.items().findIndex(item => item.label === row.label);
+    h.events.get('action')({payload: {actionId, menuId: row.menuId, generation: row.generation}});
+    await h.settle();
+    const calls = h.calls.length;
+    complete.get(fileRef.id)({kind: 'text', message: '已转写并复制', text: '旧结果'});
+    await h.settle();
+    assert.equal(h.calls.length, calls, '旧动作不结束新的持续提示');
+    assert.ok(!h.ipc.some(call => call.command === 'copy_to_clipboard'));
+
+    complete.get(second.id)({kind: 'text', message: '已转写并复制', text: '新结果'});
+    await h.settle();
+    assert.deepEqual(h.ipc.filter(call => call.command === 'copy_to_clipboard').map(call => call.args.text), ['新结果']);
+});
+
+test('让位失败只在本次恢复的主窗提示', async () => {
+    for (const [revision, displaysError] of [[9, true], [11, false]]) {
+        let reject;
+        const h = await setup({outcome: () => new Promise((_, fail) => {reject = fail;})});
+        await h.choose('编辑图片');
+        h.window(8, false);
+        h.window(revision, true);
+        reject({code: 'editor_busy', message: '已有编辑任务', detail: {restored_main_revision: 9}});
+        await h.settle();
+        assert.equal(h.calls.some(call => call.id === 'error' && call.error.code === 'editor_busy'), displaysError);
+    }
+});
+
+test('识别成功但写入剪贴板失败，保留全文可编辑且只重试写入', async () => {
+    const editSource = capabilitySource('ocr_image');
+    const text = '第一行\n第二行';
+    const writes = [];
+    const h = await setup({
+        outcome: {kind: 'text', message: '已识别并复制', text, edit_source: editSource},
+        overrides: {
+            copyToClipboard: async value => {
+                writes.push(value);
+                if (writes.length === 1) throw new Error('剪贴板被占用');
+            },
+        },
+    });
+    await h.choose('识别文字');
+    const failure = h.calls.at(-1);
+    assert.equal(failure.message, 'content.copy_failed：第一行 第二行');
+    assert.equal(failure.options.type, 'error');
+    assert.equal(failure.options.durationMs, 0);
+    const [edit, retry] = failure.options.actions;
+    assert.equal(edit.label, 'menu.edit');
+    assert.equal(retry.label, 'content.retry_copy');
+    await edit.run();
+    assert.deepEqual(plain(h.calls.find(call => call.id === 'editor').request), {body: text, source: editSource});
+    await retry.run();
+    assert.deepEqual(writes, [text, text]);
+    assert.equal(h.ipc.filter(call => call.command === 'run_content_action').length, 1);
+    assert.equal(h.calls.at(-1).options.type, 'success');
 });
 
 test('转写失败、被取消或没有识别到语音时，持续提示都有收场', async () => {

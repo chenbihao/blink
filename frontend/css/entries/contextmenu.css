@@ -20,6 +20,7 @@
 @import '../base/typography.css';
 
 /* 组件 */
+@import '../components/icon.css';
 @import '../components/menu.css';
 
 /* views */

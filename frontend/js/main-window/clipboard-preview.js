@@ -1,6 +1,7 @@
 import {invoke} from "../shared/tauri.js";
 import {t} from "../i18n/index.js";
-import {createClipboardImageViewer} from "./clipboard-image-viewer.js";
+import {formatBytes} from "../shared/download-progress.js";
+import {createImageViewer} from "../shared/image-viewer.js";
 
 let panel;
 let anchor;
@@ -9,6 +10,8 @@ let showTimer;
 let hideTimer;
 let previewImage;
 let imageViewer;
+// The file size under the image on show, once it has been read; it is not in the way of the first paint.
+let imageSize;
 let draggingImage = false;
 let pendingAnchor;
 let panelHovered = false;
@@ -40,6 +43,7 @@ function closePanel() {
     cancelHide();
     imageViewer?.dispose(); // Releasing capture may schedule an exit buffer; cancel it below.
     imageViewer = null;
+    imageSize = null;
     draggingImage = false;
     cancelHide();
     anchor?.removeAttribute("aria-describedby");
@@ -237,7 +241,6 @@ function bindPreview(li, {loadText, isError = false, imageId, fileEntryId}) {
             if (imageId) {
                 const image = document.createElement("img");
                 previewImage = image;
-                image.className = "clipboard-preview-image";
                 image.alt = li.querySelector("img.clip-thumb")?.alt || "";
                 image.decoding = "async";
                 image.onload = () => {
@@ -268,7 +271,6 @@ function bindPreview(li, {loadText, isError = false, imageId, fileEntryId}) {
                     if (paths.length === 1) {
                         const image = document.createElement("img");
                         previewImage = image;
-                        image.className = "clipboard-preview-image";
                         image.alt = paths[0];
                         image.decoding = "async";
                         image.onload = () => {
@@ -279,7 +281,10 @@ function bindPreview(li, {loadText, isError = false, imageId, fileEntryId}) {
                             invoke("get_clipboard_file_entry", {id: fileEntryId, includeMetadata: true})
                                 .then(metadata => {
                                     if (token !== revision || anchor !== li || !li.isConnected) return;
-                                    if (Number.isFinite(metadata?.size_bytes)) viewer.setFileSize(metadata.size_bytes);
+                                    if (Number.isFinite(metadata?.size_bytes)) {
+                                        imageSize = metadata.size_bytes;
+                                        viewer.render();
+                                    }
                                 }).catch(() => {});
                         };
                         image.onerror = () => {
@@ -322,8 +327,13 @@ function bindPreview(li, {loadText, isError = false, imageId, fileEntryId}) {
 function showImage(view, image) {
     view.classList.add("is-image-preview");
     const width = Math.max(1, Math.min(anchor.getBoundingClientRect().width, window.innerWidth - 16) - 26);
-    imageViewer = createClipboardImageViewer(image, {
+    imageSize = null;
+    imageViewer = createImageViewer(image, {
         width, maxHeight: Math.max(1, previewHeight(window.innerHeight, true) - 52),
+        describe: scale => [
+            Number.isFinite(imageSize) ? t("clipboard.preview_file_size", {size: formatBytes(imageSize)}) : "",
+            `${Math.round(scale * 100)}%`, t("clipboard.preview_image_controls"),
+        ],
         onDragStart() {draggingImage = true; cancelShow(); cancelHide(); view.focus({preventScroll: true});},
         onDragEnd() {draggingImage = false; if (!panelHovered && !anchorHovered) scheduleHide();},
     });

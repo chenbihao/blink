@@ -725,6 +725,7 @@ struct StartupUi {
 // 保持独立的增量检查边界，避免 Builder / IPC 注册改动重算完整初始化函数。
 fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(app::quick_panel::Panel::new());
+    app.manage(app::content_action::HandoffConfirmation::default());
     // 启动总耗时（setup 结束时手动记录，因为 setup 在同步上下文，没有 runtime 句柄）
     let startup_start = std::time::Instant::now();
     // 初始化 DB 四层拆分（0.12.0 §2.2）——config/history/ai/cache 各独立 pool
@@ -2126,8 +2127,6 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::quick_panel::image_shelf::quick_panel_stage_image,
         app::quick_panel::image_shelf::quick_panel_image,
         app::quick_panel::image_shelf::quick_panel_image_action,
-        app::quick_panel::image_shelf::quick_panel_receipt_ready,
-        app::quick_panel::image_shelf::quick_panel_receipt_action,
         app::quick_panel::sidebar::quick_panel_sidebar,
         app::quick_panel::sidebar::quick_panel_sidebar_edit,
         app::quick_panel::sidebar::quick_panel_note_candidates,
@@ -2427,6 +2426,7 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         // 0.31.0 内容动作集（句柄 → 目录 → Capability）
         app::content_action::content_actions,
         app::content_action::run_content_action,
+        app::content_action::confirm_content_handoff,
         // 0.16.3 内容编辑器（0.23.1 会话化重构）
         app::commands::open_content_editor,
         app::commands::get_content_editor_session,

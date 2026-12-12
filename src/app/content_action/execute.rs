@@ -509,7 +509,7 @@ impl Executor<'_> {
         self.evaluator
             .check(action, resolved, surface, snapshot, language)?;
         let yielded = self.yield_surface(surface);
-        let outcome = match action.target {
+        let mut outcome = match action.target {
             ContentTarget::ContentEditor => {
                 self.start_editor(action, resolved, language, yielded.as_ref())
                     .await
@@ -535,7 +535,7 @@ impl Executor<'_> {
             }
         };
         if let Some(yielded) = yielded.as_ref() {
-            yielded.settle(&outcome).await;
+            yielded.settle(&mut outcome).await;
         }
         report(action.id, surface, &outcome);
         outcome
@@ -696,7 +696,7 @@ impl Executor<'_> {
         if action.result == ResultPolicy::Handoff
             && let Some(yielded) = yielded
         {
-            yielded.yield_for_handoff(action.id).await;
+            yielded.yield_for_handoff(action.id).await?;
         }
         let called = self.call(&capability, args, yielded).await;
         // 附件随草稿交给了对话窗：引用归它接管，解除守卫。开窗失败等其余结果都在
@@ -758,7 +758,7 @@ impl Executor<'_> {
             },
         };
         if let Some(yielded) = yielded {
-            yielded.yield_for_handoff(action.id).await;
+            yielded.yield_for_handoff(action.id).await?;
         }
         editor
             .launch(request)
@@ -786,7 +786,7 @@ impl Executor<'_> {
             .pin()
             .ok_or_else(|| shape_error("贴图", &resolved.material))?;
         if let Some(yielded) = yielded {
-            yielded.yield_for_handoff(action.id).await;
+            yielded.yield_for_handoff(action.id).await?;
         }
         host.open_pin_editor(pin).await?;
         Ok(ContentActionOutcome::Handoff)
@@ -813,7 +813,7 @@ impl Executor<'_> {
             .await
             .map_err(ResolveError::into_command_error)?;
         if let Some(yielded) = yielded {
-            yielded.yield_for_handoff(action.id).await;
+            yielded.yield_for_handoff(action.id).await?;
         }
         host.open_translated_pin(png).await?;
         Ok(ContentActionOutcome::Handoff)

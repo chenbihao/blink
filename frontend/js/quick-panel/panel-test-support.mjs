@@ -96,6 +96,7 @@ export class Element {
     }
 
     get firstElementChild() { return this.children[0] ?? null; }
+    get lastElementChild() { return this.children.at(-1) ?? null; }
     get offsetWidth() { return this.box.width; }
     get isConnected() {
         let top = this;
@@ -146,6 +147,8 @@ export class Element {
     }
     /** Call the listeners of `type` on the element and on what contains it, as a bubbling event does. */
     emit(type, fields = {}) {
+        // An `on<type>` property set on the element is a listener of its own, as on a page.
+        this["on" + type]?.(event(this, fields));
         const listeners = [];
         for (let node = this; node; node = node.parentElement) listeners.push(...(node.handlers.get(type) ?? []));
         listeners.push(...(DOCUMENT_LISTENERS.get(type) ?? []));
@@ -219,7 +222,7 @@ function page() {
         return node;
     };
     for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "add", "group", "lock",
-        "title", "close", "dismiss-status", "keep-on-top", "match"]) {
+        "title", "close", "keep-on-top", "match"]) {
         element(id);
     }
     element("title-text", "span", byId.get("title"));
@@ -229,9 +232,15 @@ function page() {
     for (const tier of ["small", "medium", "large"]) {
         element(`density-${tier}`, "button", density).setAttribute("data-density", tier);
     }
+    // The notice at the foot of the panel, with the button that closes it when it has one.
     const feedback = element("feedback");
     element("status", "span", feedback);
     element("status-actions", "div", feedback);
+    element("dismiss-status", "button", feedback);
+    // The strip above the layout while it cannot be worked on.
+    const recovery = element("recovery");
+    element("recovery-message", "span", recovery);
+    element("recovery-restore", "button", recovery);
     const popover = element("popover");
     for (const part of ["title", "body", "actions", "message", "form"]) element(`popover-${part}`, "div", popover);
     // The center dialog, and the input an inline rename types into.
@@ -294,4 +303,25 @@ export function installPanel() {
     Object.assign(workspace, {clientWidth: viewport.width, clientHeight: viewport.height, scrollLeft: 0, scrollTop: 0});
     grid.box = viewport;
     return {body, byId, grid, workspace, popover: byId.get("popover")};
+}
+
+/**
+ * Stand in for `<img>`: setting `src` only asks for a picture, and a test
+ * answers each one by `answer(image, width, height)` or `fail(image)`.
+ */
+export function standInImages() {
+    const asked = [];
+    globalThis.Image = class extends Element {
+        set src(value) { this.asked = value; asked.push(this); }
+        get src() { return this.asked; }
+    };
+    return {
+        asked,
+        answer(image, width = 640, height = 480) {
+            image.naturalWidth = width;
+            image.naturalHeight = height;
+            image.onload?.();
+        },
+        fail(image) { image.onerror?.(); },
+    };
 }

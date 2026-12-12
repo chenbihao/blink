@@ -6,6 +6,7 @@
 import {queryEl, resultsEl} from "./dom.js";
 import {activateItem} from "./actions.js";
 import {
+    confirmContentHandoff,
     copyToClipboard,
     manageClipboardEntries,
     createStickyNote,
@@ -32,18 +33,29 @@ import {
     recognizedNotice, runContentActionOn,
 } from "../shared/content-menu.js";
 import {retrigger} from "./search.js";
+import {getSelectedIndex} from "./results.js";
 import * as ghost from "./ghost.js";
 import {getLang, t} from "../i18n/index.js";
 import {showActionError} from "./action-error.js";
-import {show as showFeedback, dismiss as dismissFeedback} from "./transient-feedback.js";
+import {show as showFeedback} from "./transient-feedback.js";
 import {normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
 import {parse as parseColor} from "../shared/color.js";
 import * as clipboardMode from "./clipboard-mode.js";
 import {refFromLi, refKey, selectionActions} from './clipboard-entry.js';
 import {getClipboardPreviewContext, holdClipboardPreview} from './clipboard-preview.js';
+import {acceptsWindowRevision, visibleWindowRevision} from "./window-size.js";
 
 let pinFeedbackGeneration = 0;
+let contentActionGeneration = 0;
+let contentFeedback;
+
+function clearContentFeedback(before = Infinity) {
+    if (contentFeedback && contentFeedback.revision < before) {
+        contentFeedback.dismiss?.();
+        contentFeedback = undefined;
+    }
+}
 
 async function pinSearchResult(result) {
     const generation = ++pinFeedbackGeneration;
@@ -278,8 +290,16 @@ export function init() {
         }, target);
 
         // 主窗 shown 时预拉取 chord 动作，右键时同步读缓存（无延迟）
-        listen(EVENTS.SHOWN, refreshChordActions);
-        listen(EVENTS.HIDDEN, () => { ++pinFeedbackGeneration; close(); });
+        listen(EVENTS.SHOWN, ({payload} = {}) => {
+            if (Number.isSafeInteger(payload?.revision)) clearContentFeedback(payload.revision);
+            return refreshChordActions();
+        });
+        listen(EVENTS.HIDDEN, ({payload} = {}) => {
+            clearContentFeedback(payload?.revision);
+            if (payload?.revision !== undefined && !acceptsWindowRevision(payload.revision)) return;
+            ++pinFeedbackGeneration;
+            close();
+        });
         listen(EVENTS.QUICK_PANEL_OPEN_FAILED, () => showActionError("quick_panel", t("menu.quickPanelFailed")), target);
     });
 }
@@ -469,9 +489,22 @@ function contentMenuItems(actions, session) {
             run: () => {
                 // 点击处理已消费 currentMenuId，此处仍核对条目/选择/预览快照。
                 if (!isDerivedSessionCurrent(session, false)) return;
+                const revision = visibleWindowRevision();
+                if (revision === null) return;
+                const generation = ++contentActionGeneration;
+                const latest = () => generation === contentActionGeneration;
+                const current = () => latest() && visibleWindowRevision() === revision;
+                const query = queryEl.value;
+                const selection = inClipboard ? null : getSelectedIndex();
+                const feedback = (message, options) => {
+                    const dismiss = showFeedback(message, options);
+                    contentFeedback = {revision, dismiss};
+                    return dismiss;
+                };
                 // 转写要等引擎与识别：先给持续提示，由结果反馈接替。
+                clearContentFeedback();
                 const pending = PENDING_LABELS[id];
-                if (pending) showFeedback(pending(), {durationMs: 0});
+                const dismissPending = pending ? feedback(pending(), {durationMs: 0}) : undefined;
                 // 复制历史文本成功后回写频率加权（与条目自带的复制一致）；复制失败不计。
                 // `text.copy` 的结果策略是 handoff：复制完成即成功，没有 done 提示。
                 const copied = () => {
@@ -480,50 +513,76 @@ function contentMenuItems(actions, session) {
                     }
                 };
                 runContentActionOn(clipboardContent(ref), id, {
-                    // 让位（隐藏主窗）由后端执行器在开窗前统一完成、失败时恢复，各调用面
-                    // 不各自隐藏。这里只收场没有结果提示接替的持续提示。
+                    // 取料后再核对条目与选区。右键菜单及其预览已在点击后正常关闭。
+                    mainHandoff: {
+                        revision,
+                        confirm: ticket => {
+                            const unchanged = current() && queryEl.value === query
+                                && (inClipboard || getSelectedIndex() === selection)
+                                && isDerivedContentCurrent(session);
+                            return confirmContentHandoff(ticket, unchanged)
+                                .catch(error => console.warn("content handoff confirmation:", error));
+                        },
+                    },
+                    textIsCurrent: current,
                     handoff: () => {
-                        if (pending) dismissFeedback();
+                        dismissPending?.();
                         copied();
                     },
                     done: message => {
                         copied();
-                        if (message) showFeedback(message, {type: "success"});
-                        else if (pending) dismissFeedback();
+                        if (!current()) return;
+                        if (message) feedback(message, {type: "success"});
+                        else dismissPending?.();
                         // 这两个动作会把内容顶到列表最前；其余动作不改列表。
                         if (inClipboard && (id === CONTENT_ACTION.saveToClipboard || id === CONTENT_ACTION.copyPaths)) {
                             clipboardMode.reloadList({force: true});
                         }
                     },
                     // 文本结果与错误提示自己接替持续提示。
-                    text: result => recognizedFeedback(result, inClipboard),
-                    failed: (error, fallback) => {
-                        if (fallback) showFeedback(fallback, {type: "error"});
-                        else showActionError(id, error);
+                    text: result => recognizedFeedback(result, {inClipboard, current, revision, feedback}),
+                    failed: async error => {
+                        const restored = error.detail?.restored_main_revision;
+                        if (restored === undefined) {
+                            if (current()) showActionError(id, error);
+                            return;
+                        }
+                        if (!latest() || !acceptsWindowRevision(restored)) return;
+                        // 失败可能先于 SHOWN 到达，用原生快照核对实际恢复的会话。
+                        const state = await invoke("get_main_window_layout_state").catch(() => null);
+                        if (latest() && state?.visible && state.revision === restored
+                            && acceptsWindowRevision(restored)) showActionError(id, error);
                     },
-                    cancelled: () => { if (pending) dismissFeedback(); },
+                    cancelled: () => dismissPending?.(),
                 });
             },
         }];
     });
 }
 
-/** 识别 / 翻译 / 转写出的文本已进剪贴板：带单行预览的成功提示，附“编辑”入口（带来源打开编辑器）。 */
-function recognizedFeedback({message, text, hint, editSource, copied}, inClipboard) {
-    if (!copied) return showFeedback(message, {type: "info"});
+/** 复制失败也保留单行预览、全文编辑和重试入口。 */
+function recognizedFeedback({message, text, hint, editSource, copied, retryCopy}, {inClipboard, current, revision, feedback}) {
+    if (!text) return feedback(message, {type: "info"});
     // 产出的文本作为新条目进入历史，刷新列表让它可见。
-    if (inClipboard) clipboardMode.reloadList({force: true});
-    showFeedback(recognizedNotice(message, hint, oneLine(text, CONTENT_PREVIEW)), {
-        type: "success",
-        durationMs: 6000,
-        actions: editSource ? [{label: t("menu.edit"), run: () => editRecognized(text, editSource)}] : [],
+    if (copied && inClipboard) clipboardMode.reloadList({force: true});
+    const actions = [];
+    if (editSource) actions.push({label: t("menu.edit"), run: () => editRecognized(text, editSource, current, revision)});
+    if (retryCopy) actions.push({label: t("content.retry_copy"), run: retryCopy});
+    feedback(recognizedNotice(message, copied ? hint : null, oneLine(text, CONTENT_PREVIEW)), {
+        type: copied ? "success" : "error",
+        durationMs: copied ? 6000 : 0,
+        actions,
     });
 }
 
-function editRecognized(text, editSource) {
-    openContentEditor({body: text, source: editSource})
-        .then(hideWindow)
-        .catch((e) => showActionError("open_content_editor", e));
+async function editRecognized(text, editSource, current, revision) {
+    if (!current()) return;
+    try {
+        await openContentEditor({body: text, source: editSource});
+        if (current()) await hideWindow(revision);
+    } catch (error) {
+        if (current()) showActionError("open_content_editor", error);
+    }
 }
 
 /** 条目与选择集都没变：动作仍作用于用户右键时的那份内容。预览浮层在点击后必然

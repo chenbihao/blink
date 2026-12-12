@@ -473,6 +473,31 @@ struct RecordingSurface {
 }
 
 #[tokio::test]
+async fn handoff_confirmations_keep_overlapping_tickets_independent() {
+    let confirmation = super::HandoffConfirmation::default();
+    let (send, mut tickets) = tokio::sync::mpsc::unbounded_channel();
+    let channel = tauri::ipc::Channel::new(move |body| {
+        send.send(body.deserialize::<u64>().unwrap()).unwrap();
+        Ok(())
+    });
+    let (old, current, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            confirmation.request(&channel),
+            confirmation.request(&channel),
+            async {
+                let old_ticket = tickets.recv().await.unwrap();
+                let current_ticket = tickets.recv().await.unwrap();
+                assert_ne!(old_ticket, current_ticket);
+                confirmation.resolve(current_ticket, true);
+                confirmation.resolve(old_ticket, false);
+            }
+        )
+    }).await.unwrap();
+    assert!(!old.unwrap());
+    assert!(current.unwrap());
+}
+
+#[tokio::test]
 async fn an_old_handoff_cannot_hide_or_restore_a_new_main_window_session() {
     use super::yield_surface::YieldSurface;
 
@@ -481,38 +506,40 @@ async fn an_old_handoff_cannot_hide_or_restore_a_new_main_window_session() {
     let late = YieldSurface::new(&surface, Some((&surface, 0)));
     // 用户在取料期间关闭并重新唤起主窗。
     *log.revision.lock().unwrap() = 2;
-    late.yield_for_handoff("old").await;
+    assert_eq!(late.yield_for_handoff("old").await.unwrap_err().code, "cancelled");
     assert!(log.hides.lock().unwrap().is_empty());
 
     let current = YieldSurface::new(&surface, Some((&surface, 2)));
-    current.yield_for_handoff("current").await;
+    current.yield_for_handoff("current").await.unwrap();
     assert_eq!(*log.hides.lock().unwrap(), ["current"]);
     // 这次让位确实成功，但失败回流前又发生了两次显隐切换。
     *log.revision.lock().unwrap() = 5;
-    let failed: Result<(), CommandError> = Err(CommandError::new("test", "开窗失败", false));
-    current.settle(&failed).await;
+    let mut failed: Result<(), CommandError> = Err(CommandError::new("test", "开窗失败", false));
+    current.settle(&mut failed).await;
     assert_eq!(*log.shows.lock().unwrap(), 0);
+    assert!(failed.unwrap_err().detail.is_none());
 }
 
 #[async_trait::async_trait]
 impl super::yield_surface::MainWindowLifecycle for RecordingSurface {
-    async fn hide_if_current(&self, expected: u64, reason: &str) -> Result<Option<u64>, String> {
+    async fn hide_if_current(&self, expected: u64, reason: &str) -> Result<Option<u64>, CommandError> {
         let mut revision = self.log.revision.lock().unwrap();
         if *revision != expected {
-            return Ok(None);
+            return Err(CapabilityError::Cancelled.into());
         }
         self.hide_main_window(reason);
         *revision += 1;
         Ok(Some(*revision))
     }
 
-    async fn restore_if_current(&self, expected: u64) -> Result<(), String> {
+    async fn restore_if_current(&self, expected: u64) -> Result<Option<u64>, String> {
         let mut revision = self.log.revision.lock().unwrap();
         if *revision == expected {
             self.show_main_window()?;
             *revision += 1;
+            return Ok(Some(*revision));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1663,6 +1690,7 @@ async fn edit_failure_restores_the_main_window_and_keeps_the_error_code() {
         .expect("启动失败应报错");
     assert_eq!(error.code, "editor_busy");
     assert_eq!(harness.shows(), 1, "失败后恢复主窗");
+    assert_eq!(error.detail.unwrap()["restored_main_revision"], 2);
 }
 
 /// 没有编辑器服务的运行时：按目标不可用处理，不动主窗。

@@ -41,34 +41,5 @@
     overflow: hidden;
 }
 
-.clipboard-image-viewport {
-    position: relative;
-    overflow: hidden;
-    touch-action: none;
-    user-select: none;
-}
-
-.clipboard-image-viewport.is-zoomed { cursor: grab; }
-.clipboard-image-viewport.is-dragging { cursor: grabbing; }
-
-.clipboard-image-caption {
-    margin-top: 6px;
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    opacity: 0.7;
-}
-
-.clipboard-preview-image {
-    display: block;
-    position: absolute;
-    left: 0;
-    top: 0;
-    max-width: none;
-    max-height: none;
-    transform-origin: 0 0;
-    user-select: none;
-    -webkit-user-drag: none;
-}
+/* 图片查看器本身（视口、缩放光标、说明栏）在 components/image-viewer.css，
+   与快捷面板的钉图预览共用（0.31.6）。 */

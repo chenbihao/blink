@@ -1136,7 +1136,7 @@
         return shift;
     }
 
-    /** 贴图窗口自己执行的目录动作：图上文字层、原地替换、带当前位置与回执的暂存
+    /** 贴图窗口自己执行的目录动作：图上文字层、原地替换、带当前位置的暂存
      *  都离不开窗口状态。目录只决定这些行出不出生效。 */
     const PIN_LOCAL_ACTIONS = new Set([
         CONTENT_ACTION.ocr, CONTENT_ACTION.translate, CONTENT_ACTION.stageQuickPanel,
@@ -1242,8 +1242,9 @@
         });
     }
 
-    /** 暂存到快捷面板：走贴图窗口自己的暂存命令（按当前位置与尺寸入右栏、收起原
-     *  贴图、弹回执），与按内容暂存的能力不同——后者不认窗口，也收不起这张贴图。 */
+    /** 暂存到快捷面板：走贴图窗口自己的暂存命令（按当前位置与尺寸入右栏，收起原
+     *  贴图），与按内容暂存的能力不同——后者不认窗口，也收不起这张贴图。
+     *  原窗收起即是全部确认：图片由面板钉图区找回，不再弹独立回执。 */
     async function stageImageToPanel(version) {
         if (staging || version === null || baseCssW <= 0) return;
         const generation = pinSessionGeneration;

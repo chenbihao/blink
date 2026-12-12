@@ -118,7 +118,6 @@ enum ShowIntent {
     Focus {
         id: u32,
     },
-    SidebarImage { id: u64 },
     SidebarNote { id: String },
     Place {
         target: Target,
@@ -135,7 +134,6 @@ enum ShowPayload {
     Focus {
         id: u32,
     },
-    SidebarImage { id: u64 },
     SidebarNote { id: String },
     Place {
         selection: Selection,
@@ -378,7 +376,6 @@ async fn show(
             }
             let payload = match session.intent.take() {
                 Some(ShowIntent::Focus { id }) => Some(ShowPayload::Focus { id }),
-                Some(ShowIntent::SidebarImage { id }) => Some(ShowPayload::SidebarImage { id }),
                 Some(ShowIntent::SidebarNote { id }) => Some(ShowPayload::SidebarNote { id }),
                 Some(ShowIntent::Match) => Some(ShowPayload::Match),
                 Some(ShowIntent::Place {

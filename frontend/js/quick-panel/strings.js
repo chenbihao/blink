@@ -140,9 +140,8 @@ const labels = {
     dockPlace: ["Dock · 第 {index} 格", "Dock · slot {index}"],
     gridPlace: ["{area} · 第 {x} 列，第 {y} 行", "{area} · column {x}, row {y}"],
     // “暂存到快捷面板”的菜单文案由内容动作目录下发；贴图窗口暂存时的提示在 i18n `pin.stage.*`
-    imageStaged: ["已暂存钉图", "Image stashed"],
     viewInPanel: ["在面板查看", "View in Quick Panel"],
-    showDesktopImage: ["在桌面显示", "Show on desktop"],
+    restoreDesktopImage: ["钉回桌面", "Pin back to desktop"],
     restoreImageFailed: ["无法显示钉图，请重试。", "Could not show the image. Try again."],
     fixNote: ["固定到快捷面板", "Pin to Quick Panel"],
     fixedNote: ["已固定", "Pinned"],
@@ -156,6 +155,8 @@ const labels = {
     imageDimensions: ["{width} × {height}", "{width} × {height}"],
     imageEmpty: ["在桌面钉图上右键，选择「暂存到快捷面板」。", "Right-click a desktop image and choose Stash in Quick Panel."],
     imageUnreadable: ["无法读取此图。", "Could not load this image."],
+    originalUnreadable: ["无法读取原图，当前显示缩略图。", "Could not load the original. Showing the thumbnail."],
+    imageControls: ["滚轮缩放 · 拖拽平移 · 双击复位", "Scroll to zoom · Drag to pan · Double-click to reset"],
     previewImage: ["预览", "Preview"],
     editRecognized: ["编辑", "Edit"],
     actionFailed: ["操作未能完成", "Couldn't finish the action"],
@@ -165,7 +166,6 @@ const labels = {
     focusDesktopImage: ["聚焦桌面钉图", "Focus desktop image"],
     removeImage: ["从暂存移除", "Remove stashed copy"],
     removeImageDetail: ["将移除面板中的图片副本。桌面上已显示的贴图仍可继续使用。", "Remove the copy in Quick Panel. Any open desktop image will stay available."],
-    imageOriginal: ["查看原图", "View original"], imageFit: ["适合窗口", "Fit to view"],
     addExistingNote: ["添加现有便签", "Add existing note"],
     emptyNotes: ["没有可固定的便签。", "There are no notes to pin."],
     showDesktopNote: ["显示桌面便签", "Show desktop note"],
@@ -180,6 +180,7 @@ const labels = {
     sidebarUnreadable: ["无法读取右栏数据。", "The sidebar data is unreadable."],
     sidebarSaveFailed: ["右栏保存失败，请重试。", "Could not save the sidebar. Try again."],
     sidebarChanged: ["右栏内容已更新，请重试。", "The sidebar has changed. Try again."],
+    sidebarStale: ["右栏刷新失败，显示的可能不是最新内容。", "Couldn't refresh the sidebar. What is shown may be out of date."],
 };
 
 export function tr(key, args = {}) {

@@ -158,8 +158,8 @@ export function getEphemeralModels() {
 }
 
 /** 隐藏主窗口。 */
-export function hideWindow() {
-    return invoke("hide_window");
+export function hideWindow(expectedRevision) {
+    return expectedRevision === undefined ? invoke("hide_window") : invoke("hide_window", {expectedRevision});
 }
 
 /** 调整主窗口大小（弹性窗口）。 */
@@ -776,7 +776,14 @@ export const getContentActions = source => invoke("content_actions", {source});
  * 执行一条内容动作，返回结果投影：{kind:"handoff"} | {kind:"done", message} |
  * {kind:"text", text, message, hint?, edit_source}。
  */
-export const runContentAction = (source, actionId) => invoke("run_content_action", {source, actionId});
+export function runContentAction(source, actionId, mainHandoff) {
+    if (!mainHandoff) return invoke("run_content_action", {source, actionId});
+    const onHandoff = new window.__TAURI__.core.Channel(mainHandoff.confirm);
+    return invoke("run_content_action", {source, actionId, onHandoff, mainRevision: mainHandoff.revision});
+}
+
+export const confirmContentHandoff = (ticket, current) =>
+    invoke("confirm_content_handoff", {ticket, current});
 
 /** 0.16.5：将剪贴板图片钉到桌面（pin 窗口）。imageId 为 clipboard_images 表 id。 */
 export function pinClipboardImage(imageId) {
@@ -943,9 +950,6 @@ export const getQuickPanelImage = (epoch, {id, version}, thumbnail) =>
     invoke("quick_panel_image", {epoch, id, version, thumbnail});
 export const actOnQuickPanelImage = (epoch, {id, version}, action) =>
     invoke("quick_panel_image_action", {epoch, id, version, action});
-export const quickPanelReceiptReady = () => invoke("quick_panel_receipt_ready");
-export const quickPanelReceiptAction = (version, action) =>
-    invoke("quick_panel_receipt_action", {version, action});
 export const getQuickPanelSidebar = epoch => invoke("quick_panel_sidebar", {epoch});
 export const editQuickPanelSidebar = (epoch, edit) => invoke("quick_panel_sidebar_edit", {epoch, edit});
 export const getQuickPanelNoteCandidates = epoch => invoke("quick_panel_note_candidates", {epoch});

@@ -49,10 +49,17 @@ pub async fn pick_directory_dialog(app: tauri::AppHandle, title: String) -> Opti
 
 /// 主窗口 ESC 调用：隐藏主窗口。
 #[tauri::command]
-pub fn hide_window(app: tauri::AppHandle) {
+pub fn hide_window(app: tauri::AppHandle, expected_revision: Option<u64>) {
+    use crate::infra::platform::window;
+    if let Some(revision) = expected_revision {
+        if window::hide_main_if_current(&app, revision, "content_result_editor").is_some() {
+            window::set_main_ai_active(false);
+        }
+        return;
+    }
     // 0.17.6: 隐藏窗口时清除 AI 活跃标志，防止标志残留导致下次唤起时 watchdog 不工作
-    crate::infra::platform::window::set_main_ai_active(false);
-    crate::infra::platform::window::hide(&app, "ESC");
+    window::set_main_ai_active(false);
+    window::hide(&app, "ESC");
 }
 
 /// 隐藏设置窗口（供设置页的 ESC 调用）。

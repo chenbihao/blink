@@ -17,6 +17,7 @@
 mod execute;
 mod resolve;
 mod yield_surface;
+pub(crate) use yield_surface::HandoffConfirmation;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ use crate::app::dialogs::ui_language;
 use crate::app::domain_env::TauriDomainEnv;
 use crate::app::editor::EditorSessionService;
 use crate::domain::capability::{Capability, CapabilityRegistry};
+use crate::domain::capability::CapabilityError;
 use crate::domain::chord::ChordRegistry;
 use crate::domain::event::CapabilityEnv;
 use crate::domain::plugin::{PluginEngine, PluginSettingResolver};
@@ -213,11 +215,23 @@ pub async fn run_content_action(
     window: WebviewWindow,
     source: ContentSource,
     action_id: String,
+    on_handoff: Option<tauri::ipc::JavaScriptChannelId>,
+    main_revision: Option<u64>,
 ) -> Result<ContentActionOutcome, CommandError> {
     let surface = calling_surface(&window)?;
     let app = window.app_handle();
+    let native_revision = crate::infra::platform::window::main_window_revision();
+    if surface == ContentSurface::Main && main_revision.is_some_and(|revision| revision != native_revision) {
+        return Err(CapabilityError::Cancelled.into());
+    }
+    let confirmation = app.state::<HandoffConfirmation>();
+    let handoff = yield_surface::MainWindowHandoff {
+        app,
+        confirmation: confirmation.inner(),
+        channel: on_handoff.map(|channel| channel.channel_on(window.as_ref().clone())),
+    };
     let main_window = (surface == ContentSurface::Main).then(|| {
-        (app as &dyn yield_surface::MainWindowLifecycle, crate::infra::platform::window::main_window_revision())
+        (&handoff as &dyn yield_surface::MainWindowLifecycle, native_revision)
     });
     let env = app.state::<Arc<TauriDomainEnv>>().inner().clone();
     // 先在内置目录与已加载插件的条目里认这个 id，再读存储：认不出的不解析内容。
@@ -269,7 +283,7 @@ pub async fn run_content_action(
         confirmer: Some(app as &dyn ActionConfirmer),
     };
     // 窗口标签只在本次执行的作用域内可见（另存为与确认对话框取父窗口用）。
-    CALLER_WINDOW
+    let outcome = CALLER_WINDOW
         .scope(window.label().to_string(), async {
             match (builtin, plugin) {
                 (Some(action), _) => {
@@ -286,5 +300,21 @@ pub async fn run_content_action(
                 (None, None) => Err(unknown()),
             }
         })
-        .await
+        .await;
+    if matches!(outcome, Ok(ContentActionOutcome::Text { .. }))
+        && main_window.is_some_and(|(_, revision)| {
+            revision != crate::infra::platform::window::main_window_revision()
+        })
+    {
+        return Err(CapabilityError::Cancelled.into());
+    }
+    outcome
+}
+
+/// 仅主窗可确认它当前的条目与选区，确认只消费匹配的一次让位请求。
+#[tauri::command]
+pub fn confirm_content_handoff(window: WebviewWindow, ticket: u64, current: bool) {
+    if window.label() == "main" {
+        window.state::<HandoffConfirmation>().resolve(ticket, current);
+    }
 }

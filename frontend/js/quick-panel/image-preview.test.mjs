@@ -1,0 +1,361 @@
+import assert from "node:assert/strict";
+import {beforeEach, test} from "node:test";
+import {installPanel, standInImages} from "./panel-test-support.mjs";
+
+// The preview of a stashed image on a recording host: what it asks for, what
+// it shows, and what it lets go. The shared viewer under it is real; when a
+// picture loads and what an object URL is are the test's to answer.
+
+const panel = installPanel();
+const add = (id, tag = "div", parent = panel.body) => {
+    const node = document.createElement(tag);
+    if (id) node.setAttribute("id", id);
+    parent.append(node);
+    panel.byId.set(id, node);
+    return node;
+};
+// The preview, laid out as the page has it, with the room a window leaves it.
+const pane = add("image-preview", "section");
+const header = add("", "header", pane);
+add("preview-image-title", "strong", header);
+const closeButton = add("preview-image-close", "button", header);
+const frame = add("preview-image-frame", "div", pane);
+const bar = add("preview-image-actions", "footer", pane);
+frame.clientWidth = 360;
+frame.clientHeight = 300;
+// On the page the preview starts out hidden.
+pane.hidden = true;
+
+const image = {id: 7, version: 3, width: 1536, height: 4608, saved_at: 1764573600000};
+const other = {id: 8, version: 1, width: 640, height: 480, saved_at: 1764573601000};
+
+// What the host answers each read of a picture with, in order; an unanswered
+// queue gives the bytes of a picture.
+const DEFAULT = Symbol("default");
+const asked = [];
+const answers = [];
+let epoch = 1;
+globalThis.__TAURI__ = {core: {invoke(command, args) {
+    assert.equal(command, "quick_panel_image");
+    asked.push(args);
+    const answer = answers.shift() ?? DEFAULT;
+    return answer === DEFAULT ? Promise.resolve(new Uint8Array([137, 80])) : answer(args);
+}}};
+
+// The object URLs the preview makes, and whether it let each go.
+let made = 0;
+const live = new Set();
+URL.createObjectURL = () => {const url = `blob:${++made}`; live.add(url); return url;};
+URL.revokeObjectURL = url => live.delete(url);
+
+const {createImagePreview} = await import("./image-preview.js");
+const {setLang} = await import("../i18n/index.js");
+
+/** A preview over the host, with what it was asked to do and where it sent the keyboard. */
+let last;
+function create(visible = () => false) {
+    const ran = [], focused = [];
+    const preview = last = createImagePreview({
+        epoch: () => epoch,
+        act: (image, action) => {ran.push([image.id, action]);},
+        focus: id => focused.push(id),
+        visible,
+        isDialogOpen: () => false,
+    });
+    return {preview, ran, focused};
+}
+
+// The preview is one element shared by every test: each starts with it closed
+// and nothing of the last one still asked for or held.
+beforeEach(() => {
+    last?.reset();
+    last = null;
+    document.activeElement = document.body;
+    // The room of a wide window, as the page starts out.
+    frame.clientWidth = 360;
+    frame.clientHeight = 300;
+    asked.length = 0;
+    answers.length = 0;
+    live.clear();
+});
+
+const settle = async (rounds = 2) => {for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve));};
+const root = () => frame.firstElementChild;
+const viewport = () => root()?.firstElementChild;
+const picture = () => viewport()?.firstElementChild;
+const caption = () => root()?.lastElementChild.textContent;
+/** What the bar offers, in order: its buttons by what they do, and a notice as "notice". */
+const offers = () => bar.children.map(node => node.dataset.act ?? "notice");
+const words = () => bar.children.map(node => node.getAttribute("aria-label") ?? node.textContent);
+const shown = () => [pane.dataset.sidebarItem, pane.dataset.sidebarRevision, pane.hidden];
+const zoom = (node, factor, x = 180, y = 150) => viewport().emit("wheel",
+    {deltaY: -Math.log(factor) / 0.002, deltaMode: 0, clientX: x, clientY: y});
+const place = transform => transform.match(/translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([\d.]+)\)/).slice(1).map(Number);
+
+test("a hover shows the thumbnail in the shared viewer; opening it on purpose reads the original into the same view", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview, focused} = create();
+    preview.enter(image);
+    t.mock.timers.tick(179);
+    assert.equal(pane.hidden, true, "the pointer rests a moment before anything shows");
+    t.mock.timers.tick(1);
+    await settle();
+    assert.deepEqual(shown(), ["image:7", "3", false], "the preview carries the identity of the image it shows");
+    assert.deepEqual(asked.map(({id, version, thumbnail}) => [id, version, thumbnail]), [[7, 3, true]], "a hover reads the thumbnail only");
+    images.answer(images.asked.at(-1), 384, 1152);
+    await settle();
+    assert.equal(picture(), images.asked[0], "the thumbnail is on show in the shared viewer");
+    assert.equal(viewport().style.height, "300px", "a long image is drawn to the height there is");
+    assert.equal(caption(), "滚轮缩放 · 拖拽平移 · 双击复位", "a thumbnail's pixels are not the image's: no percentage until the original is");
+    assert.deepEqual([offers(), words()], [["copy", "restore"], ["复制图片", "钉回桌面"]], "a narrow bar offers copying and the way back to the desktop");
+
+    // Zoomed into the thumbnail, then opened on purpose: the original takes its place where it is.
+    const viewer = root();
+    zoom(picture(), 4, 100, 60);
+    const [x, y, scale] = place(picture().style.transform);
+    assert.ok(scale > 1, "zoomed in");
+    preview.open(image, true);
+    await settle();
+    assert.deepEqual(asked.at(-1), {epoch: 1, id: 7, version: 3, thumbnail: false}, "opening it on purpose reads the original");
+    images.answer(images.asked.at(-1), 1536, 4608);
+    await settle();
+    assert.equal(root(), viewer, "the viewer stays: what the user was looking at is not started over");
+    assert.equal(picture(), images.asked[1], "the original is on show in its place");
+    const [x2, y2, scale2] = place(picture().style.transform);
+    assert.ok(Math.abs(x2 - x) < 1e-9 && Math.abs(y2 - y) < 1e-9 && Math.abs(scale2 * 4 - scale) < 1e-9,
+        "the part of the picture on show stays where it is, at the same size");
+    assert.equal(caption(), "26% · 滚轮缩放 · 拖拽平移 · 双击复位", "the original's own scale is worth saying");
+    assert.equal(live.size, 1, "the thumbnail's bytes are let go once the original is on show");
+
+    // Opened on purpose: the pointer leaving does not close it.
+    pane.emit("pointerleave");
+    t.mock.timers.tick(1000);
+    assert.equal(pane.hidden, false);
+    closeButton.emit("click");
+    assert.deepEqual([shown(), live.size, focused], [[undefined, undefined, true], 0, [7]],
+        "the close button closes it, lets the original go and sends the keyboard to its card");
+});
+
+test("an original that cannot be read leaves the thumbnail on show and offers to try again", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    answers.push(DEFAULT, () => Promise.reject(new Error("sidebar_missing")));
+    preview.open(image, true);
+    await settle();
+    assert.equal(asked.length, 2, "both pictures are asked for at once");
+    images.answer(images.asked[0], 384, 1152);
+    await settle();
+    assert.equal(picture(), images.asked[0], "the thumbnail stays on show");
+    assert.deepEqual([offers(), words()], [["notice", "retry", "copy", "restore"],
+        ["无法读取原图，当前显示缩略图。", "重试", "复制图片", "钉回桌面"]]);
+
+    // Trying again reads the original once more; it takes the thumbnail's place and the notice goes.
+    const retry = bar.querySelector('[data-act="retry"]');
+    retry.focus();
+    retry.emit("click");
+    retry.emit("click");
+    await settle();
+    assert.equal(asked.length, 3);
+    assert.equal(asked[2].thumbnail, false);
+    images.answer(images.asked.at(-1), 1536, 4608);
+    await settle();
+    assert.equal(picture(), images.asked.at(-1));
+    assert.deepEqual(offers(), ["copy", "restore"]);
+    assert.equal(live.size, 1);
+    assert.equal(document.activeElement, frame, "focus stays in the preview when the retry button disappears");
+});
+
+test("a late thumbnail failure cannot replace an original that already loaded", async () => {
+    const images = standInImages();
+    const {preview} = create();
+    let answerOriginal;
+    answers.push(DEFAULT, () => new Promise(resolve => { answerOriginal = resolve; }));
+    preview.open(image, true);
+    await settle();
+    answerOriginal(new Uint8Array([137, 80]));
+    await settle();
+    images.answer(images.asked[1], 1536, 4608);
+    await settle();
+    images.fail(images.asked[0]);
+    await settle();
+    assert.equal(picture(), images.asked[1]);
+    assert.deepEqual(offers(), ["copy", "restore"]);
+    assert.equal(live.size, 1);
+});
+
+test("a picture that does not decode is as one that could not be read: said in the preview, with a way to try again", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    preview.enter(image);
+    t.mock.timers.tick(180);
+    await settle();
+    images.fail(images.asked[0]);
+    await settle();
+    assert.equal(frame.children.length, 0, "nothing is on show");
+    assert.deepEqual([offers(), words()], [["notice", "retry", "copy", "restore"],
+        ["无法读取此图。", "重试", "复制图片", "钉回桌面"]]);
+    assert.equal(live.size, 0, "a picture that did not decode is let go");
+    // Trying again decodes the thumbnail again; its bytes were had, so they are not read twice.
+    bar.querySelector('[data-act="retry"]').emit("click");
+    await settle();
+    assert.deepEqual([asked.length, images.asked.length], [1, 2]);
+    images.answer(images.asked[1], 384, 1152);
+    await settle();
+    assert.equal(picture(), images.asked[1]);
+    assert.deepEqual(offers(), ["copy", "restore"]);
+});
+
+test("what was asked for a preview that has since closed, changed or left its session is dropped, and nothing of it is kept", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview, focused} = create();
+    // Closed: the thumbnail a hover asked for arrives after the pointer went and the buffer ran out.
+    preview.enter(image);
+    t.mock.timers.tick(180);
+    await settle();
+    pane.emit("pointerleave");
+    t.mock.timers.tick(240);
+    assert.equal(pane.hidden, true);
+    images.answer(images.asked[0], 384, 1152);
+    await settle();
+    assert.deepEqual([frame.children.length, live.size], [0, 0], "a late thumbnail shows nothing and is let go");
+
+    // Changed: the hover went to another image before the first one's original arrived.
+    preview.open(image, true);
+    await settle();
+    images.answer(images.asked[1], 384, 1152);
+    const late = images.asked[2];
+    preview.open(other, true);
+    await settle();
+    images.answer(images.asked[3], 640, 480);
+    await settle();
+    images.answer(late, 1536, 4608);
+    await settle();
+    assert.deepEqual([picture(), shown()], [images.asked[3], ["image:8", "1", false]],
+        "the first image's original does not land in the second image's preview");
+    assert.equal(live.size, 2, "held: the picture on show, and the original still on its way to it");
+
+    // Left its session: the panel was opened again while an original was on its way.
+    const pending = images.asked[4];
+    epoch += 1;
+    images.answer(pending, 640, 480);
+    await settle();
+    assert.equal(picture(), images.asked[3], "a read of a session that has gone shows nothing");
+
+    // Gone from the list, or a copy that changed: the preview goes, and the keyboard follows.
+    closeButton.focus();
+    preview.reconcile([{...other, version: 2}]);
+    assert.deepEqual([shown(), live.size, focused], [[undefined, undefined, true], 0, [8]]);
+});
+
+test("a drag keeps a hovered preview on show; once it ends, the hover buffer takes over", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    preview.enter(image);
+    t.mock.timers.tick(180);
+    await settle();
+    images.answer(images.asked[0], 1200, 800);
+    await settle();
+    // Fitted, there is nothing to drag.
+    viewport().emit("pointerdown", {button: 0, pointerId: 1, clientX: 180, clientY: 150});
+    assert.equal(viewport().classList.contains("is-dragging"), false);
+    zoom(picture(), 4);
+    viewport().emit("pointerdown", {button: 0, pointerId: 1, clientX: 180, clientY: 150});
+    assert.equal(viewport().classList.contains("is-dragging"), true);
+    // The pointer goes elsewhere while the drag is under way, and the buffer time passes.
+    pane.emit("pointerleave");
+    t.mock.timers.tick(1000);
+    assert.equal(pane.hidden, false, "a picture being dragged is not closed out from under the pointer");
+    // The drag is cancelled: the buffer starts from there.
+    viewport().emit("pointercancel", {pointerId: 1});
+    assert.equal(viewport().classList.contains("is-dragging"), false);
+    t.mock.timers.tick(239);
+    assert.equal(pane.hidden, false);
+    t.mock.timers.tick(1);
+    assert.equal(pane.hidden, true, "once the drag is over the preview closes like a hover");
+});
+
+test("the bar goes by the same state as the card's menu, keeps the keyboard on its button, and acts on the image on show", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    standInImages();
+    const desktop = new Set();
+    const {preview, ran} = create(id => desktop.has(id));
+    preview.open(image, true);
+    assert.equal(words()[1], "钉回桌面", "off the desktop, the image goes back where it was");
+    desktop.add(7);
+    preview.reconcile([image]);
+    assert.equal(words()[1], "聚焦桌面钉图", "on it, the user is taken to that window");
+    bar.children[1].focus();
+    desktop.clear();
+    preview.reconcile([image]);
+    assert.deepEqual([words()[1], document.activeElement.dataset.act], ["钉回桌面", "restore"],
+        "the bar drawn again leaves the keyboard on the same button");
+    bar.children[0].emit("click");
+    bar.children[1].emit("click");
+    assert.deepEqual(ran, [[7, "copy"], [7, "restore"]]);
+});
+
+test("the picture follows the room the frame has; a room that did not change leaves the view alone", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    preview.open(image, true);
+    await settle();
+    images.answer(images.asked[0], 1200, 800);
+    await settle();
+    assert.equal(viewport().style.height, "240px");
+    zoom(picture(), 2);
+    const zoomed = picture().style.transform;
+    preview.refit();
+    assert.equal(picture().style.transform, zoomed, "nothing moved under it: the zoom stays");
+    // The window was made narrow: the picture is fitted to what there is now.
+    frame.clientWidth = 210;
+    frame.clientHeight = 200;
+    preview.refit();
+    assert.deepEqual([viewport().style.height, picture().style.transform, offers()],
+        ["140px", "translate(0px, 0px) scale(0.175)", ["copy", "restore"]]);
+});
+
+test("what the viewer takes around a picture — its caption, and the margin above it — comes off the room the picture gets", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    preview.open(image, true);
+    await settle();
+    images.answer(images.asked[0], 384, 1152);
+    await settle();
+    // A tall picture takes all the height it is given, with nothing else measured.
+    assert.equal(viewport().style.height, "300px");
+    // The viewer as a page lays it out: a 300px viewport in a 327px whole, the caption and its margin below.
+    Object.defineProperty(root(), "offsetHeight", {value: 327});
+    Object.defineProperty(viewport(), "offsetHeight", {value: 300});
+    frame.clientHeight = 320;
+    preview.refit();
+    assert.equal(viewport().style.height, "293px", "the picture gets the frame less everything around it, margin included");
+});
+
+test("a preview opened for a dialog is not, and one asked for in a language is drawn in it", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    standInImages();
+    let dialog = true;
+    const preview = createImagePreview({epoch: () => epoch, act() {}, focus() {}, visible: () => false, isDialogOpen: () => dialog});
+    preview.enter(image);
+    t.mock.timers.tick(180);
+    preview.open(image, true);
+    assert.deepEqual([asked.length, pane.hidden], [0, true], "nothing is shown under a dialog");
+    dialog = false;
+    setLang("en");
+    try {
+        preview.open(image, true);
+        preview.label();
+        await settle();
+        assert.deepEqual([closeButton.getAttribute("aria-label"), frame.getAttribute("aria-label"), header.firstElementChild.textContent, words()],
+            ["Close", "Preview", "Image · 1536 × 4608", ["Copy image", "Pin back to desktop"]]);
+    } finally {
+        setLang("zh");
+    }
+});
