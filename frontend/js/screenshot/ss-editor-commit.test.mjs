@@ -82,7 +82,7 @@ test('确认按钮随提交目标改文案；写回原处时留出显式的「�
     assert.deepEqual([tipOf(confirm), copyClipboard.hidden], ['应用到贴图', false]);
     applyCommitTarget(confirm, copyClipboard, COMMIT_TARGET.PANEL_IMAGE);
     migrate(confirm);
-    assert.deepEqual([tipOf(confirm), copyClipboard.hidden], ['更新面板图片', false]);
+    assert.deepEqual([tipOf(confirm), copyClipboard.hidden], ['更新工作台图片', false]);
     assert.deepEqual([tipOf(copyClipboard), copyClipboard.getAttribute('aria-label')], ['复制到剪贴板', '复制到剪贴板']);
     // 回到截图会话：还原截图的确认文案，收起显式复制入口。
     applyCommitTarget(confirm, copyClipboard, null);
@@ -102,7 +102,7 @@ test('文案没变时不重写 title，不无故惊动提示模块；切换语�
     assert.deepEqual([confirm.writes, copyClipboard.writes], writes, '同一目标、同一语言：不写 title');
     applyCommitTarget(confirm, copyClipboard, COMMIT_TARGET.PANEL_IMAGE);
     migrate(confirm);
-    assert.equal(tipOf(confirm), 'Update panel image');
+    assert.equal(tipOf(confirm), 'Update Workbench image');
     applyCommitTarget(confirm, copyClipboard, null);
     migrate(confirm);
     assert.equal(tipOf(confirm), '复制截图 (双击选区)', '截图会话的确认文案是页面上写定的那一句');
@@ -114,7 +114,7 @@ test('提交失败的提示：会话已换不提示，原处变了按目标说�
     assert.equal(commitFailureText({...changed, detail: {target: 'pin', reason: 'image_changed'}}),
         '贴图在编辑期间已更换，编辑结果没有应用。可以复制到剪贴板或另存为。');
     assert.equal(commitFailureText({...changed, detail: {target: 'panel_image', reason: 'entry_changed'}}),
-        '面板图片在编辑期间已删除或更改，编辑结果没有更新。可以复制到剪贴板或另存为。');
+        '工作台图片在编辑期间已删除或更改，编辑结果没有更新。可以复制到剪贴板或另存为。');
     assert.equal(commitFailureText({...changed, detail: {target: 'sticky', reason: 'moved'}}),
         '编辑结果未能应用：内容已变化，未执行。可以重试，或复制到剪贴板、另存为。', '不认识的目标退回带原因的提示');
     assert.equal(commitFailureText({code: 'io', message: '保存失败: 磁盘被占用', retryable: true}),

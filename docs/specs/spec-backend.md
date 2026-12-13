@@ -307,7 +307,7 @@ string_slice = "deny"  # 直接按字节切片字符串 → 编译失败
 > **真源**：`crates/blink-infra/src/platform/window/monitor_placement.rs`（选屏、桌面壳过滤、实时显示器快照、工作区钳制与跨屏两步定位）与 `crates/blink-infra/src/platform/dpi.rs`（Per-Monitor DPI 换算）。前端混合 DPI 坐标契约见 [spec-frontend.md §5.6](spec-frontend.md#56-混合-dpi-与跨屏浮层强制)，前后端合围闭环。
 
 - **显式选屏策略，禁止裸调 `GetForegroundWindow()` 定位**：窗口定位必须通过 `resolve_target_monitor(TargetMonitorPolicy, cursor_override)` 声明交互语义：
-  - `TargetMonitorPolicy::CursorFirst`：热键/鼠标即时唤起的面板类窗口（主窗口、剪贴板兜底、快捷面板）优先跟随唤起瞬间光标所在屏，光标不可用时回退主屏；
+  - `TargetMonitorPolicy::CursorFirst`：热键/鼠标即时唤起的面板类窗口（主窗口、剪贴板兜底、工作台）优先跟随唤起瞬间光标所在屏，光标不可用时回退主屏；
   - `TargetMonitorPolicy::ActiveWindowOrCursor`：依托当前工作窗口上下文的新建窗口（如新建便签）优先可信前台窗口所在屏，不可信时回退光标所在屏，再回退主屏。
 - **桌面壳与异常前台窗口过滤**：`ActiveWindowOrCursor` 必须过滤桌面壳（`Progman`、`WorkerW`）、主/副屏任务栏（`Shell_TrayWnd`、`Shell_SecondaryTrayWnd`）、不可见/最小化（`IsIconic` 或 `(-32000, -32000)` 哨兵矩形）、DWM `cloaked`、空矩形，以及多屏环境下覆盖全虚拟桌面的壳窗口（单屏最大化与单副屏最大化不得误杀）。反例：点击副屏桌面空白处后裸取 `GetForegroundWindow()` 矩形中心，因 `WorkerW`/`Progman` 跨全虚拟桌面导致窗口漂移回主屏。
 - **实时 Win32 工作区与 Per-Monitor DPI 换算**：物理边界、可见工作区（`rcWork`，排除任务栏）与目标屏有效 DPI 必须实时取自 Win32 `GetMonitorInfoW(MONITORINFOEXW)` + `GetDpiForMonitor`（`MonitorSnapshot`），禁止依赖 `tao` 缓存的显示器快照或混用旧屏 `outer_size()`；逻辑 DIP 与物理像素换算统一走 `dpi::logical_to_physical` / `dpi::physical_to_logical`，工作区钳制使用 `PhysicalRect::clamp_origin`（`i64` 防溢出，兼容负坐标副屏与超宽/超高窗口）。按显示器持久化几何键统一走 `MonitorSnapshot::monitor_key()`（优先 `szDevice`，缺失回退 `"{left},{top}"`）。

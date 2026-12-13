@@ -148,7 +148,7 @@ AI 进 tool 池的唯一适配器是 `CapabilityTool`(`impl rig ToolDyn`)。`Act
 
 `CapabilityPolicy` 至少表达代码级允许来源（local/AI/CLI/MCP）、各出口默认授权、确认是否可记忆与运行时要求；策略属于 Capability 的静态自述，功能目录只投影，不另存一份可漂移副本。调用边界仍须在 invoke 前复核来源和授权，不能只依赖 settings UI 或 tools/list 过滤。
 
-`InvokeContext` 必须携带调用来源与可用运行时能力。需要 GUI 的 Capability 通过受限、语义化的 surface port（如 open_settings/sticky_manager）请求 app 层执行，不取得通用 DOM、事件或任意窗口控制权；CLI/独立 MCP 等无 GUI 运行时在 list/invoke 边界依据 runtime requirement 隐藏或返回结构化 Unsupported/InvalidState，禁止扩大 `CapabilityEnv` 成无边界的 `DomainEnv`，也禁止 getter panic。surface port 只表达意图，不暴露窗口：`sticky_manager` 的 port 接受可选的便签 id，自 0.31.9 起打开的是快捷面板的便签栏并定位到该便签，托盘、主窗与桌面便签的入口都经 Registry 解析到这同一个 Capability。
+`InvokeContext` 必须携带调用来源与可用运行时能力。需要 GUI 的 Capability 通过受限、语义化的 surface port（如 open_settings/sticky_manager）请求 app 层执行，不取得通用 DOM、事件或任意窗口控制权；CLI/独立 MCP 等无 GUI 运行时在 list/invoke 边界依据 runtime requirement 隐藏或返回结构化 Unsupported/InvalidState，禁止扩大 `CapabilityEnv` 成无边界的 `DomainEnv`，也禁止 getter panic。surface port 只表达意图，不暴露窗口：`sticky_manager` 的 port 接受可选的便签 id，打开的是工作台的便签栏并定位到该便签，主窗与桌面便签的入口都经 Registry 解析到这同一个 Capability；托盘只留「打开工作台」一项，同样落到 Registry 里打开工作台的能力，不另开窗口通道。
 
 ### §A3.3 SuggestionProducer + Arbiter —— 一切建议只从这一处出
 
@@ -233,7 +233,7 @@ Blink 的能力分三层:
 
 ### §A4.1 内容动作目录 —— 描述层，不是第四种执行体系
 
-> 0.31 落地。剪贴板条目、快捷面板图片与贴图的内容右键共用一张动作目录。
+> 0.31 落地。剪贴板条目、工作台图片与贴图的内容右键共用一张动作目录。
 
 目录条目说明“对哪种内容、做什么、参数怎么绑”，把一次点击解析到上表已有的两类落点：绑参后经 `CapabilityRegistry::invoke`（来源 `LocalSurface`），或由应用层启动领域 Interaction（带来源打开编辑器、以翻译贴图打开）。
 

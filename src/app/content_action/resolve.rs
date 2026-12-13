@@ -574,7 +574,7 @@ pub(super) async fn load_image(
         Material::PanelImage { id, version } => store
             .panel_png(*id, *version)
             .await
-            .map(|png| (png, format!("面板图片-{id}.png"))),
+            .map(|png| (png, format!("工作台图片-{id}.png"))),
         Material::PinImage { label, version, .. } => store
             .pin_png(label, *version)
             .await

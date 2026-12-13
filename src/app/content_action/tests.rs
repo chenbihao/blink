@@ -1429,7 +1429,7 @@ async fn ask_ai_ref_survives_for_the_chat_window() {
         calls[0].1,
         json!({
             "prefill": "",
-            "attachments": [{"kind": "image", "ref": reference, "display": "面板图片-7.png"}],
+            "attachments": [{"kind": "image", "ref": reference, "display": "工作台图片-7.png"}],
         })
     );
     assert_eq!(harness.refs(), 1, "附件引用不在本次执行后撤销");
