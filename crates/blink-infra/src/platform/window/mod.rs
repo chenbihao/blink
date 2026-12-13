@@ -54,7 +54,7 @@ pub use paste::PasteTarget;
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, PinImage, PinTranslate, StickySpareCloseCallback,
+    ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, ImageEditorInit, PinImage, PinReplace, PinTranslate, StickySpareCloseCallback,
     VOICE_W, WelcomeCloseCallback,
     ack_chat_prefill, apply_cloak, center_of_active_monitor, clamp_context_menu, clamp_context_menu_at,
     clamp_to_work_area, compute_cursor_titlebar_position, create_main_window, destroy_sticky_window,
@@ -66,7 +66,7 @@ pub use windows::{
     hide_voice_overlay, install_sysmenu_blocker, is_app_exiting, is_left_button_down, is_main_ai_active, is_terminal_window,
     is_visible, last_external_foreground_hwnd, mark_pin_spare_ready, mark_spare_ready,
     mark_window_page_loading, mark_window_page_ready, eval_when_window_ready, on_focused, open_settings, place_at_physical,
-    preheat_secondary_windows, queue_window_glass, refresh_pin_image, refresh_pin_image_by_label, restore_foreground,
+    preheat_secondary_windows, queue_window_glass, refresh_pin_image, refresh_pin_image_by_label, replace_pin_image, restore_foreground,
     restore_foreground_g2, set_app_exiting, set_context_menu_payload, set_last_external_hwnd,
     cursor_pos_virtual, show_main_window_with_placement,
     set_chat_prefill, set_main_ai_active, set_overlay_record_active, is_overlay_record_active, restore_recording_overlay, set_sticky_close_fallback, show_chat_window, show_content_editor_window,

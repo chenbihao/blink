@@ -36,7 +36,9 @@ use position::Positions;
 use store::Store;
 pub(crate) use store::{Commit, Snapshot};
 // 0.31.0：内容动作集的宿主入口（按内容读取 / 暂存右栏图片）。
-pub(crate) use image_shelf::{PanelImageError, panel_image_png, stage_image_by_content};
+pub(crate) use image_shelf::{
+    PanelImageError, panel_image_png, replace_panel_image, stage_image_by_content,
+};
 
 pub(crate) const LABEL: &str = "quick-panel";
 pub(crate) use blink_domain::quick_panel::OPEN_CAPABILITY;

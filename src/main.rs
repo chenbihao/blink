@@ -1984,6 +1984,13 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
         app.handle().clone(),
     )));
 
+    // 0.31.8：图片编辑会话服务（会话身份/类型化提交目标/提交分派）——Capability
+    // `edit_clipboard_image` 与内容动作的图片编辑共用；依赖的 GifService、
+    // DomainEnv 与快捷面板在运行时经 app.state 解析。
+    app.manage(std::sync::Arc::new(app::image_editor::ImageEditorService::new(
+        app.handle().clone(),
+    )));
+
     // 修复：编辑器恢复草稿存储（原子持久化 + 单调 revision 水位；
     // 与保存目标完全分离，只写 %APPDATA%\blink\editor-drafts）
     let drafts = std::sync::Arc::new(app::editor_draft::EditorDraftStore::new());
@@ -2214,12 +2221,13 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         // 多 Pin N+1（贴图的保存 / 另存为 / 编辑自 0.31.3 起走内容动作集）
         app::commands::pin_spare_ready,
         app::commands::screenshot_save,
+        // 图片编辑器会话（0.31.8）：确认按会话绑定的目标写入；复制 / 钉图 / 另存为
+        // 是显式输出，取消不写入。
+        app::commands::commit_image_editor,
         app::commands::image_editor_copy,
         app::commands::image_editor_pin,
         app::commands::image_editor_save,
         app::commands::image_editor_cancel,
-        // 0.20.x：pin 来源编辑器的勾按钮——编辑结果替换回原 pin 窗口
-        app::commands::image_editor_apply_to_pin,
         app::commands::screenshot_save_replay_file,
         app::commands::screenshot_set_annotation_mode,
         app::commands::screenshot_window_list,

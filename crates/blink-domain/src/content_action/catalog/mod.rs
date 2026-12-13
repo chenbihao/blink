@@ -10,8 +10,9 @@
 //!
 //! **可用性四道闸**（phase 0.31 §3.6）——不满足即不出现、不置灰；列表过滤与
 //! 执行复核共用 [`availability`]：
-//! 1. 目标能力已注册且本地 surface 可调用（Interaction 启动型由执行器复核端口）；
-//! 2. `disabled_builtin_actions` 未禁用该动作（按目标能力 id 判定）；
+//! 1. 目标能力已注册且本地 surface 可调用（没有归属能力的 Interaction 启动型
+//!    由执行器复核领域服务是否可用）；
+//! 2. `disabled_builtin_actions` 未禁用该动作（按目标或归属能力 id 判定）；
 //! 3. 前置条件全部满足（[`Precondition`]）；
 //! 4. 内容种类与 surface 匹配。
 //!
@@ -50,7 +51,7 @@ pub enum ContentActionGroup {
 
 // ── 目标 ─────────────────────────────────────────────────────────────────────
 
-/// 动作的目标——两类（phase 0.31 §3.4）。
+/// 动作的目标（phase 0.31 §3.4）：绑参后调用的能力，或由应用层启动的 Interaction。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentTarget {
     /// 绑参后经 `CapabilityRegistry::invoke` 执行。
@@ -62,10 +63,15 @@ pub enum ContentTarget {
     /// `SurfacePort::start_content_editor`：端口把 `EditorError` 摊平成无结构的
     /// `Unavailable`，会丢掉 `editor_busy` 等前端按码提示的错误码。
     ContentEditor,
-    /// 从贴图窗口打开图片编辑器：带贴图来源（原窗口与图片版本），编辑结果可
-    /// 原位替换回贴图。通用图片编辑能力不带贴图来源，做不到写回；同
-    /// `ContentEditor` 由应用层直接启动。
-    PinEditor,
+    /// 按内容句柄打开图片编辑器（0.31.8）：Interaction 启动型，由应用层图片编辑
+    /// 服务启动，打开时按句柄绑定类型化提交目标——复制到剪贴板、应用到贴图，
+    /// 或更新面板图片。通用图片编辑能力只拿得到图片字节、拿不到来源身份，
+    /// 绑不出原位写回的目标。
+    ///
+    /// `capability` 是这条入口的归属能力：编辑器的启动不属于它，但条目照旧受
+    /// 它的注册、本地可调用与「禁用内置动作」约束，功能目录把它投影为该能力
+    /// 的「内容右键」。
+    ImageEditor { capability: &'static str },
     /// 以翻译贴图打开：贴出原图并显示“翻译中”，翻译覆盖（OCR → 翻译 → 嵌图
     /// 渲染 → 原地替换）由贴图窗口在自己的会话里完成——图上文字层与译文原地
     /// 替换是贴图窗口自己的 Interaction 呈现，留在贴图窗口。贴图窗口自身发起
@@ -272,6 +278,18 @@ pub struct ContentActionDef {
     pub result: ResultPolicy,
 }
 
+impl ContentActionDef {
+    /// 这条入口在功能目录与开关下的归属能力：能力目标就是它自己，带能力关联的
+    /// Interaction 入口归到关联的能力上；其余 Interaction 启动型没有归属。
+    pub fn catalog_capability(&self) -> Option<&'static str> {
+        match self.target {
+            ContentTarget::Capability(capability_id)
+            | ContentTarget::ImageEditor { capability: capability_id } => Some(capability_id),
+            ContentTarget::ContentEditor | ContentTarget::PinTranslate => None,
+        }
+    }
+}
+
 // 图片动作适用：已存储的图片，以及静态图片文件（0.31.1 细化继承——单图片
 // 文件条目一步钉图或编辑，取代“先存为图片条目”的两段式）。动图不在其中：
 // 图片动作都以 PNG 字节为输入，GIF / 动态 WebP 仅预览、不做静态解码。
@@ -284,8 +302,8 @@ const TEXT_FILE: &[ContentKind] = &[ContentKind::File(FileType::Text)];
 /// 音频，剪贴板里的音频以文件条目出现。
 const AUDIO_FILE: &[ContentKind] = &[ContentKind::File(FileType::Audio)];
 
-/// “编辑图片”在贴图窗口与其余 surface 上是同一条用户可见动作，只是目标不同
-/// （贴图面带贴图来源）：文案只写一处。
+/// “编辑图片”在贴图窗口与其余 surface 上是同一条用户可见动作，文案只写一处。
+/// 两条目录条目都由应用层图片编辑服务启动，提交目标按句柄的来源绑定。
 const EDIT_IMAGE_TITLE: (&str, &str) = ("编辑图片", "Edit Image");
 
 fn image_ref(content: &BoundContent) -> Value {
@@ -450,13 +468,16 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
         group: ContentActionGroup::Open,
         kinds: IMAGE_AND_IMAGE_FILE,
         input: ContentInput::Image,
-        resource_use: Some(ResourceUse::DecodeImage),
+        // Interaction 启动型：不签引用，图片由执行器取料后直接交给图片编辑服务。
+        resource_use: None,
         keeps_ref: false,
         shows_target: false,
-        // 贴图窗口的“编辑图片”带贴图来源（`pin.edit`），编辑结果才能替换回贴图。
+        // 贴图窗口的“编辑图片”是 `pin.edit`：同一条用户可见动作，菜单 id 不同。
         exclude_surfaces: &[ContentSurface::Pin],
-        target: ContentTarget::Capability("edit_clipboard_image"),
-        bind: Some(image_ref),
+        target: ContentTarget::ImageEditor {
+            capability: "edit_clipboard_image",
+        },
+        bind: None,
         // 通用图片能力，不属于截图功能族，也不设 chord 前置。
         requires: &[],
         result: ResultPolicy::Handoff,
@@ -468,12 +489,14 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
         group: ContentActionGroup::Open,
         kinds: &[ContentKind::Image],
         input: ContentInput::Image,
-        // Interaction 启动型：不签引用，贴图窗口与图片版本由执行器直接交给宿主。
+        // Interaction 启动型：不签引用，贴图窗口与图片版本由执行器取料后交给服务。
         resource_use: None,
         keeps_ref: false,
         shows_target: false,
         exclude_surfaces: &[ContentSurface::Main, ContentSurface::QuickPanel],
-        target: ContentTarget::PinEditor,
+        target: ContentTarget::ImageEditor {
+            capability: "edit_clipboard_image",
+        },
         bind: None,
         requires: &[],
         result: ResultPolicy::Handoff,
@@ -932,7 +955,7 @@ pub trait ActionGate {
     fn kinds(&self) -> &[ContentKind];
     /// 不出现的 surface。
     fn excluded_on(&self) -> &[ContentSurface];
-    /// 目标能力；Interaction 启动型为 `None`——没有能力可查，前两道闸对它恒
+    /// 目标能力；没有归属能力的 Interaction 启动型为 `None`——前两道闸对它恒
     /// 通过，领域服务是否可用由执行器在启动时复核。
     fn capability(&self) -> Option<&str>;
     /// 目标就是插件能力：未注册的含义是插件未启用，原因更具体。
@@ -958,10 +981,7 @@ impl ActionGate for ContentActionDef {
         self.exclude_surfaces
     }
     fn capability(&self) -> Option<&str> {
-        match self.target {
-            ContentTarget::Capability(capability_id) => Some(capability_id),
-            _ => None,
-        }
+        self.catalog_capability()
     }
     fn requires(&self) -> &[Precondition] {
         self.requires
@@ -971,8 +991,9 @@ impl ActionGate for ContentActionDef {
 /// 四道闸求值——列表过滤与执行复核共用的唯一入口。
 ///
 /// `caps` / `chords` 分别是 Capability 与 Chord 注册表；`Plugin` 前置看目标
-/// 插件能力是否已注册（插件禁用时其能力已被撤销）。Interaction 启动型没有
-/// 能力可查：第 1、2 道闸对它恒通过，领域服务是否可用由执行器在启动时复核。
+/// 插件能力是否已注册（插件禁用时其能力已被撤销）。没有归属能力的 Interaction
+/// 启动型没有能力可查：第 1、2 道闸对它恒通过，领域服务是否可用由执行器在启动时
+/// 复核；带能力关联的（如图片编辑器）照常过这两道闸。
 pub fn availability(
     action: &dyn ActionGate,
     kind: ContentKind,

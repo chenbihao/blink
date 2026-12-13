@@ -356,6 +356,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 8. **`/prompt` inserts reusable instructions; `@` finds recently copied attachments**. Review before sending.
 9. **Press `Alt+Q` again in the main window's AI mode** to save the temporary conversation in a separate window.
 10. **Give Chord actions global hotkeys** to take screenshots or open chat while the main window is hidden.
+11. **Where an image edit goes depends on where it came from**: confirming replaces a pin in place (same position and zoom), updates the same Quick Panel entry, or copies to the clipboard for everything else. If the original changed while you were editing, you get a conflict notice and your edit stays open — copy it to the clipboard or save it as a file.
 
 ---
 

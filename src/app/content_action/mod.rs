@@ -1,6 +1,6 @@
 //! 内容动作应用层（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频；0.31.3 并入
-//! 贴图窗口与插件贡献的条目）：句柄 → 能力输入的解析器，以及 `content_actions` /
-//! `run_content_action` 两个命令。
+//! 贴图窗口与插件贡献的条目；0.31.8 并入带提交目标的图片编辑）：句柄 → 能力输入
+//! 的解析器，以及 `content_actions` / `run_content_action` 两个命令。
 //!
 //! 分工（phase 0.31 §3.3）：目录（domain，纯数据）说明“做什么、绑什么参数”，
 //! 本层只把句柄解析成能力输入——按动作签发只授予所需 `ResourceUse` 的
@@ -36,6 +36,7 @@ use crate::app::command_error::CommandError;
 use crate::app::dialogs::ui_language;
 use crate::app::domain_env::TauriDomainEnv;
 use crate::app::editor::EditorSessionService;
+use crate::app::image_editor::ImageEditorService;
 use crate::domain::capability::{Capability, CapabilityRegistry};
 use crate::domain::capability::CapabilityError;
 use crate::domain::chord::ChordRegistry;
@@ -43,10 +44,11 @@ use crate::domain::event::CapabilityEnv;
 use crate::domain::plugin::{PluginEngine, PluginSettingResolver};
 use crate::infra::data::DbPools;
 
+use crate::app::image_editor::ImageEditorLauncher;
 use execute::{
     ActionConfirmer, ContentEditorLauncher, Evaluator, Executor, PinWindowHost, SttPrimer,
 };
-use resolve::{ContentStore, resolve};
+use resolve::{ContentStore, PinIdentity, resolve};
 
 tokio::task_local! {
     /// 发起内容动作的窗口标签。需要父窗口的端口实现（另存为对话框）取它；
@@ -98,8 +100,9 @@ impl ContentStore for AppStore<'_> {
             })
     }
 
-    async fn pin_version(&self, label: &str) -> Option<u64> {
-        crate::infra::platform::window::get_pin_snapshot(label).map(|pin| pin.version)
+    async fn pin_identity(&self, label: &str) -> Option<PinIdentity> {
+        crate::infra::platform::window::get_pin_snapshot(label)
+            .map(|pin| PinIdentity { session: pin.session, version: pin.version })
     }
 
     async fn pin_png(&self, _label: &str, version: u64) -> Result<Vec<u8>, ResolveError> {
@@ -275,9 +278,13 @@ pub async fn run_content_action(
         editor: app
             .try_state::<Arc<EditorSessionService>>()
             .map(|service| service.inner().as_ref() as &dyn ContentEditorLauncher),
+        // 图片编辑器带提交目标打开：贴图原位替换、面板条目原位更新。
+        image_editor: app
+            .try_state::<Arc<ImageEditorService>>()
+            .map(|service| service.inner().as_ref() as &dyn ImageEditorLauncher),
         // 音频的引擎就绪经 EngineManager，GUI 运行时始终可发起（未就绪由它如实报错）。
         stt: Some(app as &dyn SttPrimer),
-        // 贴图来源编辑器与翻译贴图都落到桌面贴图窗口。
+        // 翻译贴图落到桌面贴图窗口。
         pin_host: Some(app as &dyn PinWindowHost),
         // 危险 / 敏感的插件动作在发起窗口上弹原生确认框。
         confirmer: Some(app as &dyn ActionConfirmer),

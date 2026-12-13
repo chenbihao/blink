@@ -426,34 +426,43 @@ export function screenshotSave(pngData, path) {
     return invoke("screenshot_save", pngData, {headers});
 }
 
-/** 0.19.14 raw IPC：PNG 直接传 Uint8Array，避开 JSON 序列化开销。 */
-export function imageEditorCopy(pngData) {
-    return invoke('image_editor_copy', pngData);
+/** 0.19.14 raw IPC：PNG 直接传 Uint8Array，避开 JSON 序列化开销。
+ *  0.31.8：编辑器窗口的请求随带会话身份，宿主据此只承接当前会话的请求。 */
+function imageEditorSessionHeaders(session) {
+    if (!session?.sessionRef) return {};
+    return {'session-ref': session.sessionRef, 'generation': String(session.generation)};
 }
 
-export function imageEditorPin(pngData, showTranslating) {
+/** 图片编辑会话的显式输出：复制到剪贴板。成功即结束会话，失败保留编辑内容。 */
+export function imageEditorCopy(pngData, session) {
+    return invoke('image_editor_copy', pngData, {headers: imageEditorSessionHeaders(session)});
+}
+
+/** 图片编辑会话的显式输出：钉图。 */
+export function imageEditorPin(pngData, showTranslating, session) {
     return invoke('image_editor_pin', pngData, {
-        headers: {'show-translating': String(showTranslating ?? false)},
+        headers: {...imageEditorSessionHeaders(session), 'show-translating': String(showTranslating ?? false)},
     });
 }
 
-export function imageEditorSave(pngData, path) {
-    const headers = {};
+/** 图片编辑会话的显式输出：另存为。用户取消时拒绝，code 为 `cancelled`。 */
+export function imageEditorSave(pngData, path, session) {
+    const headers = imageEditorSessionHeaders(session);
     if (path) headers['path'] = path;
     return invoke('image_editor_save', pngData, {headers});
 }
 
-/** 0.20.x：把编辑结果应用回原 pin 窗口（pin 来源编辑器的勾按钮）。
- *  @param {string} label 原 pin 窗口 label；原窗口已关时后端自动重新 pin 到桌面。
- *  raw IPC：PNG 直接传 Uint8Array，label 走 headers。 */
-export function imageEditorApplyToPin(pngData, label) {
-    const headers = {};
-    if (label) headers['label'] = label;
-    return invoke('image_editor_apply_to_pin', pngData, {headers});
+/** 图片编辑会话的确认（0.31.8）：把合成后的 PNG 提交到会话绑定的目标——
+ *  复制到剪贴板、应用到贴图或更新面板图片，目标由宿主按会话保存。
+ *  失败时后端保留会话，`stale_session` 表示这个窗口的会话已被替换或结束。 */
+export function imageEditorCommit(pngData, session) {
+    return invoke('image_editor_commit', pngData, {headers: imageEditorSessionHeaders(session)});
 }
 
-export function imageEditorCancel() {
-    return invoke('image_editor_cancel');
+/** 取消图片编辑。带会话身份时只结束那一次会话；图片没能载入时没有身份可带。 */
+export function imageEditorCancel(session) {
+    if (!session?.sessionRef) return invoke('image_editor_cancel');
+    return invoke('image_editor_cancel', {sessionRef: session.sessionRef, generation: session.generation});
 }
 
 // ── 多 Pin N+1 ──

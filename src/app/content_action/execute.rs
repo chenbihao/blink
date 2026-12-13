@@ -1,12 +1,13 @@
 //! 内容动作的求值与执行（0.31.0；0.31.1 并入文本与文件；0.31.2 并入音频；
-//! 0.31.3 并入贴图窗口、翻译贴图与插件贡献的条目）：列表过滤、执行前复核、
-//! Interaction 启动与结果投影。
+//! 0.31.3 并入贴图窗口、翻译贴图与插件贡献的条目；0.31.8 并入带提交目标的图片
+//! 编辑）：列表过滤、执行前复核、Interaction 启动与结果投影。
 //!
 //! 执行路径按条目目标分两类（phase 0.31 §3.4）：Capability 目标绑参后经
 //! `CapabilityRegistry::invoke_instance`（来源恒为 `LocalSurface`，origin / runtime
 //! 门禁照常）——复核、确认与执行绑定同一个能力实例：插件在确认框开着时被禁用
 //! 再启用，同 id 注册的就是新实现，用户同意的不是它。Interaction 启动型由应用层
-//! 经领域服务或窗口宿主直接启动——带来源打开内容编辑器经 `EditorSessionService`，
+//! 经领域服务或窗口宿主直接启动——带提交目标打开图片编辑器经 `ImageEditorService`，
+//! 带来源打开内容编辑器经 `EditorSessionService`，
 //! 不走 `SurfacePort::start_content_editor`：端口实现会把 `EditorError` 摊平成
 //! 无结构的 `Unavailable`，丢掉前端按码提示的 `editor_busy`。
 //!
@@ -34,6 +35,7 @@ use super::yield_surface::{MainWindowLifecycle, YieldSurface};
 use crate::app::command_error::CommandError;
 use crate::app::commands::SttEnsureError;
 use crate::app::editor::EditorSessionService;
+use crate::app::image_editor::ImageEditorLauncher;
 use crate::domain::capability::policy::SurfacePort;
 use crate::domain::capability::{
     Capability, CapabilityError, CapabilityRegistry, CapabilityResult, InvocationOrigin,
@@ -300,12 +302,10 @@ impl SttPrimer for tauri::AppHandle {
     }
 }
 
-/// 贴图窗口宿主：两个需要窗口上下文的 Interaction 启动。命令传 Tauri 实现，
-/// 单测传记录桩；没有桌面宿主的运行时按“目标不可用”处理。
+/// 贴图窗口宿主：需要窗口上下文的 Interaction 启动。命令传 Tauri 实现，单测传
+/// 记录桩；没有桌面宿主的运行时按“目标不可用”处理。
 #[async_trait::async_trait]
 pub(crate) trait PinWindowHost: Send + Sync {
-    /// 从贴图窗口打开图片编辑器——带贴图来源，编辑结果可原位替换回贴图。
-    async fn open_pin_editor(&self, pin: (&str, u64)) -> Result<(), CommandError>;
     /// 以翻译贴图打开：贴出原图并显示“翻译中”，翻译覆盖由贴图窗口自己完成。
     async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError>;
 }
@@ -383,10 +383,6 @@ impl ActionConfirmer for tauri::AppHandle {
 
 #[async_trait::async_trait]
 impl PinWindowHost for tauri::AppHandle {
-    async fn open_pin_editor(&self, (label, version): (&str, u64)) -> Result<(), CommandError> {
-        crate::app::commands::open_pin_image_editor(self.clone(), label.to_string(), version).await
-    }
-
     async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError> {
         crate::app::commands::open_translated_pin(self, png)
             .map_err(|detail| CommandError::new("internal_error", detail, true))
@@ -489,6 +485,8 @@ pub(crate) struct Executor<'a> {
     pub(crate) surface: Option<&'a dyn SurfacePort>,
     pub(super) main_window: Option<(&'a dyn MainWindowLifecycle, u64)>,
     pub(crate) editor: Option<&'a dyn ContentEditorLauncher>,
+    /// 带提交目标打开图片编辑器；没有这个服务的运行时按“目标不可用”处理。
+    pub(crate) image_editor: Option<&'a dyn ImageEditorLauncher>,
     pub(crate) stt: Option<&'a dyn SttPrimer>,
     pub(crate) pin_host: Option<&'a dyn PinWindowHost>,
     /// 危险 / 敏感的插件动作的执行前确认；没有桌面宿主的运行时为 `None`。
@@ -514,8 +512,8 @@ impl Executor<'_> {
                 self.start_editor(action, resolved, language, yielded.as_ref())
                     .await
             }
-            ContentTarget::PinEditor => {
-                self.start_pin_editor(action, resolved, language, yielded.as_ref())
+            ContentTarget::ImageEditor { .. } => {
+                self.start_image_editor(action, resolved, language, store, yielded.as_ref())
                     .await
             }
             ContentTarget::PinTranslate => {
@@ -766,29 +764,33 @@ impl Executor<'_> {
             .map(|_| ContentActionOutcome::Handoff)
     }
 
-    /// `pin.edit`：从贴图窗口打开图片编辑器（贴图来源）。贴图窗口自己不收起，
-    /// 编辑完成后由编辑器原位替换回它。
-    async fn start_pin_editor(
+    /// `image.edit` / `pin.edit`：按内容句柄打开图片编辑器，提交目标随来源绑定
+    /// ——贴图原位替换、面板条目原位更新，其余复制到剪贴板（phase 0.31 §5.9）。
+    /// 图片字节由这里取料后直接交给编辑服务，不签引用、不经前端。贴图窗口自己
+    /// 不收起；从主窗发起时让位，失败由执行器恢复。
+    async fn start_image_editor(
         &self,
         action: &ContentActionDef,
         resolved: &Resolved,
         language: &str,
+        store: &dyn ContentStore,
         yielded: Option<&YieldSurface<'_>>,
     ) -> Result<ContentActionOutcome, CommandError> {
-        let Some(host) = self.pin_host else {
+        let Some(editor) = self.image_editor else {
             return Err(builtin_unavailable(
                 action,
                 language,
                 Unavailable::Capability,
             ));
         };
-        let pin = resolved
-            .pin()
-            .ok_or_else(|| shape_error("贴图", &resolved.material))?;
+        let (png, _) = resolve::load_image(store, &resolved.material)
+            .await
+            .map_err(ResolveError::into_command_error)?;
+        let (source, target) = resolved.editor_target()?;
         if let Some(yielded) = yielded {
             yielded.yield_for_handoff(action.id).await?;
         }
-        host.open_pin_editor(pin).await?;
+        editor.launch(png, source, target).await?;
         Ok(ContentActionOutcome::Handoff)
     }
 

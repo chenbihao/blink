@@ -18,7 +18,7 @@ pub(crate) enum Tab {
     Notes,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub(super) struct ImagePlacement {
     pub x: i32,
     pub y: i32,
@@ -218,6 +218,40 @@ impl SidebarStore {
             write_bytes(&self.image_path(&image, true), thumbnail)?;
             sidebar.images.retain(|item| item.id != id);
             sidebar.images.insert(0, image.clone());
+            Ok((image, true))
+        })
+    }
+
+    /// 编辑确认后的原位更新（0.31.8）：同一条目提升版本，卡片顺序与钉回位置都
+    /// 不变。与重新暂存（[`Self::save_image`]）不同——那是“又放进来一次”，条目
+    /// 回到最前，钉回位置取贴图当前的几何。条目已删或版本已变时不动任何数据。
+    pub(super) fn replace_image(
+        &self,
+        id: u64,
+        expected_version: u64,
+        dimensions: (u32, u32),
+        original: &[u8],
+        thumbnail: &[u8],
+    ) -> Result<StagedImage, SidebarError> {
+        self.mutate(None, |sidebar| {
+            let index = sidebar
+                .images
+                .iter()
+                .position(|image| image.id == id)
+                .ok_or(SidebarError::Missing)?;
+            if sidebar.images[index].version != expected_version {
+                return Err(SidebarError::Conflict);
+            }
+            let mut image = sidebar.images[index].clone();
+            image.version = sidebar.revision + 1;
+            image.saved_at = chrono::Utc::now().timestamp_millis();
+            image.width = dimensions.0;
+            image.height = dimensions.1;
+            // Data and thumbnail must both be durable before publishing their generation.
+            write_bytes(&self.image_path(&image, false), original)?;
+            write_bytes(&self.image_path(&image, true), thumbnail)?;
+            // 原位换掉：条目留在原来的位置，钉回位置沿用打开编辑器时的那一个。
+            sidebar.images[index] = image.clone();
             Ok((image, true))
         })
     }
@@ -456,6 +490,78 @@ mod tests {
                 .unwrap()
                 .1,
             b"original"
+        );
+    }
+
+    #[test]
+    fn editing_keeps_the_card_where_it_is_and_its_way_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidebarStore::new(dir.path().into());
+        let first = store
+            .save_image(None, PLACEMENT, (260, 600), b"first", b"thumb")
+            .unwrap();
+        let way_back = ImagePlacement {
+            x: -100,
+            y: 77,
+            width_dip: 300.0,
+        };
+        let second = store
+            .save_image(None, way_back, (80, 60), b"second", b"thumb")
+            .unwrap();
+        let edited = store
+            .replace_image(second.id, second.version, (120, 90), b"edited", b"new-thumb")
+            .unwrap();
+        // 同一条目、新版本；顺序、钉回位置都不动，尺寸随编辑结果走。
+        assert_eq!(edited.id, second.id);
+        assert!(edited.version > second.version);
+        assert_eq!(edited.placement, way_back);
+        assert_eq!((edited.width, edited.height), (120, 90));
+        let images = store.snapshot().0.unwrap().images;
+        assert_eq!(
+            images.iter().map(|image| (image.id, image.version)).collect::<Vec<_>>(),
+            [(second.id, edited.version), (first.id, first.version)],
+            "被编辑的卡片不挪到最前"
+        );
+        assert_eq!(store.image_bytes(second.id, edited.version, false).unwrap().1, b"edited");
+        assert_eq!(store.image_bytes(second.id, edited.version, true).unwrap().1, b"new-thumb");
+        // 旧版本不再可读；条目已删或版本已变时不动任何数据。
+        assert!(matches!(
+            store.image_bytes(second.id, second.version, false),
+            Err(SidebarError::Conflict)
+        ));
+        assert!(matches!(
+            store.replace_image(second.id, second.version, (1, 1), b"late", b"t"),
+            Err(SidebarError::Conflict)
+        ));
+        assert!(matches!(
+            store.replace_image(99, 1, (1, 1), b"gone", b"t"),
+            Err(SidebarError::Missing)
+        ));
+        assert_eq!(
+            store.image_bytes(second.id, edited.version, false).unwrap().1,
+            b"edited"
+        );
+        // 新旧两版的文件都还在，直到下一次提交把备份推进。
+        assert!(store.image_path(&second, false).exists());
+        assert!(store.image_path(&edited, false).exists());
+    }
+
+    #[test]
+    fn a_failed_replace_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidebarStore::new(dir.path().into());
+        let first = store
+            .save_image(None, PLACEMENT, (260, 600), b"original", b"thumb")
+            .unwrap();
+        let primary = dir.path().join("sidebar.json");
+        std::fs::remove_file(&primary).unwrap();
+        std::fs::create_dir(&primary).unwrap();
+        assert!(store.replace_image(first.id, first.version, (1, 1), b"edited", b"t").is_err());
+        std::fs::remove_dir(&primary).unwrap();
+        assert_eq!(
+            store.image_bytes(first.id, first.version, false).unwrap().1,
+            b"original",
+            "写盘失败后条目仍是原来那一版"
         );
     }
 

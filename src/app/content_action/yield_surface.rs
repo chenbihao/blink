@@ -215,8 +215,8 @@ impl SurfacePort for YieldSurface<'_> {
         self.inner.start_region_capture(hide_blink_main).await
     }
 
-    fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError> {
-        self.inner.start_image_editor(source)
+    async fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError> {
+        self.inner.start_image_editor(source).await
     }
 
     fn start_content_editor(

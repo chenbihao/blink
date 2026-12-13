@@ -1,9 +1,13 @@
 //! `edit_clipboard_image` Capability（0.21.1）——从 Action 迁移为 Safe GUI Capability。
 //!
 //! 打开图片编辑器。无参读取当前剪贴板图片（行为自 0.21.1 不变）；0.31.0 起
-//! 接受可选 `image_ref`，按句柄编辑已存储的图片（剪贴板历史 / 快捷面板），
-//! 图片字节不经前端周转。返回“已启动、等待用户”；已有活跃会话时激活现有窗口。
+//! 接受可选 `image_ref`，按句柄编辑已存储的图片，图片字节不经前端周转。
+//! 返回“已启动、等待用户”；已有活跃会话时激活现有窗口。
 //! 需要 GUI_SURFACE 运行时。AI 推荐 allowlist 默认开启；MCP 代码级禁止。
+//!
+//! 0.31.8：本能力的编辑会话固定以「复制到剪贴板」为提交目标——能力只拿得到
+//! 图片字节、拿不到来源身份，绑不出原位写回的目标；带来源的编辑（应用到贴图、
+//! 更新面板图片）由内容动作经应用层图片编辑服务启动，同一个服务、同一份约束。
 
 use std::sync::Arc;
 
@@ -27,7 +31,7 @@ impl Capability for EditClipboardImage {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: "edit_clipboard_image".into(),
-            description: "Open an image in the local annotation editor. Without arguments it opens the current clipboard image; with image_ref it opens that stored image (from content actions)".into(),
+            description: "Open an image in the local annotation editor. Without arguments it opens the current clipboard image; with image_ref it opens that stored image. The edited result is copied to the clipboard".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -92,6 +96,7 @@ impl Capability for EditClipboardImage {
         surface.hide_main_window("edit_clipboard_image");
         let started_new = surface
             .start_image_editor(source)
+            .await
             .map_err(|e| CapabilityError::Internal {
                 detail: e.to_string(),
             })?;

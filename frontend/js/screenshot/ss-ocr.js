@@ -207,7 +207,7 @@ export function showTransientHint(msg, {isError = false, duration = 2000} = {}) 
 export function updateOutputButtonsDisabled() {
     const overlay = annot.getOverlay();
     const disabled = ss.ocrBusy || (ss.translationBusy && overlay && overlay.mode === 'translated');
-    ['btn-save', 'btn-pin', 'btn-copy'].forEach((id) => {
+    ['btn-save', 'btn-pin', 'btn-copy', 'btn-copy-clipboard'].forEach((id) => {
         const btn = document.getElementById(id);
         if (btn) btn.disabled = disabled;
     });

@@ -1,8 +1,9 @@
 use super::{
-    LABEL, blocking, panel, require_panel, sidebar_store::{ImagePlacement, SidebarError},
+    LABEL, blocking, panel, require_panel,
+    sidebar_store::{ImagePlacement, SidebarError},
 };
 use crate::{
-    app::window_orchestrator::on_ui,
+    app::{image_editor::ImageEditorError, window_orchestrator::on_ui},
     domain::event_names::EventNames,
     infra::platform::window::{self, PinImage},
 };
@@ -16,11 +17,15 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, ipc::Response};
 
 const THUMBNAIL_EDGE: u32 = 768;
 
+/// 一张钉回桌面的面板图片。`version` 是关联的面板版本，`pin_version` 是窗口当前
+/// 显示的图片版本——两者一起才分得清“窗口还显示着关联时的那一版”和“桌面贴图
+/// 已经独立换图”（0.31.8）。
 #[derive(Clone)]
 struct LivePin {
     label: String,
     session: u64,
     version: u64,
+    pin_version: u64,
 }
 
 #[derive(Default)]
@@ -169,6 +174,7 @@ pub async fn quick_panel_stage_image(
             label: label.clone(),
             session: source_session,
             version: saved.version,
+            pin_version: version,
         },
     );
     let id = saved.id;
@@ -285,6 +291,138 @@ fn content_placement(dimensions: (u32, u32)) -> ImagePlacement {
     }
 }
 
+/// 钉回窗口相对面板条目的现状（0.31.8）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveState {
+    /// 没有关联窗口，或它已被回收、标签借给了别的贴图。
+    Absent,
+    /// 窗口关联的就是这一版面板图片。
+    Current,
+    /// 面板条目已前移（编辑确认），窗口还显示着关联时的那一版。
+    Stale,
+    /// 桌面贴图已独立换图：它显示的不是面板里的任何一版。
+    Diverged,
+}
+
+/// 钉回窗口此刻的 `(会话, 图片版本)` 与关联对得上：它显示的仍是关联时同步过去的
+/// 那一张。编辑确认后只有这种窗口才跟着更新——桌面贴图就地换过图（翻译、自己
+/// 编辑过）就保留它的内容。
+fn shows_synced_image(live: &LivePin, current: Option<(u64, u64)>) -> bool {
+    matches!(current, Some((session, pin_version)) if session == live.session && pin_version == live.pin_version)
+}
+
+/// 判定钉回窗口相对面板某一版本的现状（钉回时用）。`current` 是窗口此刻的
+/// `(会话, 图片版本)`，`version` 是要对上的面板版本。面板版本对上就是同一张图；
+/// 面板前移后看窗口当前显示的图片版本——仍是关联时同步过去的那一版，说明只是
+/// 没跟上，可以同步；已经是别的图，就保留它的内容，不拿新内容覆盖。
+fn live_state(live: Option<&LivePin>, current: Option<(u64, u64)>, version: u64) -> LiveState {
+    let Some(live) = live else {
+        return LiveState::Absent;
+    };
+    let Some((session, pin_version)) = current else {
+        return LiveState::Absent;
+    };
+    if session != live.session {
+        return LiveState::Absent;
+    }
+    if live.version == version {
+        LiveState::Current
+    } else if pin_version == live.pin_version {
+        LiveState::Stale
+    } else {
+        LiveState::Diverged
+    }
+}
+
+/// 把窗口的图片更新到面板的这一版之后，关联跟着前移。
+fn advance_live(shelf: &ImageShelf, id: u64, version: u64, pin_version: u64) {
+    if let Some(pin) = shelf.live.lock().unwrap().get_mut(&id) {
+        pin.version = version;
+        pin.pin_version = pin_version;
+    }
+}
+
+/// 编辑确认：同一条目原位更新，提升版本（phase 0.31 §5.9）。
+///
+/// 图片与缩略图先落盘、再发布新版本——写盘失败时条目仍是原来那一版。已从这张
+/// 卡片钉回桌面的窗口若仍显示同一版本，落盘后在同一窗口更新并推进关联版本；
+/// 桌面贴图已独立换图时保留它的内容（旧关联留在原版本上，之后的钉回按冲突提示，
+/// 窗口刷新失败时留给下一次钉回同步）。窗口这一步不改变提交结果：面板里保存好的
+/// 新版本已经可读。
+pub(crate) async fn replace_panel_image(
+    app: &AppHandle,
+    id: u64,
+    version: u64,
+    png: Vec<u8>,
+) -> Result<(), ImageEditorError> {
+    let state = panel(app);
+    let _gate = state.image_shelf.gate.lock().await;
+    let png = Arc::new(png);
+    // 原图与缩略图先落盘、再发布新版本：写盘失败时条目仍是原来那一版。
+    let for_window = Arc::clone(&png);
+    let owner = state.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let (dimensions, thumbnail) = make_thumbnail(&png).map_err(ImageEditorError::Storage)?;
+        owner
+            .sidebar
+            .replace_image(id, version, dimensions, &png, &thumbnail)
+            .map_err(|error| match error {
+                SidebarError::Missing => ImageEditorError::Conflict {
+                    target: "panel_image",
+                    reason: "entry_missing",
+                },
+                SidebarError::Conflict => ImageEditorError::Conflict {
+                    target: "panel_image",
+                    reason: "entry_changed",
+                },
+                other => ImageEditorError::Storage(store_error(other)),
+            })
+    })
+    .await
+    .map_err(|error| ImageEditorError::Storage(error.to_string()))??;
+    let published = || {
+        sidebar_changed(app);
+        tracing::debug!(id, version = saved.version, "quick panel image replaced by edit");
+    };
+
+    // 已从这张卡片钉回桌面的窗口：仍显示关联时的那一版才跟着更新。没有钉回
+    // 窗口，或桌面贴图已独立换图，都不动它。
+    let live = state.image_shelf.live.lock().unwrap().get(&id).cloned();
+    let current = live
+        .as_ref()
+        .and_then(|live| window::get_pin_snapshot(&live.label))
+        .map(|pin| (pin.session, pin.version));
+    let Some(live) = live.clone().filter(|live| shows_synced_image(live, current)) else {
+        if live.is_some() {
+            tracing::debug!(id, "quick panel image replaced; its desktop window is kept as it is");
+        }
+        published();
+        return Ok(());
+    };
+    let label = live.label.clone();
+    let target = live.label.clone();
+    let refreshed = on_ui(app, move |app| {
+        window::replace_pin_image(app, &target, live.session, live.pin_version, for_window)
+    })
+    .await;
+    match refreshed {
+        Ok(window::PinReplace::Replaced) => {
+            if let Some(pin) = window::get_pin_snapshot(&label) {
+                advance_live(&state.image_shelf, id, saved.version, pin.version);
+            }
+        }
+        // 面板里的新版本已经可读。窗口没跟上时关联留在原版本上：下一次钉回在
+        // 同一窗口同步，旧版贴图回存则由版本校验拦下。
+        _ => tracing::warn!(
+            id,
+            version = saved.version,
+            "quick panel image saved but its desktop window was not refreshed"
+        ),
+    }
+    published();
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn quick_panel_image(
     window: WebviewWindow,
@@ -359,14 +497,24 @@ pub async fn quick_panel_image_action(
     Ok(())
 }
 
+/// 钉回时桌面上那张关联窗口的处置。
+enum OnDesktop {
+    /// 已聚焦那张窗口。
+    Focused,
+    /// 窗口还显示上一版：带着这一版的字节去同一窗口更新。
+    Behind(LivePin),
+    /// 桌面上没有这张图：按钉回位置新建。
+    None,
+}
+
 async fn restore(app: &AppHandle, id: u64, version: u64, epoch: Option<u64>) -> Result<(), String> {
     let state = panel(app);
     let owner = state.clone();
-    let existing = on_ui(app, move |app| {
+    let on_desktop = on_ui(app, move |app| {
         focus_live(app, &owner.image_shelf, id, version, epoch)
     })
     .await?;
-    if existing {
+    if matches!(on_desktop, OnDesktop::Focused) {
         return Ok(());
     }
     let owner = state.clone();
@@ -380,6 +528,9 @@ async fn restore(app: &AppHandle, id: u64, version: u64, epoch: Option<u64>) -> 
     on_ui(app, move |app| {
         if epoch.is_some_and(|epoch| !state.shown(epoch)) {
             return Err("old_session".into());
+        }
+        if let OnDesktop::Behind(live) = on_desktop {
+            return sync_live_pin(app, &state.image_shelf, id, &live, version, bytes);
         }
         let placement = saved.placement;
         let label = window::restore_pin_window(
@@ -396,6 +547,7 @@ async fn restore(app: &AppHandle, id: u64, version: u64, epoch: Option<u64>) -> 
                 label,
                 session: pin.session,
                 version,
+                pin_version: pin.version,
             },
         );
         Ok(())
@@ -405,31 +557,64 @@ async fn restore(app: &AppHandle, id: u64, version: u64, epoch: Option<u64>) -> 
     Ok(())
 }
 
+/// 桌面上已有这张图时不在别处再贴一张：同一版本直接聚焦；窗口还停在上一版
+/// （编辑确认后没能刷新）就在同一窗口同步；桌面贴图已独立换图则按冲突提示，
+/// 不拿面板里的内容覆盖它。
 fn focus_live(
     app: &AppHandle,
     shelf: &ImageShelf,
     id: u64,
     version: u64,
     epoch: Option<u64>,
-) -> Result<bool, String> {
+) -> Result<OnDesktop, String> {
     if epoch.is_some_and(|epoch| !panel(app).shown(epoch)) {
         return Err("old_session".into());
     }
     let live = shelf.live.lock().unwrap();
-    let Some(pin) = live.get(&id).filter(|pin| is_live(pin)) else {
-        return Ok(false);
+    let Some(pin) = live.get(&id) else {
+        return Ok(OnDesktop::None);
     };
-    if pin.version != version {
-        return Err("sidebar_conflict".into());
+    let current = window::get_pin_snapshot(&pin.label).map(|pin| (pin.session, pin.version));
+    match live_state(Some(pin), current, version) {
+        LiveState::Absent => Ok(OnDesktop::None),
+        LiveState::Diverged => Err("sidebar_conflict".into()),
+        LiveState::Stale => Ok(OnDesktop::Behind(pin.clone())),
+        LiveState::Current => {
+            let Some(window) = app.get_webview_window(&pin.label) else {
+                return Ok(OnDesktop::None);
+            };
+            // A newly built pin may still be waiting for its page. Its initial show also focuses it.
+            if window.is_visible().unwrap_or(false) {
+                window.set_focus().map_err(|error| error.to_string())?;
+            }
+            Ok(OnDesktop::Focused)
+        }
     }
-    let Some(window) = app.get_webview_window(&pin.label) else {
-        return Ok(false);
-    };
-    // A newly built pin may still be waiting for its page. Its initial show also focuses it.
-    if window.is_visible().unwrap_or(false) {
+}
+
+/// 把钉回窗口更新到面板的这一版，关联跟着前移。窗口在此期间被回收、借给了
+/// 别的贴图或已换图时按冲突返回，不覆盖它此刻显示的内容。
+fn sync_live_pin(
+    app: &AppHandle,
+    shelf: &ImageShelf,
+    id: u64,
+    live: &LivePin,
+    version: u64,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    match window::replace_pin_image(app, &live.label, live.session, live.pin_version, Arc::new(bytes)) {
+        Ok(window::PinReplace::Replaced) => {}
+        Ok(window::PinReplace::Gone) => return Err("sidebar_conflict".into()),
+        Err(error) => return Err(error),
+    }
+    let pin = window::get_pin_snapshot(&live.label).ok_or("image_restore_failed")?;
+    advance_live(shelf, id, version, pin.version);
+    if let Some(window) = app.get_webview_window(&live.label)
+        && window.is_visible().unwrap_or(false)
+    {
         window.set_focus().map_err(|error| error.to_string())?;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -462,5 +647,34 @@ mod tests {
     #[test]
     fn a_pin_that_moved_on_to_another_image_is_said_to_have_changed() {
         assert_eq!(StageOutcome::after_hiding(Ok(false), true), StageOutcome::WindowChanged);
+    }
+
+    fn association() -> LivePin {
+        LivePin {
+            label: "pin-1".into(),
+            session: 5,
+            version: 3,
+            pin_version: 50,
+        }
+    }
+
+    /// 关联窗口的现状：面板版本对上是同一版；面板前移后看窗口当前显示的图片
+    /// 版本——仍是关联时同步过去的那一版只是没跟上，别的图就是独立换图。
+    #[test]
+    fn a_desktop_window_is_current_stale_or_diverged_by_what_it_shows() {
+        let live = association();
+        let current = |session, pin_version| live_state(Some(&live), Some((session, pin_version)), 3);
+        assert_eq!(current(5, 50), LiveState::Current);
+        assert_eq!(current(5, 51), LiveState::Current, "桌面贴图就地换过图，关联的面板版本没变，仍是这张图");
+        assert_eq!(live_state(Some(&live), Some((5, 50)), 4), LiveState::Stale, "面板已更新、窗口还显示上一版");
+        assert_eq!(live_state(Some(&live), Some((5, 52)), 4), LiveState::Diverged, "桌面贴图独立换图后面板才更新");
+        assert_eq!(live_state(Some(&live), Some((9, 50)), 3), LiveState::Absent, "标签已借给别的贴图");
+        assert_eq!(live_state(Some(&live), None, 3), LiveState::Absent, "窗口已关");
+        assert_eq!(live_state(None, Some((5, 50)), 3), LiveState::Absent, "这张卡片没有钉回过");
+        // 编辑确认时只认“窗口显示的仍是关联时同步过去的那一张”。
+        assert!(shows_synced_image(&live, Some((5, 50))));
+        assert!(!shows_synced_image(&live, Some((5, 51))), "桌面贴图独立换过图");
+        assert!(!shows_synced_image(&live, Some((9, 50))), "标签已借给别的贴图");
+        assert!(!shows_synced_image(&live, None), "窗口已关");
     }
 }

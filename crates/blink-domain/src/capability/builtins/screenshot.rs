@@ -1042,7 +1042,7 @@ mod tests {
         ) -> Result<(), crate::capability::SurfaceError> {
             unreachable!()
         }
-        fn start_image_editor(
+        async fn start_image_editor(
             &self,
             _: crate::capability::EditorSourceRef,
         ) -> Result<bool, crate::capability::SurfaceError> {

@@ -1,7 +1,9 @@
-//! 用户侧图片编辑会话载荷。
+//! 用户侧图片编辑载荷。
 //!
-//! 与截图 `SESSION` 分离：这里只暂存用户显式打开编辑器的 PNG，生命周期止于
-//! 当前编辑窗口。它不是 Capability 资源层（ResourceStore），也不跨调用或持久化。
+//! 与截图 `SESSION` 分离：这里只暂存用户显式打开编辑器的 PNG，供编辑器前端的
+//! `/editor` 协议路径与二维码取景读取。它不是 Capability 资源层（ResourceStore），
+//! 也不跨调用或持久化。会话身份、提交目标与提交分派在应用层图片编辑服务
+//! （`crate::app::image_editor`），这里不认识它们。
 //!
 //! 0.20.4：多来源闭环——当前剪贴板、历史图片、pin 图统一进入同一编辑会话。
 //! 资源限制按 phase 文档 §5.5 定义：
@@ -27,33 +29,21 @@ pub struct ImageEditorMeta {
     pub height: u32,
 }
 
-struct Session {
-    png: Arc<Vec<u8>>,
-    pin_version: Option<u64>,
-}
+static SESSION: RwLock<Option<Arc<Vec<u8>>>> = RwLock::new(None);
 
-static SESSION: RwLock<Option<Session>> = RwLock::new(None);
-
-/// 查询编辑会话是否活跃（0.20.4 单会话约束）。
+/// 查询编辑载荷是否仍在（0.20.4 单会话约束）。
 pub fn is_active() -> bool {
     SESSION.read().map(|g| g.is_some()).unwrap_or(false)
 }
 
-/// 尝试建立编辑会话。若已有活跃会话则返回 `AlreadyActive` 错误，不替换。
+/// 尝试建立编辑载荷。若已有活跃载荷则返回 `AlreadyActive` 错误，不替换。
 ///
 /// 资源限制校验：
 /// - 输入字节 ≤ 32 MiB
 /// - PNG 尺寸 width/height ≤ 16_384
 /// - 解码后 RGBA bytes ≤ 256 MiB
 pub fn begin_session(png_data: Vec<u8>) -> Result<ImageEditorMeta, String> {
-    begin_session_with_pin(png_data, None)
-}
-
-pub fn begin_session_with_pin(
-    png_data: Vec<u8>,
-    pin_version: Option<u64>,
-) -> Result<ImageEditorMeta, String> {
-    // 0.20.4：单会话约束——已有活跃会话时拒绝
+    // 0.20.4：单会话约束——已有活跃载荷时拒绝
     if is_active() {
         return Err("AlreadyActive".to_string());
     }
@@ -98,24 +88,13 @@ pub fn begin_session_with_pin(
     if session.is_some() {
         return Err("AlreadyActive".to_string());
     }
-    *session = Some(Session {
-        png: Arc::new(png_data),
-        pin_version,
-    });
+    *session = Some(Arc::new(png_data));
     tracing::debug!(width, height, data_len, "用户图片编辑 SESSION 已建立");
     Ok(ImageEditorMeta { width, height })
 }
 
 pub fn session_png() -> Option<Arc<Vec<u8>>> {
-    SESSION
-        .read()
-        .ok()?
-        .as_ref()
-        .map(|session| Arc::clone(&session.png))
-}
-
-pub fn source_pin_version() -> Option<u64> {
-    SESSION.read().ok()?.as_ref()?.pin_version
+    SESSION.read().ok()?.as_ref().map(Arc::clone)
 }
 
 pub fn end_session() {
@@ -141,20 +120,6 @@ mod tests {
     ];
 
     #[test]
-    fn editor_source_version_is_scoped_to_its_session() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        end_session();
-        begin_session_with_pin(ONE_PIXEL_PNG.to_vec(), Some(41)).unwrap();
-        assert_eq!(source_pin_version(), Some(41));
-        assert!(begin_session_with_pin(ONE_PIXEL_PNG.to_vec(), Some(42)).is_err());
-        assert_eq!(source_pin_version(), Some(41));
-        end_session();
-        begin_session(ONE_PIXEL_PNG.to_vec()).unwrap();
-        assert_eq!(source_pin_version(), None);
-        end_session();
-    }
-
-    #[test]
     fn editor_session_is_independent_and_bounded() {
         let _guard = TEST_LOCK.lock().unwrap();
         end_session();
@@ -166,10 +131,10 @@ mod tests {
                 height: 1
             }
         );
-        assert_eq!(
-            session_png().as_deref().map(|v| v.as_slice()),
-            Some(ONE_PIXEL_PNG)
-        );
+        let png = session_png().expect("载荷应可读");
+        assert_eq!(png.as_slice(), ONE_PIXEL_PNG);
+        // 多次读取共享同一份字节，不为每个读者复制。
+        assert!(Arc::ptr_eq(&png, &session_png().unwrap()));
         end_session();
         assert!(session_png().is_none());
         assert!(begin_session(Vec::new()).is_err());
@@ -182,9 +147,10 @@ mod tests {
         end_session();
         assert!(begin_session(ONE_PIXEL_PNG.to_vec()).is_ok());
         assert!(is_active());
-        // 第二次 begin 应返回 AlreadyActive
-        let err = begin_session(ONE_PIXEL_PNG.to_vec()).unwrap_err();
+        // 第二次 begin 应返回 AlreadyActive，且不替换现有载荷。
+        let err = begin_session(vec![1, 2, 3]).unwrap_err();
         assert_eq!(err, "AlreadyActive");
+        assert_eq!(session_png().unwrap().as_slice(), ONE_PIXEL_PNG);
         end_session();
         assert!(!is_active());
     }

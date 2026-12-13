@@ -660,33 +660,44 @@ impl SurfacePort for TauriDomainEnv {
         Ok(())
     }
 
-    fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError> {
-        use crate::app::commands::{
-            OpenImageEditorError, begin_and_show, check_already_active,
+    async fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError> {
+        use crate::app::image_editor::{CommitTarget, EditorSource, ImageEditorService, OpenOutcome};
+        use tauri::Manager;
+        let Some(service) = self.app.try_state::<Arc<ImageEditorService>>() else {
+            return Err(SurfaceError::Unavailable {
+                detail: "图片编辑服务不可用".into(),
+            });
         };
-        const LOG_CTX: &str = "start_image_editor";
-        let (png_data, source_kind) = match source {
-            EditorSourceRef::ClipboardImage(png_data) => (png_data, "clipboard"),
-            EditorSourceRef::StoredImage(png_data) => (png_data, "history"),
+        // 能力只拿得到图片字节、拿不到来源身份：提交目标固定为复制到剪贴板。
+        // 带来源的编辑（应用到贴图、更新面板图片）由内容动作入口绑定。
+        let (png_data, source) = match source {
+            EditorSourceRef::ClipboardImage(png_data) => (png_data, EditorSource::Clipboard),
+            EditorSourceRef::StoredImage(png_data) => (png_data, EditorSource::Stored),
         };
-        // 与 command 入口走同一份单会话约束和建会话时序：已有会话则激活现有
-        // 窗口并如实返回“未新建”，不绕过约束、也不把它报成错误。
-        if let Err(OpenImageEditorError::AlreadyActive) = check_already_active(&self.app, LOG_CTX) {
-            return Ok(false);
-        }
-        match begin_and_show(&self.app, png_data, source_kind, None, LOG_CTX) {
-            Ok(()) => Ok(true),
-            Err(OpenImageEditorError::AlreadyActive) => Ok(false),
+        // 与内容动作入口走同一个会话服务：已有会话则聚焦或保留现有编辑并如实
+        // 返回“未新建”，不绕过单会话约束、也不把它报成错误。
+        match service
+            .open(png_data, source, CommitTarget::Clipboard)
+            .await
+        {
+            Ok(OpenOutcome::Started) => Ok(true),
+            Ok(OpenOutcome::Reactivated | OpenOutcome::Kept) => Ok(false),
             // 录制中属于“此刻不可用”，载荷 / 开窗失败才是创建失败。
-            Err(OpenImageEditorError::Recording) => Err(SurfaceError::Unavailable {
-                detail: "当前正在录制，已返回录制控制栏".into(),
+            Err(error) => Err(match error {
+                crate::app::image_editor::OpenImageEditorError::Recording => {
+                    SurfaceError::Unavailable {
+                        detail: "当前正在录制，已返回录制控制栏".into(),
+                    }
+                }
+                crate::app::image_editor::OpenImageEditorError::Overlay(detail) => {
+                    SurfaceError::Unavailable {
+                        detail: format!("恢复录制控制栏失败: {detail}"),
+                    }
+                }
+                error => SurfaceError::CreateFailed {
+                    detail: error.into_command_error().message,
+                },
             }),
-            Err(OpenImageEditorError::Overlay(detail)) => Err(SurfaceError::Unavailable {
-                detail: format!("恢复录制控制栏失败: {detail}"),
-            }),
-            Err(OpenImageEditorError::Begin(detail) | OpenImageEditorError::Show(detail)) => {
-                Err(SurfaceError::CreateFailed { detail })
-            }
         }
     }
 

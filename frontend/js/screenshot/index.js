@@ -42,10 +42,12 @@ import {createCanvasSizeWheel} from "./ss-brush-controls.js";
 import {bindShortcutHints} from "./ss-shortcut-hints.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
 import {applyThemeFromConfig} from "../shared/theme.js";
+import {onLangChange} from '../i18n/index.js';
 
 // ── 子模块 ──────────────────────────────────────────────
 import {initDOM, PREWARM_MIN_HEIGHT, PREWARM_MIN_WIDTH, ss, TOOL_CAPS} from "./ss-state.js";
-import {IMAGE_SOURCE} from './image-editor-session.js';
+import {IMAGE_SOURCE, writesBackInPlace} from './image-editor-session.js';
+import {syncCommitControls} from './ss-editor-commit.js';
 import {
     applySquareConstraint,
     computeCanvasEditorInitialPosition,
@@ -227,6 +229,8 @@ ss._enterCanvasImageEditor = enterCanvasImageEditor;
 // 图标 sprite
 ensureSpriteLoaded();
 applyThemeFromConfig();
+// 0.31.8：确认按钮的文案与显式复制入口走界面语言，切换后按当前会话的提交目标重排。
+onLangChange(() => syncCommitControls(ss.editorSession.commitTarget));
 
 annot.init(ss.annotCanvas);
 annot.setTool('select');
@@ -443,7 +447,9 @@ window.__blinkOpenImageEditor = function () {
         resetState();
         document.documentElement.classList.remove('screenshot-session-inactive');
         focusScreenshotCanvas();
-        loadEditorImage(window.__blinkEditorSource?.kind || IMAGE_SOURCE.CLIPBOARD);
+        // 宿主随初始化脚本下发来源种类、会话身份与提交目标（0.31.8）。
+        const source = window.__blinkEditorSource;
+        loadEditorImage(source?.kind || IMAGE_SOURCE.CLIPBOARD, source);
     } catch (e) {
         console.error('[image-editor] 初始化失败', e);
         ss.errorHint.textContent = '图片编辑初始化失败，按 ESC 关闭';
@@ -618,6 +624,8 @@ function resetState() {
     // 0.20.x：恢复 pin 来源编辑时隐藏的「钉图」按钮
     const pinButton = document.getElementById('btn-pin');
     if (pinButton) pinButton.hidden = false;
+    // 0.31.8：确认按钮与显式「复制到剪贴板」入口回到截图会话的样子
+    syncCommitControls(null);
     if (ss.singleClickTimeout) {
         clearTimeout(ss.singleClickTimeout);
         ss.singleClickTimeout = null;
@@ -1113,8 +1121,9 @@ function syncEditorRenderScaleFromViewport() {
     });
 }
 
-/** 从独立用户编辑载荷初始化完整图片画布，不读取截图捕获 SESSION。 */
-function loadEditorImage(source) {
+/** 从独立用户编辑载荷初始化完整图片画布，不读取截图捕获 SESSION。
+ *  `binding` 是宿主随会话下发的身份与提交目标（0.31.8），图片载入后交给编辑会话。 */
+function loadEditorImage(source, binding = null) {
     if (source !== IMAGE_SOURCE.CLIPBOARD && source !== IMAGE_SOURCE.HISTORY && source !== IMAGE_SOURCE.PIN) {
         throw new TypeError(`不支持的用户图片来源: ${source}`);
     }
@@ -1156,7 +1165,7 @@ function loadEditorImage(source) {
                 const baseCtx = baseCanvas.getContext('2d', {willReadFrequently: true});
                 baseCtx.drawImage(img, 0, 0);
                 const imageData = baseCtx.getImageData(0, 0, img.width, img.height);
-                enterCanvasImageEditor(imageData, img.width, img.height, source);
+                enterCanvasImageEditor(imageData, img.width, img.height, source, null, binding);
                 triggerOcrPrewarm(img.width, img.height);
                 console.info('[image-editor] image loaded', {source, w: img.width, h: img.height, gen});
             } catch (e) {
@@ -1279,8 +1288,10 @@ function enterAnnotationMode(rect, opts = {}) {
  * @param {number} ph - 物理像素高
  * @param {string} source - 图片来源（IMAGE_SOURCE）
  * @param {{x,y,w,h}|null} sourceMonitor - 来源显示器 CSS 矩形
+ * @param {{sessionRef: string, generation: number, target: string}|null} binding
+ *   宿主随会话下发的身份与提交目标（0.31.8）；长截图没有
  */
-function enterCanvasImageEditor(cropData, pw, ph, source = IMAGE_SOURCE.LONG_SCREENSHOT, sourceMonitor = null) {
+function enterCanvasImageEditor(cropData, pw, ph, source = IMAGE_SOURCE.LONG_SCREENSHOT, sourceMonitor = null, binding = null) {
     focusScreenshotCanvas();
     console.debug('[image-editor] enterCanvasImageEditor', {source, pw, ph, sourceMonitor});
     const {annotCanvas, toolbar} = ss;
@@ -1312,15 +1323,18 @@ function enterCanvasImageEditor(cropData, pw, ph, source = IMAGE_SOURCE.LONG_SCR
     baseCanvas.width = pw;
     baseCanvas.height = ph;
     baseCanvas.getContext('2d').putImageData(cropData, 0, 0);
-    ss.editorSession.beginCanvasSource(source, baseCanvas);
+    ss.editorSession.beginCanvasSource(source, baseCanvas, {binding});
     const scrollButton = document.getElementById('btn-scroll');
     if (scrollButton) scrollButton.hidden = source === IMAGE_SOURCE.CLIPBOARD;
     // 0.28.7：GIF 录制只对实时屏幕区域有意义（剪贴板/编辑器会话无对应区域）
     const gifButton = document.getElementById('btn-gif');
     if (gifButton) gifButton.hidden = source === IMAGE_SOURCE.CLIPBOARD;
-    // 0.20.x：pin 来源编辑器的勾按钮已是「替换回原窗口」，再保留「钉图」会制造第二份 pin，隐藏掉。
+    // 0.20.x / 0.31.8：确认按钮已是「写回原处」（贴图、面板图片）时，再保留「钉图」
+    // 会制造第二份，隐藏掉。
     const pinButton = document.getElementById('btn-pin');
-    if (pinButton) pinButton.hidden = source === IMAGE_SOURCE.PIN;
+    if (pinButton) pinButton.hidden = writesBackInPlace(ss.editorSession.commitTarget);
+    // 0.31.8：确认按钮的文案与显式「复制到剪贴板」入口随提交目标。
+    syncCommitControls(ss.editorSession.commitTarget);
 
     // 主 canvas 作为长图可见底图；annotCanvas 只承载透明标注层。
     ss.canvas.width = pw;

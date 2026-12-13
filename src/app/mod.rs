@@ -16,6 +16,7 @@ pub mod gif_draft; // 0.28.23：录制编辑进度草稿（防抖保存/身份�
 pub mod media_service; // 0.28.18：单活跃媒体任务、身份/取消与可查询终态
 pub mod domain_env; // 0.14.6 §2.2：TauriDomainEnv——DomainEnv trait 的 Tauri 实现
 pub mod editor; // 0.23.1：单 EditorSession 服务（会话身份/窗口绑定/保存分派）
+pub mod image_editor; // 0.31.8：图片编辑会话服务（会话身份/类型化提交目标/提交分派）
 pub mod data_maintenance; // 0.28.21：启动/定期回收草稿残留、过期素材和日志
 pub mod editor_draft; // 修复：编辑器恢复草稿存储（原子持久化 + 单调 revision 水位）
 pub mod editor_transform; // 0.23.4：编辑器 AI 整理编排（全局单活跃/只产候选）

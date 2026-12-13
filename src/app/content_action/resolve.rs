@@ -2,7 +2,8 @@
 //! → 内容种类与取料材料。
 //!
 //! 只传身份不传字节。解析器按句柄从所属存储取料：剪贴板条目读四库，面板图片
-//! 读右栏，贴图读窗口会话，文件按路径读磁盘——与文件预览同一套受限路径防御、
+//! 读右栏，贴图读窗口会话（连同一并取会话代次，供编辑器绑定写回目标），文件按路径
+//! 读磁盘——与文件预览同一套受限路径防御、
 //! 有界 I/O 通道与 magic 白名单，不另开裸读文件的口子。列菜单只取判定种类所需
 //! 的轻量内容（条目原文、路径、文件头、贴图版本）；图片字节在执行具体动作时才
 //! 读取，签成只授予该动作所需 `ResourceUse` 的 ResourceStore 引用，能力返回即
@@ -22,6 +23,7 @@ use std::sync::Arc;
 
 use blink_domain::ai::attachment::check_text_attachment;
 use blink_domain::clipboard::history::ClipboardEntryKind;
+use crate::app::image_editor::{CommitTarget, EditorSource};
 use blink_domain::content_action::{
     BoundContent, BoundFile, BoundImage, ContentActionDef, ContentInput, ContentKind,
     ContentSource, FileType, HeaderSniff, TextForm, file_type_of, refine_file_type, text_form_of,
@@ -126,6 +128,14 @@ fn file_command_error(error: &FilePreviewError) -> CommandError {
     }
 }
 
+/// 贴图窗口的身份：会话代次（窗口自打开起不变，回收复用标签后是新会话）与它
+/// 当前显示的图片版本。编辑器带着两者打开，确认时才知道原窗口是否还是那一张。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PinIdentity {
+    pub(crate) session: u64,
+    pub(crate) version: u64,
+}
+
 /// 解析句柄所需的存储访问：四库 + 快捷面板右栏。命令传 Tauri 实现，单测传
 /// 内存库。
 #[async_trait::async_trait]
@@ -157,8 +167,9 @@ pub(crate) trait ContentStore: Send + Sync {
     /// 快捷面板右栏图片（会话型来源，按版本复核）。
     async fn panel_png(&self, id: u64, version: u64) -> Result<Vec<u8>, ResolveError>;
 
-    /// 贴图窗口当前图片的版本（会话型来源，按版本复核）；窗口已关或已回收为 `None`。
-    async fn pin_version(&self, label: &str) -> Option<u64>;
+    /// 贴图窗口当前的身份：会话代次与图片版本（会话型来源，按版本复核）；窗口
+    /// 已关或已回收为 `None`。
+    async fn pin_identity(&self, label: &str) -> Option<PinIdentity>;
 
     /// 贴图窗口当前显示的图片（按版本复核）；BGRA 快路径的贴图编码为 PNG。
     async fn pin_png(&self, label: &str, version: u64) -> Result<Vec<u8>, ResolveError>;
@@ -295,8 +306,12 @@ pub(crate) struct Resolved {
 pub(super) enum Material {
     ClipboardImage { id: String },
     PanelImage { id: u64, version: u64 },
-    /// 桌面贴图窗口当前显示的图片：按窗口 label 与图片版本定位。
-    PinImage { label: String, version: u64 },
+    /// 桌面贴图窗口当前显示的图片：按窗口 label、会话代次与图片版本定位。
+    PinImage {
+        label: String,
+        session: u64,
+        version: u64,
+    },
     FilePath { path: String, display: String },
     Text(String),
     Paths(Vec<String>),
@@ -391,12 +406,35 @@ impl Resolved {
         }
     }
 
-    /// 贴图窗口 label 与图片版本——带贴图来源启动编辑器用；材料形态不符为
-    /// `None`，调用方按参数错误处理。
-    pub(super) fn pin(&self) -> Option<(&str, u64)> {
-        match &self.material {
-            Material::PinImage { label, version } => Some((label, *version)),
-            _ => None,
+    /// 打开图片编辑器的来源说明与提交目标（0.31.8）：目标按材料的来源绑定——
+    /// 贴图原位替换、面板条目原位更新，其余（剪贴板历史、图片文件）复制到
+    /// 剪贴板。材料不是图片时按参数错误返回，不 panic。
+    pub(super) fn editor_target(&self) -> Result<(EditorSource<'_>, CommitTarget), CommandError> {
+        let material = &self.material;
+        match material {
+            Material::ClipboardImage { .. } | Material::FilePath { .. } => {
+                Ok((EditorSource::Stored, CommitTarget::Clipboard))
+            }
+            Material::PanelImage { id, version } => Ok((
+                EditorSource::Stored,
+                CommitTarget::PanelImage {
+                    id: *id,
+                    version: *version,
+                },
+            )),
+            Material::PinImage {
+                label,
+                session,
+                version,
+            } => Ok((
+                EditorSource::Pin(label),
+                CommitTarget::Pin {
+                    label: label.clone(),
+                    session: *session,
+                    version: *version,
+                },
+            )),
+            Material::Text(_) | Material::Paths(_) => Err(shape_error("图片", material)),
         }
     }
 }
@@ -449,10 +487,14 @@ pub(crate) async fn resolve(
             None,
         )),
         ContentSource::Pin { label, version } => {
-            match store.pin_version(label).await {
-                Some(current) if current == *version => Ok(Resolved::image(
+            match store.pin_identity(label).await {
+                Some(PinIdentity {
+                    session,
+                    version: current,
+                }) if current == *version => Ok(Resolved::image(
                     Material::PinImage {
                         label: label.clone(),
+                        session,
                         version: *version,
                     },
                     None,
@@ -533,7 +575,7 @@ pub(super) async fn load_image(
             .panel_png(*id, *version)
             .await
             .map(|png| (png, format!("面板图片-{id}.png"))),
-        Material::PinImage { label, version } => store
+        Material::PinImage { label, version, .. } => store
             .pin_png(label, *version)
             .await
             .map(|png| (png, format!("贴图-{version}.png"))),

@@ -327,7 +327,9 @@ pub trait SurfacePort: Send + Sync {
     async fn start_region_capture(&self, hide_blink_main: bool) -> Result<(), SurfaceError>;
     /// 打开图片编辑器。返回 `true` 表示新建并显示了会话；`false` 表示已有
     /// 活跃会话——端口已激活现有窗口、未新建，调用方按“已交给用户”处理而非报错。
-    fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError>;
+    ///
+    /// async（0.31.8）：打开与提交、取消共用会话服务的串行门，要等在途的提交结束。
+    async fn start_image_editor(&self, source: EditorSourceRef) -> Result<bool, SurfaceError>;
     fn start_content_editor(&self, request: OpenEditorRequest) -> Result<(), SurfaceError>;
 
     /// 0.31.0：弹出“另存为”对话框，返回用户选定的绝对路径；取消返回 `Ok(None)`。
@@ -841,7 +843,7 @@ mod tests {
             async fn start_region_capture(&self, _: bool) -> Result<(), SurfaceError> {
                 Ok(())
             }
-            fn start_image_editor(&self, _: EditorSourceRef) -> Result<bool, SurfaceError> {
+            async fn start_image_editor(&self, _: EditorSourceRef) -> Result<bool, SurfaceError> {
                 Ok(true)
             }
             async fn save_image_as_dialog(

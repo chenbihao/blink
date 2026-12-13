@@ -24,9 +24,11 @@ use super::execute::{
     ActionConfirmer, ConfirmPrompt, ContentEditorLauncher, Evaluator, Executor, PinWindowHost,
     SttPrimer,
 };
-use super::resolve::{Material, ResolveError, prepare, resolve};
+use super::yield_surface::MainWindowLifecycle;
+use super::resolve::{Material, PinIdentity, ResolveError, prepare, resolve};
 use crate::app::command_error::CommandError;
 use crate::app::domain_env::test_support::FakeDomainEnv;
+use crate::app::image_editor::{CommitTarget, EditorSource, ImageEditorLauncher};
 use crate::domain::capability::policy::{
     CaptureCleansePlan, CaptureFn, CaptureResult, EditorSourceRef, SurfaceError, SurfacePort,
     WindowActionResult,
@@ -53,8 +55,8 @@ struct FakeStore {
     /// `Some` 强制文本附件前检结论；`None` 走真实探测。
     text_probe: Mutex<Option<HeaderSniff>>,
     panel_png: Mutex<Option<Vec<u8>>>,
-    /// 贴图窗口当前的图片版本与字节；`None` = 窗口已关闭或已回收。
-    pin: Mutex<Option<(u64, Vec<u8>)>>,
+    /// 贴图窗口当前的会话代次、图片版本与字节；`None` = 窗口已关闭或已回收。
+    pin: Mutex<Option<(PinIdentity, Vec<u8>)>>,
 }
 
 /// 真实文件 I/O 通道的串行锁：通道只有 2 个额度且不排队，并行用例互相挤占会让
@@ -110,13 +112,18 @@ impl FakeStore {
     }
 
     fn with_panel_png(self, png: Vec<u8>) -> Self {
-        *self.panel_png.lock().unwrap() = Some(png);
+        self.set_panel_png(png);
         self
     }
 
-    /// 让贴图窗口 `label` 显示 `version` 版本的 `png`。
-    fn show_pin(&self, version: u64, png: Vec<u8>) {
-        *self.pin.lock().unwrap() = Some((version, png));
+    /// 让右栏图片读出 `png`（夹具不区分条目与版本，由解析器按句柄参数取）。
+    fn set_panel_png(&self, png: Vec<u8>) {
+        *self.panel_png.lock().unwrap() = Some(png);
+    }
+
+    /// 让贴图窗口 `label` 在会话 `session` 里显示 `version` 版本的 `png`。
+    fn show_pin(&self, session: u64, version: u64, png: Vec<u8>) {
+        *self.pin.lock().unwrap() = Some((PinIdentity { session, version }, png));
     }
 
     async fn save_text(&self, id: &str, text: &str) {
@@ -218,42 +225,61 @@ impl super::resolve::ContentStore for FakeStore {
             .ok_or(ResolveError::Missing)
     }
 
-    async fn pin_version(&self, _label: &str) -> Option<u64> {
-        self.pin.lock().unwrap().as_ref().map(|(version, _)| *version)
+    async fn pin_identity(&self, _label: &str) -> Option<PinIdentity> {
+        self.pin.lock().unwrap().as_ref().map(|(pin, _)| *pin)
     }
 
     async fn pin_png(&self, _label: &str, version: u64) -> Result<Vec<u8>, ResolveError> {
         match self.pin.lock().unwrap().clone() {
-            Some((current, png)) if current == version => Ok(png),
+            Some((pin, png)) if pin.version == version => Ok(png),
             Some(_) => Err(ResolveError::Changed),
             None => Err(ResolveError::Missing),
         }
     }
 }
 
-/// 贴图窗口宿主桩：记下带来源打开的编辑器与贴出的翻译贴图，按预设结果返回。
+/// 贴图窗口宿主桩：记下贴出的翻译贴图，按预设结果返回。
 #[derive(Default)]
 struct RecordingPinHost {
-    editors: Mutex<Vec<(String, u64)>>,
     translated: Mutex<Vec<Vec<u8>>>,
     error: Mutex<Option<CommandError>>,
 }
 
 #[async_trait::async_trait]
 impl PinWindowHost for RecordingPinHost {
-    async fn open_pin_editor(&self, (label, version): (&str, u64)) -> Result<(), CommandError> {
-        self.editors
-            .lock()
-            .unwrap()
-            .push((label.to_string(), version));
+    async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError> {
+        self.translated.lock().unwrap().push(png);
         match self.error.lock().unwrap().clone() {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
+}
 
-    async fn open_translated_pin(&self, png: Vec<u8>) -> Result<(), CommandError> {
-        self.translated.lock().unwrap().push(png);
+/// 图片编辑服务桩：记下带提交目标打开的每一次编辑——目标、来源说明（种类与
+/// 贴图标签）和交给它的图片字节；按预设结果返回。
+#[derive(Default)]
+struct RecordingImageEditor {
+    opened: Mutex<Vec<(CommitTarget, &'static str, Option<String>, usize)>>,
+    error: Mutex<Option<CommandError>>,
+}
+
+#[async_trait::async_trait]
+impl ImageEditorLauncher for RecordingImageEditor {
+    async fn launch(
+        &self,
+        png: Vec<u8>,
+        source: EditorSource<'_>,
+        target: CommitTarget,
+    ) -> Result<(), CommandError> {
+        let label = match source {
+            EditorSource::Pin(label) => Some(label.to_string()),
+            _ => None,
+        };
+        self.opened
+            .lock()
+            .unwrap()
+            .push((target, source.kind(), label, png.len()));
         match self.error.lock().unwrap().clone() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -572,7 +598,7 @@ impl SurfacePort for RecordingSurface {
     async fn start_region_capture(&self, _: bool) -> Result<(), SurfaceError> {
         Ok(())
     }
-    fn start_image_editor(&self, _: EditorSourceRef) -> Result<bool, SurfaceError> {
+    async fn start_image_editor(&self, _: EditorSourceRef) -> Result<bool, SurfaceError> {
         Ok(true)
     }
     fn start_content_editor(&self, _: OpenEditorRequest) -> Result<(), SurfaceError> {
@@ -667,6 +693,7 @@ struct Harness {
     windows: Arc<WindowLog>,
     primer: RecordingPrimer,
     pins: RecordingPinHost,
+    image_editors: RecordingImageEditor,
 }
 
 impl Harness {
@@ -684,6 +711,17 @@ impl Harness {
                     calls: calls.clone(),
                 }) as Arc<dyn Capability>
             })
+            // “编辑图片”是带能力关联的 Interaction（0.31.8）：条目受归属能力的注册与
+            // 禁用开关约束，这里给它一个占位能力；编辑器本身不会调到它。
+            .chain(std::iter::once(
+                Arc::new(RecordingCapability {
+                    id: "edit_clipboard_image",
+                    use_: ResourceUse::DecodeImage,
+                    result: done,
+                    store: store.clone(),
+                    calls: calls.clone(),
+                }) as Arc<dyn Capability>,
+            ))
             .collect();
         Self::assemble(entries, store, calls).await
     }
@@ -721,6 +759,7 @@ impl Harness {
                 error: Mutex::new(None),
             },
             pins: RecordingPinHost::default(),
+            image_editors: RecordingImageEditor::default(),
         }
     }
 
@@ -758,9 +797,9 @@ impl Harness {
         self.primer.events.lock().unwrap().clone()
     }
 
-    /// 带来源打开的贴图编辑器：`(窗口 label, 图片版本)`。
-    fn opened_pin_editors(&self) -> Vec<(String, u64)> {
-        self.pins.editors.lock().unwrap().clone()
+    /// 带提交目标打开的图片编辑器：`(目标, 来源种类, 贴图标签, 图片字节数)`。
+    fn opened_editors(&self) -> Vec<(CommitTarget, &'static str, Option<String>, usize)> {
+        self.image_editors.opened.lock().unwrap().clone()
     }
 
     /// 贴出的翻译贴图字节。
@@ -796,6 +835,53 @@ impl Harness {
         editor: Option<&dyn ContentEditorLauncher>,
         pin_host: Option<&dyn PinWindowHost>,
     ) -> Result<ContentActionOutcome, CommandError> {
+        self.execute(
+            action_id,
+            resolved,
+            surface,
+            snapshot,
+            Some(&self.surface),
+            editor,
+            Some(&self.image_editors),
+            pin_host,
+        )
+        .await
+    }
+
+    /// 撤掉图片编辑服务（没有这个服务的运行时）：Interaction 启动型按“目标
+    /// 不可用”处理。
+    async fn run_without_image_editor(
+        &self,
+        action_id: &str,
+        resolved: &super::resolve::Resolved,
+        surface: ContentSurface,
+        snapshot: &PreconditionSnapshot,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        self.execute(
+            action_id,
+            resolved,
+            surface,
+            snapshot,
+            Some(&self.surface),
+            None,
+            None,
+            Some(&self.pins),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute(
+        &self,
+        action_id: &str,
+        resolved: &super::resolve::Resolved,
+        surface: ContentSurface,
+        snapshot: &PreconditionSnapshot,
+        surface_port: Option<&RecordingSurface>,
+        editor: Option<&dyn ContentEditorLauncher>,
+        image_editor: Option<&dyn ImageEditorLauncher>,
+        pin_host: Option<&dyn PinWindowHost>,
+    ) -> Result<ContentActionOutcome, CommandError> {
         // 执行期间会走真实文件通道（读图、签发本地文件引用）：与其他用例排队。
         let _io = file_channel().await;
         let env = FakeDomainEnv::in_memory(Some(self.store.clone())).await;
@@ -809,9 +895,10 @@ impl Harness {
         Executor {
             evaluator,
             env: &env,
-            surface: Some(&self.surface),
-            main_window: Some((&self.surface, revision)),
+            surface: surface_port.map(|port| port as &dyn SurfacePort),
+            main_window: surface_port.map(|port| (port as &dyn MainWindowLifecycle, revision)),
             editor,
+            image_editor,
             stt: Some(&self.primer),
             pin_host,
             confirmer: None,
@@ -1011,9 +1098,20 @@ fn resolve_errors_carry_stable_codes_and_reasons() {
 
 // ── 贴图句柄 ─────────────────────────────────────────────────────────────────
 
+/// 贴图窗口自打开起的会话代次（夹具用）；回收后标签借给下一张贴图时加一。
+const PIN_SESSION: u64 = 11;
+
 fn pin_source(version: u64) -> ContentSource {
     ContentSource::Pin {
         label: "pin-1".into(),
+        version,
+    }
+}
+
+fn pin_target(session: u64, version: u64) -> CommitTarget {
+    CommitTarget::Pin {
+        label: "pin-1".into(),
+        session,
         version,
     }
 }
@@ -1024,7 +1122,7 @@ fn pin_source(version: u64) -> ContentSource {
 async fn pin_handles_resolve_against_the_window_and_its_image_version() {
     let store = FakeStore::new().await;
     let png = png_bytes(3, 2);
-    store.show_pin(4, png.clone());
+    store.show_pin(PIN_SESSION, 4, png.clone());
 
     let resolved = resolve(&store, &pin_source(4)).await.unwrap();
     assert_eq!(resolved.kind(), ContentKind::Image);
@@ -1051,6 +1149,49 @@ async fn pin_handles_resolve_against_the_window_and_its_image_version() {
         resolve(&store, &pin_source(4)).await,
         Err(ResolveError::Missing)
     ));
+}
+
+/// 打开编辑器的提交目标按材料来源绑定（0.31.8）：贴图带原窗口的会话代次与
+/// 图片版本，面板图片带条目版本，剪贴板历史与图片文件复制到剪贴板。
+#[tokio::test]
+async fn editor_targets_follow_the_material_origin() {
+    let store = FakeStore::new().await.with_panel_png(png_bytes(2, 2));
+    store.save_image("img1", &png_bytes(2, 2)).await;
+    store.show_pin(PIN_SESSION, 4, png_bytes(3, 3));
+
+    let pin = resolve(&store, &pin_source(4)).await.unwrap();
+    assert_eq!(
+        pin.editor_target().unwrap(),
+        (EditorSource::Pin("pin-1"), pin_target(PIN_SESSION, 4))
+    );
+    // 窗口被回收后标签借给下一张贴图：句柄解析到的是新的会话代次，旧目标认不出它。
+    store.show_pin(PIN_SESSION + 1, 4, png_bytes(3, 3));
+    let reused = resolve(&store, &pin_source(4)).await.unwrap();
+    assert_eq!(
+        reused.editor_target().unwrap(),
+        (EditorSource::Pin("pin-1"), pin_target(PIN_SESSION + 1, 4))
+    );
+
+    let panel = resolve(
+        &store,
+        &ContentSource::PanelImage { id: 3, version: 6 },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        panel.editor_target().unwrap(),
+        (
+            EditorSource::Stored,
+            CommitTarget::PanelImage { id: 3, version: 6 }
+        )
+    );
+    let history = resolve_entry(&store, ClipboardEntryKind::Image, "img1")
+        .await
+        .unwrap();
+    assert_eq!(
+        history.editor_target().unwrap(),
+        (EditorSource::Stored, CommitTarget::Clipboard)
+    );
 }
 
 /// 文件读取失败的结构化投影：原因码与文件预览同一套，忙 / 超时可重试。
@@ -2449,14 +2590,16 @@ async fn transcribe_failures_are_explained_in_user_terms() {
     );
 }
 
-// ── 贴图窗口与翻译贴图（0.31.3）───────────────────────────────────────────────
+// ── 图片编辑、贴图窗口与翻译贴图（0.31.3 / 0.31.8）───────────────────────────
 
-/// `pin.edit`：把贴图窗口 label 与图片版本交给宿主，带贴图来源打开编辑器；
-/// 不签引用、不调能力。它只属于贴图窗口：别的 surface 上迟到的点击被拒绝。
+/// `pin.edit`：贴图窗口的“编辑图片”带着原窗口的会话代次与图片版本打开编辑器，
+/// 确认时才认得出原窗口还是不是那一张。不签引用、不调能力。它只属于贴图窗口：
+/// 别的 surface 上迟到的点击被拒绝。
 #[tokio::test]
-async fn pin_edit_opens_the_editor_with_the_pin_source() {
+async fn pin_edit_opens_the_editor_bound_to_the_pin_window() {
     let harness = Harness::new(vec![]).await;
-    harness.content.show_pin(4, png_bytes(3, 2));
+    let png = png_bytes(3, 2);
+    harness.content.show_pin(PIN_SESSION, 4, png.clone());
     let resolved = resolve(&harness.content, &pin_source(4))
         .await
         .unwrap();
@@ -2476,9 +2619,17 @@ async fn pin_edit_opens_the_editor_with_the_pin_source() {
             .unwrap(),
         ContentActionOutcome::Handoff
     );
-    assert_eq!(harness.opened_pin_editors(), vec![("pin-1".to_string(), 4)]);
-    assert!(harness.calls().is_empty());
-    assert_eq!(harness.refs(), 0);
+    assert_eq!(
+        harness.opened_editors(),
+        vec![(
+            pin_target(PIN_SESSION, 4),
+            "pin",
+            Some("pin-1".into()),
+            png.len()
+        )]
+    );
+    assert!(harness.calls().is_empty(), "编辑器由应用层启动，不调能力");
+    assert_eq!(harness.refs(), 0, "图片字节直接交给编辑服务，不签引用");
 
     let error = harness
         .run_on(
@@ -2494,7 +2645,160 @@ async fn pin_edit_opens_the_editor_with_the_pin_source() {
         .expect("贴图窗口之外不应执行");
     assert_eq!(error.code, "action_unavailable");
     assert_eq!(error.detail.unwrap()["reason"], "surface_excluded");
-    assert_eq!(harness.opened_pin_editors().len(), 1, "被拒绝的点击不启动编辑器");
+    assert_eq!(harness.opened_editors().len(), 1, "被拒绝的点击不启动编辑器");
+}
+
+/// `image.edit`（0.31.8）：提交目标随句柄的来源绑定——剪贴板历史图片与静态
+/// 图片文件复制到剪贴板，快捷面板图片原位更新同一条目。图片取料后直接交给
+/// 编辑服务，不签引用。
+#[tokio::test]
+async fn image_edit_binds_the_commit_target_to_the_source() {
+    let harness = Harness::new(vec![]).await;
+    let snapshot = PreconditionSnapshot::default();
+    let (small, wide, tall) = (png_bytes(2, 2), png_bytes(4, 3), png_bytes(5, 1));
+
+    harness.content.save_image("img1", &small).await;
+    let history = resolve_entry(&harness.content, ClipboardEntryKind::Image, "img1")
+        .await
+        .unwrap();
+    harness
+        .run("image.edit", &history, &snapshot, None)
+        .await
+        .unwrap();
+
+    let dir = TempDir::new("image-edit");
+    let path = dir.write("photo.png", &wide);
+    let file = resolve(&harness.content, &ContentSource::Path { path })
+        .await
+        .unwrap();
+    harness
+        .run("image.edit", &file, &snapshot, None)
+        .await
+        .unwrap();
+
+    harness.content.set_panel_png(tall.clone());
+    let panel = resolve(
+        &harness.content,
+        &ContentSource::PanelImage { id: 3, version: 6 },
+    )
+    .await
+    .unwrap();
+    harness
+        .run_on(
+            "image.edit",
+            &panel,
+            ContentSurface::QuickPanel,
+            &snapshot,
+            None,
+            Some(&harness.pins),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        harness.opened_editors(),
+        vec![
+            (CommitTarget::Clipboard, "history", None, small.len()),
+            (CommitTarget::Clipboard, "history", None, wide.len()),
+            (
+                CommitTarget::PanelImage { id: 3, version: 6 },
+                "history",
+                None,
+                tall.len()
+            ),
+        ]
+    );
+    assert!(harness.calls().is_empty(), "编辑器由应用层启动，不调能力");
+    assert_eq!(harness.refs(), 0, "图片字节直接交给编辑服务，不签引用");
+
+    // 菜单打开后用户禁用了“编辑图片”：迟到的点击被拒绝，不开编辑器。
+    let mut disabled = snapshot.clone();
+    disabled.disabled_builtin_actions = vec!["edit_clipboard_image".into()];
+    let error = harness
+        .run("image.edit", &history, &disabled, None)
+        .await
+        .err()
+        .expect("禁用后应拒绝");
+    assert_eq!(error.code, "action_unavailable");
+    assert_eq!(error.detail.unwrap()["reason"], "disabled_by_user");
+    assert_eq!(harness.opened_editors().len(), 3);
+}
+
+/// 从主窗发起：取料后先让位再开编辑器，编辑器接手后主窗不弹回；开窗失败恢复
+/// 主窗，错误码原样留给主窗提示。从快捷面板发起不动主窗。
+#[tokio::test]
+async fn image_edit_yields_the_main_window_and_restores_it_on_failure() {
+    let harness = Harness::new(vec![]).await;
+    harness.content.save_image("img1", &png_bytes(2, 2)).await;
+    let resolved = resolve_entry(&harness.content, ClipboardEntryKind::Image, "img1")
+        .await
+        .unwrap();
+    let snapshot = PreconditionSnapshot::default();
+
+    harness
+        .run("image.edit", &resolved, &snapshot, None)
+        .await
+        .unwrap();
+    assert_eq!(harness.hides(), ["image.edit"], "主窗让位一次");
+    assert_eq!(harness.shows(), 0, "编辑器接手后主窗不弹回");
+
+    let failure = CommandError::new("recording_overlay", "当前正在录制，已返回录制控制栏", true);
+    *harness.image_editors.error.lock().unwrap() = Some(failure.clone());
+    let error = harness
+        .run("image.edit", &resolved, &snapshot, None)
+        .await
+        .err()
+        .expect("开编辑器失败应报错");
+    assert_eq!(error.code, "recording_overlay");
+    assert_eq!(error.message, failure.message);
+    assert_eq!(harness.hides().len(), 2);
+    assert_eq!(harness.shows(), 1, "失败后恢复主窗");
+    assert_eq!(error.detail.unwrap()["restored_main_revision"], 3);
+
+    harness
+        .run_on(
+            "image.edit",
+            &resolved,
+            ContentSurface::QuickPanel,
+            &snapshot,
+            None,
+            Some(&harness.pins),
+        )
+        .await
+        .err()
+        .expect("编辑服务仍会失败");
+    assert_eq!(harness.hides().len(), 2, "快捷面板发起不动主窗");
+    assert_eq!(harness.shows(), 1);
+}
+
+/// 没有图片编辑服务的运行时：“编辑图片”按目标不可用处理。
+#[tokio::test]
+async fn image_edit_without_an_editor_service_is_unavailable() {
+    let harness = Harness::new(vec![]).await;
+    harness.content.show_pin(PIN_SESSION, 4, png_bytes(2, 2));
+    let resolved = resolve(&harness.content, &pin_source(4))
+        .await
+        .unwrap();
+    let error = harness
+        .run_without_image_editor(
+            "pin.edit",
+            &resolved,
+            ContentSurface::Pin,
+            &PreconditionSnapshot::default(),
+        )
+        .await
+        .err()
+        .expect("没有编辑服务应拒绝");
+    assert_eq!(
+        error,
+        CommandError::with_detail(
+            "action_unavailable",
+            "编辑图片当前不可用",
+            false,
+            json!({ "reason": "capability_unavailable", "action": "pin.edit" }),
+        )
+    );
+    assert!(harness.opened_editors().is_empty());
 }
 
 /// `image.translate`：图片字节直接交给宿主贴出（剪贴板图片与贴图来源同一途径），
@@ -2520,7 +2824,7 @@ async fn translate_image_hands_the_bytes_to_a_translated_pin() {
         ContentActionOutcome::Handoff
     );
 
-    harness.content.show_pin(7, png_bytes(2, 2));
+    harness.content.show_pin(PIN_SESSION, 7, png_bytes(2, 2));
     let from_pin = resolve(&harness.content, &pin_source(7))
         .await
         .unwrap();
@@ -2573,11 +2877,11 @@ async fn translate_pin_rechecks_the_pin_version_before_staging() {
         done,
     )])
     .await;
-    harness.content.show_pin(4, png_bytes(3, 3));
+    harness.content.show_pin(PIN_SESSION, 4, png_bytes(3, 3));
     let resolved = resolve(&harness.content, &pin_source(4))
         .await
         .unwrap();
-    harness.content.show_pin(5, png_bytes(9, 9));
+    harness.content.show_pin(PIN_SESSION, 5, png_bytes(9, 9));
 
     let error = harness
         .run("image.translate", &resolved, &PreconditionSnapshot::default(), None)
@@ -2590,8 +2894,7 @@ async fn translate_pin_rechecks_the_pin_version_before_staging() {
     assert!(harness.translated_pins().is_empty());
 }
 
-/// 宿主启动失败如实返回原因，不假报让位；没有宿主的运行时两个 Interaction
-/// 都是“目标不可用”。
+/// 宿主启动失败如实返回原因，不假报让位；没有宿主的运行时按“目标不可用”处理。
 #[tokio::test]
 async fn pin_interactions_report_host_failures_and_missing_hosts() {
     let harness = Harness::new(vec![(
@@ -2600,14 +2903,14 @@ async fn pin_interactions_report_host_failures_and_missing_hosts() {
         done,
     )])
     .await;
-    harness.content.show_pin(4, png_bytes(2, 2));
+    harness.content.show_pin(PIN_SESSION, 4, png_bytes(2, 2));
     let resolved = resolve(&harness.content, &pin_source(4))
         .await
         .unwrap();
     let snapshot = PreconditionSnapshot::default();
 
-    let failure = CommandError::new("internal_error", "显示预热钉图窗口失败", false);
-    *harness.pins.error.lock().unwrap() = Some(failure.clone());
+    let failure = CommandError::new("internal_error", "显示编辑窗口失败", false);
+    *harness.image_editors.error.lock().unwrap() = Some(failure.clone());
     assert_eq!(
         harness
             .run_on(
@@ -2619,7 +2922,7 @@ async fn pin_interactions_report_host_failures_and_missing_hosts() {
                 Some(&harness.pins),
             )
             .await,
-        Err(failure.clone())
+        Err(failure)
     );
     assert_eq!(
         harness
@@ -2636,41 +2939,34 @@ async fn pin_interactions_report_host_failures_and_missing_hosts() {
     );
 }
 
-/// 形态不符按结构化参数错误拒绝：贴图面上的 `pin.edit` 拿到面板 / 剪贴板图片
-/// 等非贴图材料（贴图窗口可能带着错位的 source 发起调用），报 `invalid_args`
-/// 且不惊动宿主——不再以 panic 让前端的调用永远挂起。
+/// 材料不是图片时按结构化参数错误拒绝，不惊动编辑服务——不以 panic 让前端的
+/// 调用永远挂起。
 #[tokio::test]
-async fn pin_edit_on_a_non_pin_material_is_a_structured_invalid_args_error() {
+async fn image_edit_on_a_non_image_material_is_a_structured_invalid_args_error() {
     let harness = Harness::new(vec![]).await;
-    let snapshot = PreconditionSnapshot::default();
-
-    for material in [
-        Material::PanelImage { id: 3, version: 1 },
-        Material::ClipboardImage { id: "img-1".into() },
-    ] {
-        let resolved = super::resolve::Resolved::synthetic(ContentKind::Image, material);
-        let error = harness
-            .run_on(
-                "pin.edit",
-                &resolved,
-                ContentSurface::Pin,
-                &snapshot,
-                None,
-                Some(&harness.pins),
-            )
-            .await
-            .err()
-            .expect("形态不符应报参数错误");
-        assert_eq!(error.code, "invalid_args");
-        assert_eq!(
-            error.message,
-            "内容动作与内容形态不符：期待贴图，得到image"
-        );
-        assert!(
-            harness.opened_pin_editors().is_empty(),
-            "宿主不应被形态不符的调用惊动"
-        );
-    }
+    let resolved = super::resolve::Resolved::synthetic(
+        ContentKind::Image,
+        Material::Text("不是图片".into()),
+    );
+    let error = harness
+        .run(
+            "image.edit",
+            &resolved,
+            &PreconditionSnapshot::default(),
+            None,
+        )
+        .await
+        .err()
+        .expect("形态不符应报参数错误");
+    assert_eq!(error.code, "invalid_args");
+    assert_eq!(
+        error.message,
+        "内容动作与内容形态不符：期待图片，得到text"
+    );
+    assert!(
+        harness.opened_editors().is_empty(),
+        "编辑服务不应被形态不符的调用惊动"
+    );
 }
 
 // ── 插件贡献的内容动作（0.31.3）──────────────────────────────────────────────
@@ -2957,6 +3253,7 @@ impl PluginHarness {
             surface: Some(&self.base.surface),
             main_window: None,
             editor: None,
+            image_editor: None,
             stt: Some(&self.base.primer),
             pin_host: None,
             confirmer,

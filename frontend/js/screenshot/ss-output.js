@@ -1,14 +1,16 @@
 //! 截图 overlay 输出动作（0.14.6 §4 拆分）。
 //!
-//! 包含：复制选区/全屏、钉图、保存、合成 PNG、取消截图。
+//! 包含：复制选区/全屏、钉图、保存、合成 PNG、取消截图。0.31.8 起图片编辑会话
+//! 的确认提交到会话绑定的目标，显式输出（复制到剪贴板 / 钉图 / 另存为）先完成
+//! 写入再收场——失败时编辑内容留在画布上。
 
 import {ss} from './ss-state.js';
 import * as annot from './annotation-engine.js';
 import {cssPointToScreen, cssRectToBitmap} from './ss-selection-geometry.js';
 import {
     hideScreenshotOverlay,
-    imageEditorApplyToPin,
     imageEditorCancel,
+    imageEditorCommit,
     imageEditorCopy,
     imageEditorPin,
     imageEditorSave,
@@ -22,7 +24,8 @@ import {
     runBuiltinAction,
     signPngBytesAttachment,
 } from '../shared/api.js';
-import {IMAGE_SOURCE} from './image-editor-session.js';
+import {COMMIT_TARGET, IMAGE_SOURCE} from './image-editor-session.js';
+import {commitFailureText, outputFailureText} from './ss-editor-commit.js';
 // 0.23.19-fix：取消路由纯函数 + 整体取消时收起 tooltip
 import {cancelIsImageEditorSession} from './ss-editor-policy.js';
 import {hideSsTooltip} from './ss-tooltip.js';
@@ -87,9 +90,64 @@ export function ensureOutputReady() {
     return false;
 }
 
+/** 图片编辑会话的确认：合成 PNG → 提交到会话绑定的目标。
+ *
+ * 0.31.8：提交失败保留编辑内容（画布不清、会话不结束），给出提示后可以重试，
+ * 也可以改用显式的复制到剪贴板或另存为。结果只属于发起它的那一次会话：编辑器
+ * 窗口被复用给新会话后，旧会话的迟到回调不再动画布。 */
+function commitEditorSession() {
+    const session = ss.editorSession;
+    const epoch = session.epoch;
+    return compositeSelectionBytes().then((pngBytes) => {
+        if (session.epoch !== epoch) return undefined;
+        if (!pngBytes) {
+            ss.sent = false;
+            return undefined;
+        }
+        return imageEditorCommit(pngBytes, session.binding).then(
+            () => {
+                if (session.epoch === epoch) cleanupCanvasVisuals();
+            },
+            (err) => {
+                if (session.epoch !== epoch) return undefined;
+                ss.sent = false;
+                const hint = commitFailureText(err);
+                if (hint) showTransientHint(hint, {isError: true, duration: 5000});
+            });
+    });
+}
+
+/** 图片编辑会话的显式输出（钉图 / 另存为）：先完成写入再收场。写入失败或用户
+ *  取消另存为时编辑内容留在画布上，会话不结束。 */
+function outputEditorSession(action) {
+    const session = ss.editorSession;
+    const epoch = session.epoch;
+    return compositeSelectionBytes().then((pngBytes) => {
+        if (session.epoch !== epoch) return undefined;
+        if (!pngBytes) {
+            ss.sent = false;
+            return undefined;
+        }
+        return outputEditorPng(action, pngBytes).then(
+            (value) => {
+                if (session.epoch === epoch) cleanupCanvasVisuals();
+                return value;
+            },
+            (err) => {
+                if (session.epoch !== epoch) return undefined;
+                ss.sent = false;
+                const hint = outputFailureText(err);
+                if (hint) showTransientHint(hint, {isError: true, duration: 4000});
+            });
+    });
+}
+
 export function doCopySelection() {
     if (!ss.selCss || ss.sent || !ensureOutputReady()) return;
     ss.sent = true;
+    // 0.31.8：图片编辑会话的确认按钮提交到会话绑定的目标（复制到剪贴板 /
+    // 应用到贴图 / 更新面板图片）。长截图仍是截图会话，走下面的截图输出。
+    if (ss.editorSession.commitTarget) return commitEditorSession();
     const hasAnnot = annot.hasAnnotations();
 
     // 快路径：无标注 → 后端直接从 SESSION 裁剪 BGRA 写剪贴板
@@ -181,9 +239,19 @@ export function doGifRecord() {
     enterGifRecordMode();
 }
 
+/** 图片编辑会话的显式「复制到剪贴板」（0.31.8）：确认写回原处（贴图 / 面板图片）
+ *  时仍可把编辑结果单独复制出来，提交失败后也用它留住结果。 */
+export function doCopyToClipboard() {
+    if (!ss.selCss || ss.sent || !ensureOutputReady()) return;
+    ss.sent = true;
+    return outputEditorSession('copy');
+}
+
 export function doPinSelection() {
     if (!ss.selCss || ss.sent || !ensureOutputReady()) return;
     ss.sent = true;
+    // 0.31.8：图片编辑会话的钉图先贴出再收场，失败时编辑内容留在画布上。
+    if (ss.editorSession.commitTarget) return outputEditorSession('pin');
     const hasAnnot = annot.hasAnnotations();
     const meta = window.__blinkScreenMeta || {vx: 0, vy: 0};
     // 统一用 cssPointToScreen 计算屏幕物理坐标
@@ -261,6 +329,9 @@ export function doAskAiSelection() {
 export function doSaveSelection() {
     if (!ss.selCss || ss.sent || !ensureOutputReady()) return;
     ss.sent = true;
+    // 0.31.8：图片编辑会话的另存为在写盘完成后才收场——取消对话框或写盘失败都
+    // 保留编辑内容。
+    if (ss.editorSession.commitTarget) return outputEditorSession('save');
     compositeSelection((pngBytes) => {
         cleanupCanvasVisuals();
         outputEditorPng('save', pngBytes)
@@ -344,29 +415,25 @@ export async function outputScreenshotPng(action, pngBytes, screenX = 0, screenY
     }
 }
 
-/** 按编辑来源分派输出：截图保留原位 pin/来源标记，普通图片走用户输出适配器。 */
+/** 按编辑来源分派输出：截图保留原位 pin/来源标记，图片编辑会话走带会话身份的
+ *  显式输出适配器。
+ *
+ *  0.19.14 raw IPC / 0.31.8 会话身份：CLIPBOARD / HISTORY / PIN 来源的请求都带上
+ *  会话身份，宿主只承接当前会话的请求；完成由宿主收尾（hide_image_editor_window，
+ *  不 cloak 窗口）。只有 SCREENSHOT / LONG_SCREENSHOT 走截图后端路径。 */
 export async function outputEditorPng(action, pngBytes, screenX = 0, screenY = 0, showTranslating = false) {
-    // 0.20.4：CLIPBOARD / HISTORY / PIN 都走 image_editor 后端路径
-    // （finish_image_editor_session → hide_image_editor_window，不 cloak 窗口）。
-    // 只有 SCREENSHOT / LONG_SCREENSHOT 走 screenshot 后端路径。
     if (ss.editorSession.source === IMAGE_SOURCE.SCREENSHOT
         || ss.editorSession.source === IMAGE_SOURCE.LONG_SCREENSHOT) {
         return outputScreenshotPng(action, pngBytes, screenX, screenY, showTranslating);
     }
-    // 0.20.x：pin 来源编辑器的勾按钮（copy 动作）语义改为「替换回原 pin 窗口」。
-    // 原窗口已关时后端自动重新 pin 到桌面。label 由后端带贴图来源的编辑器入口
-    //（内容动作 `pin.edit` 的宿主实现）注入。
-    if (ss.editorSession.source === IMAGE_SOURCE.PIN && action === 'copy') {
-        const label = window.__blinkEditorSource?.label;
-        return imageEditorApplyToPin(pngBytes, label);
-    }
+    const session = ss.editorSession.binding;
     switch (action) {
         case 'pin':
-            return imageEditorPin(pngBytes, showTranslating);
+            return imageEditorPin(pngBytes, showTranslating, session);
         case 'save':
-            return imageEditorSave(pngBytes, null);
+            return imageEditorSave(pngBytes, null, session);
         case 'copy':
-            return imageEditorCopy(pngBytes);
+            return imageEditorCopy(pngBytes, session);
         default:
             return undefined;
     }
@@ -590,7 +657,7 @@ export function doCancel() {
     // 曾把 source 翻写成 screenshot，导致取消走截图分支、绕过 restore_demoted_pin。
     if (cancelIsImageEditorSession(source, document.body.classList.contains('image-editor-mode'))) {
         cleanupCanvasVisuals();
-        return imageEditorCancel().then(() => true, e => {console.error('[image-editor] cancel 失败', e); return false;});
+        return imageEditorCancel(ss.editorSession.binding).then(() => true, e => {console.error('[image-editor] cancel 失败', e); return false;});
     } else if (ss.isAnnotating) {
         cleanupCanvasVisuals();
         return screenshotCancel().then(() => true, e => {console.error('[screenshot] screenshotCancel 失败', e); return false;});

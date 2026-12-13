@@ -58,6 +58,7 @@ function harness() {
         computeCanvasEditorInitialPosition: () => ({x: 100, y: 100}),
         requestAnimationFrame: run => frames.push(run),
         loadEditorImage: () => editorLoads++,
+        writesBackInPlace: () => false, syncCommitControls() {},
         // 模拟清理布局编辑器时把焦点还给“更多”；新入口必须随后覆盖它。
         resetState: () => { document.activeElement = more; visible = false; },
     };

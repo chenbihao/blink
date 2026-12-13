@@ -245,10 +245,72 @@ test("what was asked for a preview that has since closed, changed or left its se
     await settle();
     assert.equal(picture(), images.asked[3], "a read of a session that has gone shows nothing");
 
-    // Gone from the list, or a copy that changed: the preview goes, and the keyboard follows.
+    // Gone from the list: the preview goes, and the keyboard follows.
     closeButton.focus();
-    preview.reconcile([{...other, version: 2}]);
+    preview.reconcile([]);
     assert.deepEqual([shown(), live.size, focused], [[undefined, undefined, true], 0, [8]]);
+});
+
+test("the same image at a new version — an edit of it confirmed while it was on show — is followed, not closed", async () => {
+    const images = standInImages();
+    const {preview, focused} = create();
+    // The original of each version is read on the test's word: which picture is
+    // the thumbnail's and which the original's is otherwise the order of a moment.
+    let answerOriginal, answerEdited;
+    answers.push(DEFAULT, () => new Promise(resolve => { answerOriginal = resolve; }));
+    preview.open(image, true);
+    await settle();
+    images.answer(images.asked[0], 384, 1152);
+    await settle();
+    assert.equal(picture(), images.asked[0], "the thumbnail of the version that was is on show");
+    answers.push(DEFAULT, () => new Promise(resolve => { answerEdited = resolve; }));
+    bar.querySelector('[data-act="copy"]').focus();
+    preview.reconcile([{...image, version: 4}]);
+    assert.deepEqual(shown(), ["image:7", "4", false], "the preview stays, as the image it is now");
+    assert.equal(document.activeElement.dataset.act, "copy", "the keyboard stays on its button");
+    await settle();
+    assert.deepEqual(asked.slice(2).map(({id, version, thumbnail}) => [id, version, thumbnail]),
+        [[7, 4, true], [7, 4, false]], "the thumbnail and the original are read for the new version");
+    images.answer(images.asked[1], 384, 1152);
+    await settle();
+    assert.equal(picture(), images.asked[1], "the new thumbnail is on show");
+    answerEdited(new Uint8Array([137, 80]));
+    await settle();
+    images.answer(images.asked[2], 1600, 900);
+    await settle();
+    assert.equal(picture(), images.asked[2], "then the new original takes its place");
+    answerOriginal(new Uint8Array([137, 80]));
+    await settle();
+    assert.deepEqual([picture(), images.asked.length], [images.asked[2], 3],
+        "the original of the version that was arrives late and is not so much as decoded");
+    assert.equal(live.size, 1, "only the picture on show is held");
+    assert.deepEqual(focused, [], "nothing sent the keyboard away");
+    // It is still a preview opened on purpose: the pointer leaving does not close it.
+    pane.emit("pointerleave");
+    await settle();
+    assert.equal(pane.hidden, false);
+});
+
+test("a hovered preview follows the image it shows to a new version and goes on closing like a hover", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    preview.enter(image);
+    t.mock.timers.tick(180);
+    await settle();
+    images.answer(images.asked[0], 384, 1152);
+    await settle();
+    assert.deepEqual(asked.map(({version, thumbnail}) => [version, thumbnail]), [[3, true]], "a hover reads the thumbnail only");
+    preview.reconcile([{...image, version: 4}]);
+    await settle();
+    assert.deepEqual(shown(), ["image:7", "4", false]);
+    assert.deepEqual(asked.slice(1).map(({version, thumbnail}) => [version, thumbnail]), [[4, true]], "the new thumbnail, and no original");
+    images.answer(images.asked[1], 1600, 900);
+    await settle();
+    assert.equal(picture(), images.asked[1]);
+    pane.emit("pointerleave");
+    t.mock.timers.tick(240);
+    assert.equal(pane.hidden, true);
 });
 
 test("a drag keeps a hovered preview on show; once it ends, the hover buffer takes over", async t => {

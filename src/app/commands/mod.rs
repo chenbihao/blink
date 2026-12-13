@@ -18,6 +18,7 @@ mod content_editor;
 mod diagnostic;
 mod feature_catalog;
 mod guide;
+mod image_editor; // 0.31.8：图片编辑器会话命令（确认 / 显式输出 / 取消）
 mod input;
 mod local_engine;
 mod managed_runtime;
@@ -48,6 +49,7 @@ pub use content_editor::*;
 pub use diagnostic::*;
 pub use feature_catalog::*;
 pub use guide::*;
+pub use image_editor::*;
 pub use input::*;
 pub use local_engine::*;
 pub use managed_runtime::*;

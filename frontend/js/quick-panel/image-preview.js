@@ -243,6 +243,39 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         bar(current);
     }
 
+    /** A picture takes the frame: its thumbnail, and the original only for a preview opened on purpose. */
+    function present(image, locked) {
+        const token = current = {image, epoch: epoch(), locked, shown: null, failure: null, viewer: null, picture: null};
+        // The context menu reads the preview as the image it shows, the same
+        // identity and revision a card in the list carries.
+        preview.dataset.sidebarItem = `image:${image.id}`;
+        preview.dataset.sidebarRevision = image.version;
+        title.textContent = imageTitle(image);
+        bar(token);
+        void showThumbnail(token);
+        // Only a preview opened on purpose reads the original.
+        if (locked) void loadOriginal(token);
+    }
+
+    /**
+     * The same image at a new version (0.31.8): an edit of it was confirmed while it
+     * was on show. The preview follows it to the new version instead of closing. What
+     * was on show belongs to the version it was read for, and whatever is still loading
+     * for that version is dropped as stale.
+     */
+    function follow(image) {
+        const previous = current;
+        const locked = previous.locked;
+        const onFrame = frame.contains(document.activeElement);
+        previous.viewer?.dispose();
+        frame.replaceChildren();
+        if (previous.picture) release(previous.picture);
+        // The controls are left in place until `bar` draws them again, so the keyboard
+        // stays on its button.
+        present(image, locked);
+        if (onFrame) frame.focus({preventScroll: true});
+    }
+
     function open(image, locked = false) {
         if (!epoch() || isDialogOpen()) return;
         clearTimeout(opening);
@@ -257,18 +290,9 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
             return;
         }
         drop();
-        const token = current = {image, epoch: epoch(), locked, shown: null, failure: null, viewer: null, picture: null};
         preview.hidden = false;
-        // The context menu reads the preview as the image it shows, the same
-        // identity and revision a card in the list carries.
-        preview.dataset.sidebarItem = `image:${image.id}`;
-        preview.dataset.sidebarRevision = image.version;
-        title.textContent = imageTitle(image);
-        bar(token);
+        present(image, locked);
         if (locked) closeButton.focus({preventScroll: true});
-        void showThumbnail(token);
-        // Only a preview opened on purpose reads the original.
-        if (locked) void loadOriginal(token);
     }
 
     /** Keep the image on show until the menu opened on it is done; hover closing takes over after. */
@@ -313,9 +337,12 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         refit() { if (current) fit(current); },
         reconcile(images) {
             if (!current) return;
-            if (!images.some(image => imageKey(image) === imageKey(current.image))) close();
+            const shown = images.find(image => image.id === current.image.id);
+            if (!shown) return close();
+            // The same image at a new version: the preview follows it, it does not close.
+            if (imageKey(shown) !== imageKey(current.image)) return void follow(shown);
             // Whether the image is on the desktop decides what the bar offers.
-            else if (visible(current.image.id) !== current.onDesktop) bar(current);
+            if (visible(current.image.id) !== current.onDesktop) bar(current);
         },
         reset() {
             close(false);

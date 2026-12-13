@@ -80,7 +80,9 @@ import {ScrollCaptureSession} from './scroll/session.js';
     session.reset();
     assert.equal(session.canvasBacked, false, 'reset 后：canvas-backed = false');
 
-    session.beginCanvasSource(IMAGE_SOURCE.CLIPBOARD, mockCanvas);
+    session.beginCanvasSource(IMAGE_SOURCE.CLIPBOARD, mockCanvas, {
+        binding: {sessionRef: 's-1', generation: 1, target: 'clipboard'},
+    });
     assert.equal(session.canvasBacked, true, '剪贴板来源：canvas-backed = true');
     console.log('✓ ImageEditorSession.canvasBacked: LONG_SCREENSHOT 和 CLIPBOARD 都为 true');
 }

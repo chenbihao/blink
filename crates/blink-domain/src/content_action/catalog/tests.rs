@@ -130,18 +130,26 @@ fn catalog_is_well_formed() {
             }
             // Interaction 启动型没有绑参，也没有能力结果可投影：结果只能是让位。
             ContentTarget::ContentEditor
-            | ContentTarget::PinEditor
+            | ContentTarget::ImageEditor { .. }
             | ContentTarget::PinTranslate => {
-                assert!(
-                    action.bind.is_none(),
-                    "{} 是 Interaction 启动型，不应绑参",
-                    action.id
-                );
                 assert!(
                     matches!(action.result, ResultPolicy::Handoff),
                     "{} 是 Interaction 启动型，结果只能是让位",
                     action.id
                 );
+                assert!(
+                    action.bind.is_none(),
+                    "{} 是 Interaction 启动型，不应绑参",
+                    action.id
+                );
+                if matches!(action.target, ContentTarget::ImageEditor { .. }) {
+                    // 图片由执行器取料后直接交给编辑服务：不签引用。
+                    assert!(
+                        action.resource_use.is_none() && !action.keeps_ref,
+                        "{} 是 Interaction 启动型，不应签发引用",
+                        action.id
+                    );
+                }
             }
         }
         if matches!(action.result, ResultPolicy::Text { .. }) {
@@ -408,6 +416,66 @@ fn translate_image_needs_the_translation_plugin_and_the_screenshot_family() {
         );
     }
     assert_eq!(pin_edit.title, find_action("image.edit").unwrap().title);
+}
+
+/// 0.31.8：“编辑图片”改为 Interaction 启动型，但两条目录条目仍归属
+/// `edit_clipboard_image`——能力不可调用或被禁用时，各个 surface 上的入口照旧不出。
+#[test]
+fn edit_image_stays_with_its_capability_as_an_interaction() {
+    let chords = crate::chord::build_default_registry();
+    let edit = find_action("image.edit").unwrap();
+    let pin_edit = find_action("pin.edit").unwrap();
+    for action in [edit, pin_edit] {
+        assert_eq!(
+            action.target,
+            ContentTarget::ImageEditor {
+                capability: "edit_clipboard_image"
+            }
+        );
+        assert_eq!(action.catalog_capability(), Some("edit_clipboard_image"));
+    }
+    assert_eq!(edit.title, pin_edit.title, "同一条用户可见动作，文案只写一处");
+
+    let caps = with_translation();
+    let mut snapshot = enabled();
+    snapshot.disabled_builtin_actions = vec!["edit_clipboard_image".into()];
+    assert_eq!(
+        availability(
+            edit,
+            ContentKind::Image,
+            ContentSurface::Main,
+            &snapshot,
+            &caps,
+            &chords
+        ),
+        Err(Unavailable::Disabled)
+    );
+    assert_eq!(
+        availability(
+            pin_edit,
+            ContentKind::Image,
+            ContentSurface::Pin,
+            &snapshot,
+            &caps,
+            &chords
+        ),
+        Err(Unavailable::Disabled),
+        "禁用“编辑图片”同样收掉贴图窗口的入口"
+    );
+
+    // 能力本身未注册时，归属它的 Interaction 入口也不出。
+    let empty = CapabilityRegistry::try_from_entries(Vec::new()).unwrap();
+    assert_eq!(
+        availability(
+            edit,
+            ContentKind::Image,
+            ContentSurface::Main,
+            &enabled(),
+            &empty,
+            &chords
+        ),
+        Err(Unavailable::Capability)
+    );
 }
 
 #[test]
@@ -821,8 +889,9 @@ fn binds_each_action_to_its_target_arguments() {
         };
         (target, action.bind.unwrap()(content))
     };
+    // “编辑图片”改为 Interaction 启动型（0.31.8）：图片字节由执行器取料后交给
+    // 图片编辑服务，不再签引用绑参。
     for id in [
-        "image.edit",
         "image.pin",
         "image.stage_quick_panel",
         "image.save_to_clipboard",

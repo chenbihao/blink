@@ -324,7 +324,8 @@ test('共同入口保留未就绪保护、全屏复制、选区外不提交和�
     handler({clientX: 125, clientY: 125});
     assert.equal(copyCalls, 0);
     ss.screenshot = null;
-    ss.editorSession.beginCanvasSource(IMAGE_SOURCE.CLIPBOARD, {width: 300, height: 200});
+    ss.editorSession.beginCanvasSource(IMAGE_SOURCE.CLIPBOARD, {width: 300, height: 200},
+        {binding: {sessionRef: 's-1', generation: 1, target: 'clipboard'}});
     inside = true;
     handler({clientX: 125, clientY: 125});
     assert.equal(copyCalls, 1);

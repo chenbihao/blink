@@ -573,7 +573,7 @@ test("an initial sidebar read error keeps its retry when the panel redraws", asy
     assert.equal(document.activeElement, imagesTab);
 });
 
-test("read again, the list closes a preview of an image that changed and sends the keyboard to the card at its place", async () => {
+test("read again, a preview of an image that changed follows it to the image as it is now, and keeps the keyboard where it was", async () => {
     await restore([image, copy(8), copy(9)]);
     card(8).emit("click");
     await settle();
@@ -582,8 +582,15 @@ test("read again, the list closes a preview of an image that changed and sends t
     // The middle image was staged again: the list now has another copy in its place.
     host.images = [image, copy(8, 2), copy(9)];
     await sidebar.start(epoch);
-    assert.equal(previewPane.hidden, true, "the preview of the copy that was is closed");
-    assert.equal(focused(), "image:8", "the keyboard goes to the card of the image, as it is now");
+    assert.deepEqual([previewPane.hidden, previewPane.dataset.sidebarItem, previewPane.dataset.sidebarRevision], [false, "image:8", "2"],
+        "the preview stays on show, as the image it is now (0.31.8: an edit confirmed while it was on show)");
+    assert.equal(document.activeElement, closeButton, "nothing moves the keyboard");
+    assert.deepEqual(cards(), ["image:7", "image:8", "image:9"]);
+    // Gone from the list, the preview goes and the keyboard follows to what took its card's place.
+    host.images = [image, copy(9)];
+    await sidebar.start(epoch);
+    assert.equal(previewPane.hidden, true);
+    assert.equal(focused(), "image:9", "the keyboard goes to the card now at its place");
     await restore();
 });
 

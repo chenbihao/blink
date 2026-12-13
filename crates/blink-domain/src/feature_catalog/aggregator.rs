@@ -22,7 +22,7 @@ use crate::capability::{
     RuntimeRequirement,
 };
 use crate::chord::{ChordRegistry, ChordTarget};
-use crate::content_action::{ContentTarget, CONTENT_ACTIONS};
+use crate::content_action::CONTENT_ACTIONS;
 use crate::plugin::PluginEngine;
 use crate::search::{list_builtin_actions, list_builtin_context_bindings};
 
@@ -444,22 +444,25 @@ impl FeatureCatalogAggregator {
         // ── Step 4: 内容右键投影（0.31.3）──────────────────────────────
         // 以能力为目标的目录条目挂到对应功能上：内置目录 + 已加载插件贡献的条目
         // （不分启用态——禁用的插件能力在目录里本身标着“插件已禁用”）。
-        // Interaction 启动型没有能力可挂，不投影。
+        // 带能力关联的 Interaction 入口（图片编辑器，0.31.8）沿关联挂到该能力上；
+        // 没有归属能力的不投影。同一条用户可见动作按 surface 拆成的条目文案相同
+        // （`image.edit` 与贴图窗口的 `pin.edit`），功能目录只列一次。
         let mut menus_by_capability: HashMap<String, Vec<ContentActionSummary>> = HashMap::new();
         for action in CONTENT_ACTIONS {
-            if let ContentTarget::Capability(capability_id) = action.target {
-                menus_by_capability
-                    .entry(capability_id.to_string())
-                    .or_default()
-                    .push(ContentActionSummary {
-                        id: action.id.to_string(),
-                        title: if use_en {
-                            action.title.1
-                        } else {
-                            action.title.0
-                        }
-                        .to_string(),
-                    });
+            let Some(capability_id) = action.catalog_capability() else {
+                continue;
+            };
+            let title = if use_en {
+                action.title.1
+            } else {
+                action.title.0
+            };
+            let menus = menus_by_capability.entry(capability_id.to_string()).or_default();
+            if menus.iter().all(|menu: &ContentActionSummary| menu.title != title) {
+                menus.push(ContentActionSummary {
+                    id: action.id.to_string(),
+                    title: title.to_string(),
+                });
             }
         }
         if let Some(engine) = plugin_engine {
@@ -2019,9 +2022,9 @@ mod tests {
         assert_eq!(proj.mcp_status, CatalogExitStatus::Enabled);
     }
 
-    /// 0.31.3 功能目录投影：内容动作按目标能力挂到对应功能上（双语标题），
-    /// Interaction 启动型没有能力可挂；不带内容动作的功能该字段为空，wire 上
-    /// 不出该字段。
+    /// 0.31.3 功能目录投影：内容动作按目标能力挂到对应功能上（双语标题）；
+    /// 没有归属能力的 Interaction 启动型没有能力可挂；不带内容动作的功能该字段
+    /// 为空，wire 上不出该字段。
     #[test]
     fn content_actions_project_onto_their_target_capabilities() {
         let cap_reg = CapabilityRegistry::default();
@@ -2066,16 +2069,25 @@ mod tests {
             ],
             "同一能力是多条动作的目标时按目录先后都列出"
         );
-        // Interaction 启动型没有能力可挂：不出现在任何功能上。
+        // 没有归属能力的 Interaction 启动型不投影：不出现在任何功能上。图片
+        // 编辑器带能力关联（0.31.8），按关联挂到 `edit_clipboard_image` 下。
         for item in &items {
             assert!(
                 item.content_actions.iter().all(|action| {
-                    !matches!(action.id.as_str(), "pin.edit" | "image.translate" | "text.edit")
+                    !matches!(action.id.as_str(), "image.translate" | "text.edit")
                 }),
                 "{}",
                 item.feature_id
             );
         }
+        assert_eq!(
+            menu_of("edit_clipboard_image"),
+            [ContentActionSummary {
+                id: "image.edit".into(),
+                title: "编辑图片".into()
+            }],
+            "“编辑图片”沿能力关联投影；贴图窗口的 pin.edit 与它文案相同，只列一次"
+        );
         let without = items
             .iter()
             .find(|i| i.content_actions.is_empty())

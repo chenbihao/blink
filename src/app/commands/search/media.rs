@@ -67,7 +67,7 @@ fn downsample_luma_bgra(pixels: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String
 
 /// 0.19.14 raw IPC 辅助：从 Request body 提取 PNG bytes。
 /// 前端用 `invoke(cmd, uint8array, { headers })` 传 raw bytes，body 为 `InvokeBody::Raw`。
-fn extract_png_from_request(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+pub(crate) fn extract_png_from_request(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
     match request.body() {
         tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
         tauri::ipc::InvokeBody::Json(_) => Err("expected raw bytes payload, got JSON".to_string()),
@@ -98,7 +98,7 @@ fn header_i32(headers: &tauri::http::HeaderMap, key: &str) -> Result<i32, String
 }
 
 /// 0.19.14 raw IPC 辅助：从 headers 提取 Option<bool>。
-fn header_opt_bool(headers: &tauri::http::HeaderMap, key: &str) -> Option<bool> {
+pub(crate) fn header_opt_bool(headers: &tauri::http::HeaderMap, key: &str) -> Option<bool> {
     headers
         .get(key)
         .and_then(|v| v.to_str().ok())
@@ -106,7 +106,7 @@ fn header_opt_bool(headers: &tauri::http::HeaderMap, key: &str) -> Option<bool> 
 }
 
 /// 0.19.14 raw IPC 辅助：从 headers 提取 Option<String>。
-fn header_opt_string(headers: &tauri::http::HeaderMap, key: &str) -> Option<String> {
+pub(crate) fn header_opt_string(headers: &tauri::http::HeaderMap, key: &str) -> Option<String> {
     headers
         .get(key)
         .and_then(|v| v.to_str().ok())
@@ -402,319 +402,11 @@ pub async fn screenshot_save(
     Ok(file_path)
 }
 
-/// 通用图片编辑输出：以用户来源写入剪贴板，不借用截图来源标记或截图 SESSION。
-#[tauri::command]
-pub async fn image_editor_copy(
-    app: tauri::AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<(), String> {
-    let png_data = extract_png_from_request(&request)?;
-    let bytes_len = png_data.len();
-    crate::domain::clipboard::write_png(
-        png_data,
-        crate::domain::clipboard::ClipboardWriteSource::User,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    finish_image_editor_session(&app);
-    tracing::info!(bytes = bytes_len, "编辑图片已复制到剪贴板");
-    Ok(())
-}
+/// 另存为对话框被用户取消时的错误文案。截图输出靠它识别“不是失败”。
+pub(crate) const SAVE_CANCELLED: &str = "用户取消了保存";
 
-#[tauri::command]
-pub fn image_editor_pin(
-    app: tauri::AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<(), String> {
-    use crate::domain::event::CapabilityEnv;
-    let png_data = extract_png_from_request(&request)?;
-    let show_translating = header_opt_bool(request.headers(), "show-translating").unwrap_or(false);
-    let env = app
-        .state::<std::sync::Arc<crate::app::domain_env::TauriDomainEnv>>()
-        .inner()
-        .clone();
-    let refresh_png = show_translating.then(|| png_data.clone());
-    let (screen_x, screen_y) = env.show_pin_image(png_data, None, None)?;
-    if let Some(png_data) = refresh_png {
-        crate::infra::platform::window::refresh_pin_image(&app, png_data, true)?;
-    }
-    finish_image_editor_session(&app);
-    tracing::info!(screen_x, screen_y, show_translating, "编辑图片已钉到屏幕");
-    Ok(())
-}
-
-/// 0.20.x：把编辑结果应用回原 pin 窗口（pin 来源编辑器的勾按钮）。
-///
-/// 语义（与用户确认）：
-/// - 原 pin 窗口仍在 → 按 label 原地替换图片（不重定位、不重置缩放）。
-/// - 原 pin 窗口已关 → 把编辑结果重新 pin 到桌面（光标所在显示器居中）。
-///
-/// raw IPC：body = PNG bytes；header `label` = 原 pin 窗口 label（可选，缺失时视为已关）。
-#[tauri::command]
-pub fn image_editor_apply_to_pin(
-    app: tauri::AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<(), String> {
-    use crate::domain::event::CapabilityEnv;
-    let png_data = extract_png_from_request(&request)?;
-    let label = header_opt_string(request.headers(), "label");
-
-    // 原 pin 窗口仍存在且可见 → 原地替换
-    let source_version = crate::infra::platform::image_editor::source_pin_version();
-    let window_alive = if let (Some(label), Some(version)) = (label.as_deref(), source_version)
-        && crate::infra::platform::window::get_pin_snapshot(label)
-            .is_some_and(|pin| pin.version == version)
-        && app
-            .get_webview_window(label)
-            .map(|win| win.is_visible().unwrap_or(false))
-            .unwrap_or(false)
-    {
-        crate::infra::platform::window::refresh_pin_image_by_label(
-            &app,
-            label,
-            png_data.clone(),
-            false,
-            Some(version),
-        )?;
-        tracing::info!(label = %label, "编辑图片已替换回原 pin 窗口");
-        true
-    } else {
-        false
-    };
-
-    if !window_alive {
-        let env = app
-            .state::<std::sync::Arc<crate::app::domain_env::TauriDomainEnv>>()
-            .inner()
-            .clone();
-        let (screen_x, screen_y) = env.show_pin_image(png_data, None, None)?;
-        tracing::info!(
-            screen_x,
-            screen_y,
-            "编辑图片已重新 pin 到桌面（原 pin 窗口已关）"
-        );
-    }
-
-    finish_image_editor_session(&app);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn image_editor_save(
-    app: tauri::AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<String, String> {
-    let png_data = extract_png_from_request(&request)?;
-    let path = header_opt_string(request.headers(), "path");
-    let file_path = save_editor_png(&app, &png_data, path, "图片")?;
-    finish_image_editor_session(&app);
-    tracing::info!(path = %file_path, "编辑图片已保存到文件");
-    Ok(file_path)
-}
-
-#[tauri::command]
-pub fn image_editor_cancel(app: tauri::AppHandle) {
-    finish_image_editor_session(&app);
-    tracing::info!("用户图片编辑已取消");
-}
-
-// ── 0.20.4：多来源图片编辑入口 ──────────────────────────────
-
-/// IPC 错误类型别名（0.20.7：哨兵字符串 → 结构化 CommandError）。
-type MediaError = crate::app::command_error::CommandError;
-
-/// 0.31.0：打开图片编辑器的错误分类。`open_image_editor_from_*` command 与
-/// `SurfacePort::start_image_editor`（Capability 路径）共用同一份单会话约束与
-/// 建会话时序，各自投影成自己的错误协议——不存在绕过“已有会话则激活”的入口。
-pub(crate) enum OpenImageEditorError {
-    /// 已有活跃会话：现有窗口已激活，未新建会话。
-    AlreadyActive,
-    /// 恢复录制覆盖层失败的原始错误。
-    Overlay(String),
-    /// 正在录制：已返回录制控制栏。
-    Recording,
-    /// 建立会话失败（载荷 / 尺寸 / 解码）。
-    Begin(String),
-    /// 显示编辑窗口失败（会话已回滚）。
-    Show(String),
-}
-
-impl OpenImageEditorError {
-    /// IPC 出口投影——错误码、文案与 0.20.4 起保持一致。
-    pub(crate) fn into_command_error(self) -> MediaError {
-        match self {
-            Self::AlreadyActive => MediaError::with_detail(
-                "invalid_state",
-                "图片编辑会话已活跃，已激活现有窗口",
-                false,
-                serde_json::json!({ "reason": "already_active" }),
-            ),
-            Self::Overlay(detail) => MediaError::new("recording_overlay", detail, true),
-            Self::Recording => {
-                MediaError::new("recording_overlay", "当前正在录制，已返回录制控制栏", true)
-            }
-            Self::Begin(detail) => {
-                MediaError::new("internal_error", format!("建立编辑会话失败: {detail}"), false)
-            }
-            Self::Show(detail) => {
-                MediaError::new("internal_error", format!("显示编辑窗口失败: {detail}"), false)
-            }
-        }
-    }
-}
-
-/// 0.20.4：检查单会话约束——已有活跃编辑会话时激活现有窗口，不新建。
-///
-/// `open_image_editor_from_*` 入口与 Capability 路径共用的前置检查。
-/// `Err(AlreadyActive)` 表示应提前返回（已激活现有窗口），`Ok(())` 表示可以
-/// 继续建立新会话。
-pub(crate) fn check_already_active(
-    app: &tauri::AppHandle,
-    log_ctx: &str,
-) -> Result<(), OpenImageEditorError> {
-    if crate::infra::platform::image_editor::is_active() {
-        if let Some(win) = app.get_webview_window("chord-screenshot") {
-            let _ = win.set_focus();
-        }
-        tracing::info!(log_ctx, "编辑会话已活跃，激活现有窗口");
-        return Err(OpenImageEditorError::AlreadyActive);
-    }
-    Ok(())
-}
-
-/// 0.20.4：建立编辑会话并显示窗口——各入口共用的后半段逻辑。
-///
-/// `begin_session` → `show_image_editor_window`；若 `show` 失败则回滚 `end_session`。
-/// `source_kind` 传递给前端 `window.__blinkEditorSource.kind`。
-/// 贴图来源携带原窗口与图片版本，供编辑完成后原位替换。
-pub(crate) fn begin_and_show(
-    app: &tauri::AppHandle,
-    png_data: Vec<u8>,
-    source_kind: &str,
-    source_pin: Option<(&str, u64)>,
-    log_ctx: &str,
-) -> Result<(), OpenImageEditorError> {
-    let service = app.state::<std::sync::Arc<crate::app::gif_service::GifService>>();
-    let _session = service.lock_overlay_session();
-    if crate::app::gif_service::restore_active_overlay(app)
-        .map_err(OpenImageEditorError::Overlay)?
-    {
-        return Err(OpenImageEditorError::Recording);
-    }
-    let png_len = png_data.len();
-    let meta = crate::infra::platform::image_editor::begin_session_with_pin(
-        png_data,
-        source_pin.map(|(_, version)| version),
-    )
-    .map_err(|e| {
-        tracing::warn!(log_ctx, error = %e, "begin_session 失败");
-        OpenImageEditorError::Begin(e)
-    })?;
-
-    if let Err(error) = crate::infra::platform::window::show_image_editor_window(
-        app,
-        meta,
-        source_kind,
-        source_pin.map(|(label, _)| label),
-    ) {
-        crate::infra::platform::image_editor::end_session();
-        tracing::error!(log_ctx, error = %error, "显示编辑窗口失败");
-        return Err(OpenImageEditorError::Show(error));
-    }
-
-    tracing::info!(log_ctx, png_bytes = png_len, "图片编辑器已打开");
-    Ok(())
-}
-
-/// 0.20.4：从仍显示的贴图窗口打开编辑器。
-///
-/// 0.31.3：内容动作 `pin.edit` 的宿主实现（原 `open_image_editor_from_pin` 命令随
-/// 贴图菜单由目录驱动而删除）。贴图来源携带原窗口与图片版本，供编辑完成后原位
-/// 替换；`expected_version` 是句柄里的图片版本——窗口在此期间装载了别的图
-///（翻译覆盖、编辑器写回）就不作用于新内容。
-///
-/// PinImage 可能是 PNG 或 BGRA：BGRA 在 `spawn_blocking` 中编码为 PNG。
-/// 不先覆盖系统剪贴板（§5.5 第 7 条）。
-pub(crate) async fn open_pin_image_editor(
-    app: tauri::AppHandle,
-    window_label: String,
-    expected_version: u64,
-) -> Result<(), MediaError> {
-    use crate::infra::platform::window::{PinImage, get_pin_snapshot};
-
-    // 已有活跃会话：现有编辑器已激活，与通用图片编辑能力同一语义——如实当作
-    // “已交给用户”，不报成错误。
-    if let Err(OpenImageEditorError::AlreadyActive) = check_already_active(&app, "pin.edit") {
-        return Ok(());
-    }
-
-    // 从 pin registry 获取图片
-    let pin = get_pin_snapshot(&window_label).ok_or_else(|| {
-        tracing::debug!(window_label = %window_label, "pin.edit: 贴图图片不存在或窗口已关闭");
-        MediaError::with_detail(
-            "not_found",
-            "贴图不存在或窗口已关闭",
-            false,
-            serde_json::json!({ "reason": "content_missing", "window_label": window_label }),
-        )
-    })?;
-    if pin.version != expected_version {
-        tracing::debug!(
-            window_label = %window_label,
-            expected = expected_version,
-            current = pin.version,
-            "pin.edit: 贴图图片已变化"
-        );
-        return Err(MediaError::with_detail(
-            "conflict",
-            "内容已变化，未执行",
-            true,
-            serde_json::json!({ "reason": "content_changed" }),
-        ));
-    }
-
-    // BGRA 需要 spawn_blocking 编码为 PNG；PNG 直接使用
-    let png_data = match pin.image {
-        PinImage::Png(arc) => (*arc).clone(),
-        PinImage::Bgra(arc, w, h) => {
-            let t_encode = std::time::Instant::now();
-            let png = tokio::task::spawn_blocking(move || {
-                crate::infra::platform::screenshot::encode_png(&arc, w, h)
-            })
-            .await
-            .map_err(|e| {
-                MediaError::new(
-                    "internal_error",
-                    format!("spawn_blocking join 失败: {e}"),
-                    false,
-                )
-            })?
-            .map_err(|e| {
-                MediaError::new("internal_error", format!("BGRA 编码 PNG 失败: {e}"), false)
-            })?;
-            tracing::debug!(
-                window_label = %window_label,
-                w,
-                h,
-                elapsed_ms = t_encode.elapsed().as_millis() as u64,
-                "pin.edit: BGRA→PNG 编码完成"
-            );
-            png
-        }
-    };
-
-    // 0.20.x：把原 pin 窗口 label 贯通到编辑器前端，供「勾按钮替换回原窗口」按 label 定位。
-    begin_and_show(
-        &app,
-        png_data,
-        "pin",
-        Some((&window_label, pin.version)),
-        "pin.edit",
-    )
-    .map_err(OpenImageEditorError::into_command_error)
-}
-
-fn save_editor_png(
+/// 截图与图片编辑共用的另存为：`path` 缺省时弹保存对话框，写入走原子替换。
+pub(crate) fn save_editor_png(
     app: &tauri::AppHandle,
     png_data: &[u8],
     path: Option<String>,
@@ -734,7 +426,7 @@ fn save_editor_png(
                 .blocking_save_file()
             {
                 Some(path) => path.to_string(),
-                None => return Err("用户取消了保存".to_string()),
+                None => return Err(SAVE_CANCELLED.to_string()),
             }
         }
     };
@@ -2126,10 +1818,6 @@ pub async fn screenshot_forward_wheel(
 fn finish_screenshot_session(app: &tauri::AppHandle) {
     crate::infra::platform::screenshot::set_annotation_mode(false);
     crate::infra::platform::window::hide_screenshot_overlay(app);
-}
-
-fn finish_image_editor_session(app: &tauri::AppHandle) {
-    crate::infra::platform::window::hide_image_editor_window(app);
 }
 
 /// 列出系统已安装的字体名称列表，供截图文字工具选择字体用。

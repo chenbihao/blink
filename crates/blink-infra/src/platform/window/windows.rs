@@ -3229,21 +3229,34 @@ pub fn show_screenshot_overlay(
     Ok(())
 }
 
+/// 图片编辑器初始化脚本携带的会话信息（0.31.8）。
+///
+/// 前端只拿到会话身份与提交目标的种类，用来显示确认按钮文案并在提交时回传；
+/// 目标的身份（面板条目 id、贴图标签与版本）留在应用层会话里，不经前端周转。
+pub struct ImageEditorInit<'a> {
+    /// 前端初始化路径与取消路由依据的来源种类：`clipboard` / `history` / `pin`。
+    pub kind: &'a str,
+    pub session_ref: &'a str,
+    pub generation: u64,
+    /// 提交目标种类：`clipboard` / `pin` / `panel_image`。
+    pub target: &'a str,
+}
+
 /// 显示来源无关的用户图片编辑窗口。
 ///
 /// 复用截图 overlay 的预热 WebView，但不创建或读取截图 SESSION。图片字节由独立的
-/// `image_editor` 会话提供，前端从 `/editor` 协议路径初始化完整图片画布。
+/// `image_editor` 载荷提供，前端从 `/editor` 协议路径初始化完整图片画布。
 ///
-/// `source_kind` 传递给前端 `window.__blinkEditorSource.kind`，用于区分
-/// 来源（clipboard / history / pin），前端据此走不同初始化路径。
+/// `init` 随初始化脚本写进 `window.__blinkEditorSource`：`kind` 是来源（clipboard /
+/// history / pin），前端据此走不同初始化路径；会话身份与目标种类供前端提交时回传。
 ///
-/// `source_label`（0.20.x）仅 pin 来源传入原 pin 窗口 label，注入到
-/// `window.__blinkEditorSource.label`，供「勾按钮替换回原 pin 窗口」按 label 定位。
+/// `source_label` 仅贴图来源传入原 pin 窗口 label：编辑器摆到它所在的屏，并在
+/// 编辑期间降级它的置顶。目标身份留在应用层会话，这里只用于摆放窗口。
 pub fn show_image_editor_window(
     app: &AppHandle,
     image: crate::platform::image_editor::ImageEditorMeta,
-    source_kind: &str,
     source_label: Option<&str>,
+    init: ImageEditorInit<'_>,
 ) -> Result<(), String> {
     super::scroll_capture::reset_capture_input(app);
     use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -3256,8 +3269,8 @@ pub fn show_image_editor_window(
     // pin 来源：编辑器摆到 pin 所在显示器。原固定主屏——跨 DPI 屏时图片按编辑器
     // 所在屏的比例换算 CSS 尺寸，pin 图的视觉尺寸会随之放大/缩小（保存无损，
     // 但编辑观感错误）；摆回来源屏后「图片像素 1:1 物理」即 pin 的原始观感。
-    let source_display = match (source_kind, source_label) {
-        ("pin", Some(label)) => pin_window_display(app, label, &displays),
+    let source_display = match source_label {
+        Some(label) if init.kind == "pin" => pin_window_display(app, label, &displays),
         _ => None,
     };
     let display = source_display
@@ -3331,20 +3344,18 @@ pub fn show_image_editor_window(
         overlay_dpi = crate::platform::dpi::get_dpi_for_hwnd(hwnd);
     }
     let displays_json = build_physical_displays_json();
-    let label_js = match source_label {
-        Some(label) => format!(", label: '{label}'"),
-        None => String::new(),
-    };
     let init_js = format!(
-        "window.__blinkScreenMeta = {{ vx: {}, vy: {}, w: {}, h: {}, overlayDpi: {}, fgHwnd: 0, physicalDisplays: {} }}; window.__blinkEditorSource = {{ kind: '{kind}'{label_js} }}; window.__blinkOpenImageEditor && window.__blinkOpenImageEditor();",
+        "window.__blinkScreenMeta = {{ vx: {}, vy: {}, w: {}, h: {}, overlayDpi: {}, fgHwnd: 0, physicalDisplays: {} }}; window.__blinkEditorSource = {{ kind: '{}', sessionRef: '{}', generation: {}, target: '{}' }}; window.__blinkOpenImageEditor && window.__blinkOpenImageEditor();",
         meta.virtual_x,
         meta.virtual_y,
         meta.width,
         meta.height,
         overlay_dpi,
         displays_json,
-        kind = source_kind,
-        label_js = label_js,
+        init.kind,
+        init.session_ref,
+        init.generation,
+        init.target,
     );
     let app_for_activation = app.clone();
     let source_label_owned = source_label.map(str::to_string);
@@ -4389,10 +4400,6 @@ pub fn refresh_pin_image_by_label(
         return Ok(());
     }
 
-    let (png_w, png_h) = crate::platform::screenshot::parse_png_size(&png_data)
-        .map(|(w, h)| (w as f64, h as f64))
-        .unwrap_or((0.0, 0.0));
-
     // expected_seq 校验与 label 映射更新必须在同一临界区内；否则窗口回收复用
     // 可能夹在两者之间，让旧任务覆盖新会话。校验通过后才存图，避免失败请求
     // 占用 registry 槽位并淘汰仍在显示的旧图。
@@ -4401,11 +4408,28 @@ pub fn refresh_pin_image_by_label(
     if expected_seq.is_some_and(|expected| expected != pin.version) {
         return Err("pin 图片会话已变化".into());
     }
-    let image = PinImage::Png(Arc::new(png_data));
+    swap_pin_image(&win, pin, Arc::new(png_data), show_translating)
+}
+
+/// 换图的核心：存图 → 改 `img.src` → 前移窗口的图片版本。调用方持 `active_pins`
+/// 锁，并已核对过窗口仍显示调用方预期的版本。
+///
+/// 只换 `img.src` + 控制指示器，不调 place_at_physical，不调 __blinkResetPin：
+/// 窗口位置与缩放都不动。图片先入 registry 再下发脚本，失败请求不改动窗口的版本。
+fn swap_pin_image(
+    win: &WebviewWindow,
+    pin: &mut PinSnapshot,
+    png_data: Arc<Vec<u8>>,
+    show_translating: bool,
+) -> Result<(), String> {
+    let (png_w, png_h) = crate::platform::screenshot::parse_png_size(&png_data)
+        .map(|(w, h)| (w as f64, h as f64))
+        .unwrap_or((0.0, 0.0));
+
+    let image = PinImage::Png(png_data);
     let pin_seq = store_pin_image(image.clone());
     let img_url = format!("http://blink-pin.localhost/{pin_seq}");
 
-    // 只换 img.src + 控制指示器，不调 place_at_physical，不调 __blinkResetPin
     let js = format!(
         "if (window.__blinkRefreshPinImage) window.__blinkRefreshPinImage('{url}', {w}, {h}, {st}, {expected});",
         url = img_url,
@@ -4419,6 +4443,52 @@ pub fn refresh_pin_image_by_label(
     pin.version = pin_seq;
     pin.image = image;
     Ok(())
+}
+
+/// 原位替换贴图的结果（0.31.8）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinReplace {
+    /// 已在原窗口换图：位置与缩放不变，窗口的图片版本前移。
+    Replaced,
+    /// 没有可替换的窗口：原贴图已关，或它的标签已被回收给别的贴图。
+    Gone,
+}
+
+/// 0.31.8：把编辑结果应用回原贴图窗口——校验窗口会话与图片版本后原位替换。
+///
+/// 与 [`refresh_pin_image_by_label`] 同一处临界区、同一段换图脚本。身份不符时不猜
+/// 去向：
+/// - 窗口已关（条目不在、窗口不可见），或标签已被回收复用给别的贴图（会话不同）
+///   → `Gone`，由调用方沿用重新钉图；
+/// - 同一窗口已装载别的图（版本不同）→ `Err`，调用方按冲突提示，不覆盖新内容。
+pub fn replace_pin_image(
+    app: &AppHandle,
+    label: &str,
+    session: u64,
+    expected_version: u64,
+    png_data: Arc<Vec<u8>>,
+) -> Result<PinReplace, String> {
+    let win = app
+        .get_webview_window(label)
+        .filter(|win| win.is_visible().unwrap_or(false));
+    let Some(win) = win else {
+        tracing::debug!(label = %label, "replace_pin_image: 原 pin 窗口已关");
+        return Ok(PinReplace::Gone);
+    };
+    let mut pins = active_pins().lock().unwrap();
+    let Some(pin) = pins.get_mut(label) else {
+        tracing::debug!(label = %label, "replace_pin_image: 原 pin 窗口已关");
+        return Ok(PinReplace::Gone);
+    };
+    if pin.session != session {
+        // 关闭后的标签会被回收成备用窗口、再借给下一张贴图：那是另一个会话。
+        tracing::debug!(label = %label, session, current = pin.session, "replace_pin_image: 标签已属于别的贴图");
+        return Ok(PinReplace::Gone);
+    }
+    if pin.version != expected_version {
+        return Err("pin 图片会话已变化".into());
+    }
+    swap_pin_image(&win, pin, png_data, false).map(|_| PinReplace::Replaced)
 }
 
 /// 多 Pin N+1：处理 pin 窗口关闭（回收或销毁）。
