@@ -153,13 +153,15 @@
     </div>
 
     <!-- 0.31.11：永久移除确认。提示当前摘要与后果；Esc / 取消都不移除 -->
-    <div class="sticky-confirm" hidden id="sticky-confirm">
-        <p class="sticky-confirm-text" id="sticky-confirm-text"></p>
-        <div class="sticky-confirm-actions">
-            <button class="sticky-confirm-btn" id="sticky-confirm-cancel" type="button">取消</button>
-            <button class="sticky-confirm-btn sticky-confirm-danger" id="sticky-confirm-ok" type="button">永久移除</button>
+    <dialog class="sticky-confirm" id="sticky-confirm" aria-label="永久移除便签" aria-describedby="sticky-confirm-text">
+        <div class="sticky-confirm-card">
+            <p class="sticky-confirm-text" id="sticky-confirm-text"></p>
+            <div class="sticky-confirm-actions">
+                <button class="sticky-confirm-btn" id="sticky-confirm-cancel" type="button" autofocus>取消</button>
+                <button class="sticky-confirm-btn sticky-confirm-danger" id="sticky-confirm-ok" type="button">永久移除</button>
+            </div>
         </div>
-    </div>
+    </dialog>
 </div>
 
 <!-- Tiptap IIFE（window.BlinkTiptap，0.18.3 IR 编辑器） -->

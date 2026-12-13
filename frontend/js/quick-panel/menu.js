@@ -148,5 +148,5 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         open(event, true);
     });
     document.addEventListener("pointerdown", close);
-    return close;
+    return {close, isOpen: () => !!menu};
 }

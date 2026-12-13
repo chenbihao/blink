@@ -507,13 +507,12 @@ pub async fn restore_missing_notes(pool: &SqlitePool, backup_path: &Path) -> Res
         return Ok(0);
     }
     let rows = read_backup(backup_path).await?;
-    let removed: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM sticky_removed_notes")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let removed: std::collections::HashSet<String> = removed.into_iter().map(|(id,)| id).collect();
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let removed: Vec<(String,)> = sqlx::query_as("SELECT id FROM sticky_removed_notes")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let removed: std::collections::HashSet<String> = removed.into_iter().map(|(id,)| id).collect();
     let mut restored = 0;
     for mut row in rows {
         if removed.contains(&row.note.id) {

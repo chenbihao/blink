@@ -85,8 +85,9 @@ function setup(label, {wide = false} = {}) {
     actions.replaceChildren();
     message.textContent = "";
     submit = null;
-    button(tr("cancel"), close);
+    const cancel = button(tr("cancel"), close);
     if (!dialog.open) dialog.showModal();
+    else cancel.focus();
 }
 
 export function confirmPanelAction(title, description, label, run, extra = null) {
@@ -97,9 +98,11 @@ export function confirmPanelAction(title, description, label, run, extra = null)
             if (await extra.run()) close();
         });
     }
-    confirm(async () => {
-        if (await run()) close();
-    }, label);
+    const current = () => dialog.open && submit === onConfirm;
+    const onConfirm = async () => {
+        if (await run(current) && current()) close();
+    };
+    confirm(onConfirm, label);
 }
 
 export function editSharedUrl(original, shared, run) {

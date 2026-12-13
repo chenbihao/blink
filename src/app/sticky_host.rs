@@ -304,8 +304,7 @@ fn note_summary(note: &StickyNote) -> String {
 /// 永久移除便签：删除与移除登记在同一事务提交，移除过的便签不再随迁移备份恢复。
 ///
 /// 流程按调用方带来的 `(id, 确认时的 revision)` 执行：
-/// - **空白草稿**（本次新建、从未写过正文且此刻没有正文）直接丢弃，与关闭的丢弃
-///   同一条路径；它从没进过任何备份，无需登记。
+/// - **空白草稿**（本次新建、从未写过正文且此刻没有正文）可直接丢弃。
 /// - **编辑器持有租约**时，正文以编辑器保存到库里的版本为准，未保存的草稿随删除
 ///   保留为恢复草稿。第一次请求先请调用方按这个事实重新确认（`reconfirmed`）。
 /// - **桌面正文可能未保存**（调用方不是这条便签自己的窗口）时，先请桌面窗口保存
@@ -321,51 +320,48 @@ pub(crate) async fn remove_note(
 ) -> Result<StickyRemoveOutcome, StickyHostError> {
     let state = app.state::<NoteHides>();
     let service = service(app)?;
-    let note = {
-        let _transition = state.transition.lock().await;
-        service.get_existing_note(id).await?
-    };
-
-    if service.is_blank_draft(id) && note.content.trim().is_empty() {
-        service.close_note(id, "", expected_updated_at).await?;
-        publish_removed(app, id);
-        return Ok(StickyRemoveOutcome::Discarded);
+    let mut transition = state.transition.lock().await;
+    let mut note = service.get_existing_note(id).await?;
+    let window = get_sticky_window(app, id);
+    let from_desktop = caller != "quick-panel";
+    if from_desktop
+        && !window
+            .as_ref()
+            .is_some_and(|window| window.label() == caller)
+    {
+        return Err(StickyHostError::Expired);
     }
 
-    if editor_holds_lease(app, id) {
-        if !reconfirmed {
-            return Ok(StickyRemoveOutcome::NeedsReconfirm {
-                revision: note.updated_at,
-                summary: note_summary(&note),
-            });
+    // 库里还是空白的草稿也可能有防抖中的输入。工作台先请桌面窗口交接正文，再判定。
+    let mut saved_on_desktop = false;
+    if !from_desktop && !editor_holds_lease(app, id) {
+        if let Some(window) = window.filter(|window| window.is_visible().unwrap_or(true)) {
+            drop(transition);
+            save_via_window(app, id, &window).await?;
+            transition = state.transition.lock().await;
+            note = service.get_existing_note(id).await?;
+            saved_on_desktop = true;
         }
-    } else {
-        // 这条便签自己的窗口是正文的持有者：它发起移除前已把最后一版落库。
-        // 其余调用方（工作台便签栏）请窗口保存并回报，再按回报的版本决定。
-        let owns_window = get_sticky_window(app, id).is_some_and(|window| window.label() == caller);
-        if !owns_window {
-            let window = {
-                let _transition = state.transition.lock().await;
-                get_sticky_window(app, id).filter(|window| window.is_visible().unwrap_or(true))
-            };
-            if let Some(window) = window {
-                let revision = save_via_window(app, id, &window).await?;
-                if revision != expected_updated_at {
-                    // 确认之后桌面正文又保存进了新内容：按落库后的最新版本重新确认。
-                    let summary = service
-                        .get_note(id)
-                        .await
-                        .map(|note| note_summary(&note))
-                        .unwrap_or_default();
-                    return Ok(StickyRemoveOutcome::NeedsReconfirm { revision, summary });
-                }
-            }
-        }
+    }
+
+    let leased = editor_holds_lease(app, id);
+    let discard = !leased && note.content.trim().is_empty() && service.is_blank_draft(id);
+    if (saved_on_desktop && note.updated_at != expected_updated_at) || (leased && !reconfirmed) {
+        return Ok(StickyRemoveOutcome::NeedsReconfirm {
+            revision: note.updated_at,
+            summary: note_summary(&note),
+        });
     }
 
     service.remove_note(id, expected_updated_at).await?;
+    // 删除和可见性提交串行，放出不能根据移除前的数据库快照创建窗口。
+    drop(transition);
     publish_removed(app, id);
-    Ok(StickyRemoveOutcome::Removed)
+    Ok(if discard {
+        StickyRemoveOutcome::Discarded
+    } else {
+        StickyRemoveOutcome::Removed
+    })
 }
 
 /// 请桌面便签窗口保存最后一版正文并回报 revision（0.31.11，只保存不收起）。
@@ -383,7 +379,7 @@ async fn save_via_window(
         app.emit_to(
             window.label(),
             EventNames::QUICK_PANEL_NOTE_HIDE,
-            serde_json::json!({ "id": id, "request": request }),
+            serde_json::json!({ "id": id, "request": request, "saveOnly": true }),
         )
         .map_err(|error| {
             tracing::warn!(sticky_id = %id, %error, "未能通知桌面便签窗口保存正文");

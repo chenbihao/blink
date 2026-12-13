@@ -563,3 +563,25 @@ test("a removal the host refuses is said in the dialog it was confirmed in, and 
         host.removeError = null;
     }
 });
+
+test("a retry displays the refreshed revision before removing it", async () => {
+    host.notes = notes;
+    await toNotes();
+    try {
+        await choose(await rightClick(card("b")), "永久移除便签");
+        host.removeError = {code: "conflict"};
+        host.notes = [notes[0], {...notes[1], title: "更新后的会议", revision: 4}, notes[2]];
+        await confirm();
+        assert.deepEqual(asked("remove_sticky_note"), [{id: "b", expectedUpdatedAt: 1, reconfirmed: false}]);
+        host.removeError = null;
+        await confirm();
+        assert.equal(asked("remove_sticky_note").length, 1, "the refreshed revision has not been confirmed yet");
+        assert.match(panel.byId.get("dialog-body").querySelector("p").textContent, /更新后的会议/);
+        host.notes = [notes[0], notes[2]];
+        await confirm();
+        assert.deepEqual(asked("remove_sticky_note").at(-1), {id: "b", expectedUpdatedAt: 4, reconfirmed: false});
+    } finally {
+        host.removeError = null;
+        host.notes = notes;
+    }
+});

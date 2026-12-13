@@ -923,8 +923,7 @@ function bindWindowControls() {
     // 常驻入口：Chord 关闭时标题栏仍提供收起。
     collapseBtn.addEventListener("click", () => void closeSticky());
 
-    // × = 关闭并移除（0.31.11）：有正文先确认，然后经宿主永久移除；
-    // 空白草稿与清空过的便签直接走移除（没有内容可失去）。
+    // × = 关闭并移除（0.31.11）：空白正文交给宿主判定丢弃或移除。
     closeBtn.addEventListener("click", () => void removeSticky());
 
     bindConfirm();
@@ -972,13 +971,13 @@ function bindKeyboard() {
     });
 }
 
-/** 正在进行的关闭：重复的 `×` / `Esc` / 窗口关闭共用同一次。 */
+/** 正在进行的关闭：标题栏收起、`Esc` 与窗口关闭共用同一次。 */
 let closeInFlight = null;
 
 /**
  * 关闭便签窗口：保存最后一版正文并收起（0.31.9）。
  *
- * `×`、`Esc` 与窗口关闭（Alt+F4 / 任务栏）共用。窗口把最后一版正文和它手里的
+ * 标题栏收起、`Esc` 与窗口关闭（Alt+F4 / 任务栏）共用。窗口把最后一版正文和它手里的
  * revision 交给 `close_sticky_note`，后端在一次提交里校验 revision、保存并收起；
  * 本次新建且从未写过正文的空白草稿直接丢弃。编辑器持有编辑租约时窗口只读，
  * 宿主只收起不保存。成功后窗口收起（草稿被丢弃时窗口随之释放）；失败时窗口
@@ -993,6 +992,11 @@ let closeInFlight = null;
  * @returns {Promise<"success"|"conflict"|"error"|"stale">}
  */
 function closeSticky() {
+    if (removeInFlight) {
+        hideConfirm();
+        const id = stickyId;
+        return removeInFlight.then(() => id && id === stickyId ? closeSticky() : "stale");
+    }
     if (!closeInFlight) {
         closeInFlight = closeStickyOnce().finally(() => {
             closeInFlight = null;
@@ -1089,81 +1093,74 @@ let removeInFlight = null;
 /**
  * 关闭并移除这条便签（×）。
  *
- * 有正文先确认——提示当前摘要与后果；空白正文（空白草稿，或清空过的已保存
- * 便签）没有内容可失去，直接执行。宿主以确认时的便签 ID 和 revision 执行：
+ * 有正文先确认——提示当前摘要与后果；空白正文由宿主判定丢弃或移除。
+ * 宿主以确认时的便签 ID 和 revision 执行：
  * 桌面正文刚保存落库、或编辑器仍持有租约时回 `needs_reconfirm`（带最新
  * revision 与摘要），按最新状态重新确认后再来；版本已被别的入口改写按冲突
  * 报错。空白草稿由宿主直接丢弃。成功后便签不再存在：窗口退役，释放由宿主
  * 负责。
  */
 function removeSticky() {
+    if (closeInFlight || panelHideBusy) return;
     if (!removeInFlight) {
-        removeInFlight = removeStickyOnce().finally(() => {
-            removeInFlight = null;
+        const task = removeStickyOnce().finally(() => {
+            if (removeInFlight === task) removeInFlight = null;
         });
+        removeInFlight = task;
     }
     return removeInFlight;
 }
 
 async function removeStickyOnce() {
     const id = stickyId;
+    const generation = stickyGeneration;
+    const current = () => stickyId === id && stickyGeneration === generation;
     if (!id) {
         // 没有便签可移除（预热态，或上一条刚被移除）：只把窗口收起来。
         hideWindow();
         return;
     }
     hidePopups();
-    if (getContent().trim()) {
-        const summary = deriveTitle(getContent(), document.documentElement?.lang?.startsWith("zh") ? "zh" : "en");
-        if (!await confirmRemoval(summary, "removeNoteConfirm")) return;
-    }
-    // 空白正文没有内容可失去：本地的确认已免，宿主那边的重新确认也一并免了。
-    // 有正文时，上面的确认就是第一次过目，宿主若回 needs_reconfirm 再补一次。
-    let reconfirmed = !getContent().trim();
     // 移除期间锁住编辑区：这之后的输入没有机会赶在结果之前落盘。
     const surface = tiptapEditor?.view.dom ?? textareaEl;
     if (surface) surface.inert = true;
-    let removed = false;
     try {
+        const content = getContent();
+        if (content.trim()) {
+            const summary = deriveTitle(content, document.documentElement?.lang?.startsWith("zh") ? "zh" : "en");
+            if (!await confirmRemoval(summary, "removeNoteConfirm")) return;
+        }
+        if (!current() || !await flushSave()) return;
+        await mutationQueue;
+        let revision = stickyUpdatedAt;
+        let reconfirmed = false;
         for (;;) {
-            // 防抖里的正文与位置由这次移除带走：先落库，revision 在落库完成之后
-            // 读——带着落库前的旧版本去移除，会跟自己的保存撞车。
-            clearTimeout(saveTimer);
-            saveTimer = null;
-            clearTimeout(geometryTimer);
-            geometryTimer = null;
-            void saveGeometry();
-            await flushSave();
-            await mutationQueue.catch(() => {
-            });
-            if (id !== stickyId) return;
+            if (!current()) return;
             let outcome;
             try {
-                outcome = await removeStickyNote(id, stickyUpdatedAt, reconfirmed);
+                outcome = await removeStickyNote(id, revision, reconfirmed);
             } catch (e) {
-                if (id !== stickyId) return;
+                if (!current()) return;
                 const err = normalizeError(e);
                 console.error(`[sticky] 移除便签失败 [${err.code}]: ${err.message}`);
                 const text = hostErrorText(e);
                 if (text) showError(text);
                 return;
             }
-            if (id !== stickyId) return;
+            if (!current()) return;
             if (outcome?.kind === "needs_reconfirm") {
-                applyRevision(outcome.revision);
                 if (!await confirmRemoval(outcome.summary, "removeNoteReconfirm")) return;
+                revision = outcome.revision;
                 reconfirmed = true;
                 continue;
             }
             console.log("[sticky] 便签已永久移除");
-            removed = true;
             retireWindow();
             return;
         }
     } finally {
         if (surface) surface.inert = false;
-        // 没移除成（确认取消、失败、窗口已被复用）：便签还留着的话把键盘还给编辑区。
-        if (!removed && stickyId === id) focusEditor();
+        if (current()) focusEditor();
     }
 }
 
@@ -1171,17 +1168,18 @@ async function removeStickyOnce() {
 function confirmRemoval(summary, key) {
     return new Promise(resolve => {
         confirmResolve = resolve;
+        confirmEl.ariaLabel = panelText("removeNote");
         confirmText.textContent = panelText(key, {summary: summary || panelText("blankNote")});
-        confirmEl.hidden = false;
-        confirmOk.focus();
+        confirmEl.showModal();
+        confirmCancel.focus();
     });
 }
 
 let confirmResolve = null;
 
 function hideConfirm() {
-    if (confirmEl.hidden) return;
-    confirmEl.hidden = true;
+    if (!confirmEl.open) return;
+    confirmEl.close();
     const resolve = confirmResolve;
     confirmResolve = null;
     resolve?.(false);
@@ -1191,12 +1189,16 @@ function bindConfirm() {
     confirmOk.textContent = panelText("removeNoteAction");
     confirmCancel.textContent = panelText("cancel");
     confirmOk.addEventListener("click", () => {
-        confirmEl.hidden = true;
+        confirmEl.close();
         const resolve = confirmResolve;
         confirmResolve = null;
         resolve?.(true);
     });
     confirmCancel.addEventListener("click", hideConfirm);
+    confirmEl.addEventListener("cancel", event => {
+        event.preventDefault();
+        hideConfirm();
+    });
     // 点在背板上取消；点在卡片内不动。
     confirmEl.addEventListener("click", (e) => {
         if (e.target === confirmEl) hideConfirm();
@@ -1334,7 +1336,7 @@ function bindContextMenu() {
         }
     });
     void listen(EVENTS.QUICK_PANEL_NOTE_HIDE, ({payload}) => {
-        if (payload?.id === stickyId) void stashInQuickPanel(payload.id, payload.request);
+        if (payload?.id === stickyId) void stashInQuickPanel(payload.id, payload.request, payload.saveOnly);
     }, {target: getCurrentWindow()?.label});
 }
 
@@ -1347,9 +1349,9 @@ let panelHideBusy = false;
  * 面板便签栏的收起请求：保存的结果经回复命令交回，宿主据此提交。两条路最后落到
  * 宿主的同一次提交。保存不了就不提交——便签留在桌面上，内容不动。
  */
-async function stashInQuickPanel(id, request = null) {
+async function stashInQuickPanel(id, request = null, saveOnly = false) {
     const decline = () => (request === null ? null : quickPanelDesktopNote(id, {kind: "hide_reply", request, revision: null}).catch(() => {}));
-    if (panelHideBusy || id !== stickyId) {
+    if (panelHideBusy || removeInFlight || closeInFlight || id !== stickyId) {
         await decline();
         return;
     }
@@ -1361,9 +1363,11 @@ async function stashInQuickPanel(id, request = null) {
     clearTimeout(saveTimer);
     saveTimer = null;
     // 窗口此刻的位置也一并存下：之后放出回到的是这里，而不是上一次防抖落盘的地方。
-    clearTimeout(geometryTimer);
-    geometryTimer = null;
-    void saveGeometry();
+    if (!saveOnly) {
+        clearTimeout(geometryTimer);
+        geometryTimer = null;
+        void saveGeometry();
+    }
     try {
         await enqueueMutation(async gen => {
             if (gen !== stickyGeneration || id !== stickyId) return;
@@ -1374,11 +1378,12 @@ async function stashInQuickPanel(id, request = null) {
                 if (gen !== stickyGeneration || !note) throw "note_save_failed";
                 const content = getContent();
                 const pending = pendingContent;
-                revision = editorLeaseActive || note.content === content
+                const sameContent = note.content === content;
+                revision = editorLeaseActive || sameContent || (saveOnly && pending === null)
                     ? note.updatedAt
                     : await updateStickyContent(id, content, stickyUpdatedAt);
                 if (gen !== stickyGeneration) return;
-                applyRevision(revision);
+                if (!saveOnly || !editorLeaseActive && (pending !== null || sameContent)) applyRevision(revision);
                 if (!editorLeaseActive && pendingContent === pending) pendingContent = null;
                 syncWindowTitle(content);
             } catch (error) {
@@ -1388,7 +1393,7 @@ async function stashInQuickPanel(id, request = null) {
             }
             const action = request === null ? {kind: "stash", revision} : {kind: "hide_reply", request, revision};
             const result = await quickPanelDesktopNote(id, action);
-            if (gen === stickyGeneration) applyRevision(result.revision);
+            if (!saveOnly && gen === stickyGeneration) applyRevision(result.revision);
         });
     } catch (error) {
         if (generation !== stickyGeneration) return;
@@ -1404,7 +1409,7 @@ async function stashInQuickPanel(id, request = null) {
 
 /** 关掉开着的菜单、色板与移除确认；有一个开着就返回 true。确认被关掉即取消。 */
 function hidePopups() {
-    const confirmOpen = !confirmEl.hidden;
+    const confirmOpen = confirmEl.open;
     if (confirmOpen) hideConfirm();
     const open = confirmOpen || !moreMenu.hidden || !colorPalette.hidden || contextMenuEl !== null;
     moreMenu.hidden = true;
@@ -1483,7 +1488,7 @@ function makeSeparator() {
 // ── 退出前 flush（0.16.11）────────────────────────────
 
 /**
- * 后端 CloseRequested（Alt+F4 / 任务栏关闭）调用的前端入口，与 `×`、`Esc` 是同一条路径：
+ * 后端 CloseRequested（Alt+F4 / 任务栏关闭）调用的前端入口，与标题栏收起、`Esc` 是同一条路径：
  * 保留请求时的便签 ID，预热窗口复用后的旧请求直接丢弃。
  */
 window.__stickyRequestClose = function (id) {

@@ -30,6 +30,7 @@ function setup() {
     const writes = [];
     const closes = [];
     const hides = [];
+    const geometry = [];
     const errors = [];
     const editor = {};
     let nextTimer = 0;
@@ -44,13 +45,13 @@ function setup() {
         setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
         clearTimeout(id) { timers.delete(id); },
         // 0.31.11 移除确认的静态浮层：retireWindow 会经 hideConfirm 摸到它们。
-        confirmEl: {hidden: true}, confirmText: {}, confirmOk: {}, confirmCancel: {},
+        confirmEl: {open: false}, confirmText: {}, confirmOk: {}, confirmCancel: {},
         confirmResolve: null, removeInFlight: null,
         getContent: () => "Draft",
         async getStickyNote() {
             if (state.readGate) await state.readGate.promise;
             if (state.readFails) throw new Error("Temporary read failure");
-            return {content: "Old", updatedAt: 7};
+            return state.savedNote ?? {content: "Old", updatedAt: 7};
         },
         async updateStickyContent(id, content, revision) {
             writes.push({id, content, revision});
@@ -70,7 +71,7 @@ function setup() {
             if (state.closeError) throw state.closeError;
             return state.outcome;
         },
-        saveGeometry: async () => {},
+        saveGeometry: async () => geometry.push("save"),
         syncStashEntries() {},
         syncWindowTitle() {},
         hideWindow: () => hides.push("note"),
@@ -90,7 +91,7 @@ function setup() {
         section("window.__stickyRequestClose =", "/**\n * 应用退出时"),
         "stickyUpdatedAt = 7; ({scheduleSave, flushSave, stashInQuickPanel, closeSticky, hidePopups});",
     ].join("\n"), context);
-    return {api, context, state, editor, timers, writes, closes, hides, errors, answers, focused: () => focused};
+    return {api, context, state, editor, timers, writes, closes, hides, errors, answers, geometry, focused: () => focused};
 }
 
 test("a failed stash read leaves a pending draft for ordinary hide to flush", async () => {
@@ -242,6 +243,17 @@ test("a hide the panel asked for is declined without a word when this window no 
     assert.deepEqual(twice.answers.map(answer => [answer.kind, answer.request ?? null, answer.revision]),
         [["hide_reply", 2, null], ["hide_reply", 1, 8]], "the first went through with the revision it saved under");
     assert.deepEqual(twice.writes, [{id: "note", content: "Draft", revision: 7}]);
+});
+
+test("a removal handoff flushes pending text without advancing the revision on every confirmation", async () => {
+    const {api, state, writes, answers, geometry} = setup();
+    api.scheduleSave();
+    await api.stashInQuickPanel("note", 1, true);
+    state.savedNote = {content: "Draft", updatedAt: 8};
+    await api.stashInQuickPanel("note", 2, true);
+    assert.deepEqual(writes, [{id: "note", content: "Draft", revision: 7}]);
+    assert.deepEqual(geometry, [], "save-only must not change the geometry or its revision");
+    assert.deepEqual(answers.map(answer => answer.revision), [8, 8]);
 });
 
 test("Escape closes an open menu first: only when none is open is it a close", () => {

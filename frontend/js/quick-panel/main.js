@@ -83,16 +83,17 @@ const external = attachExternalDrop({
         if (current(request)) showError(error);
     },
 });
-let closeMenu = () => false;
+let panelMenu;
 let viewportFrame;
 const sidebar = createSidebar({epoch: () => epoch});
+const sidebarKeysAvailable = () => !layerOpen() && !panelMenu?.isOpen();
 // Alt is the workbench's while it may act on `Alt+1` / `Alt+2` (see `sidebar.shortcut`):
 // held, it shows which number chooses a column. A field the user is typing in, an IME
 // composition, or a dialog, popover or edit that has the panel keeps the key, and
 // nothing is marked. The marks go when the window loses focus or is hidden.
 const forgetAlt = markHeldModifiers(window, document.documentElement, {
     alt: true,
-    accept: event => !!epoch && !layerOpen() && !typing(event) && !event.isComposing && event.keyCode !== 229,
+    accept: event => !!epoch && sidebarKeysAvailable() && !typing(event) && !event.isComposing && event.keyCode !== 229,
 });
 const folders = createFolders({state, usage: () => usage, failed: () => failed, opening: () => opening});
 
@@ -188,7 +189,7 @@ async function refresh(showEpoch, restore = false, synchronized = false) {
             }
             cancelDrag();
             external.cancel();
-            closeMenu();
+            panelMenu?.close();
             view.options.hidePopover();
             close();
             closePopover();
@@ -558,7 +559,7 @@ function shortcut(event) {
 function dismiss() {
     cancelDrag();
     external.cancel();
-    closeMenu();
+    panelMenu?.close();
     view.options.hidePopover();
     close();
     closePopover();
@@ -793,7 +794,7 @@ document.addEventListener("drop", event => {
 document.addEventListener("keydown", event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
-        if (cancelDrag() || external.cancel() || closeMenu()) { event.preventDefault(); return; }
+        if (cancelDrag() || external.cancel() || panelMenu?.close()) { event.preventDefault(); return; }
         // The dialog and light-dismissed popovers close themselves; an inline
         // edit handles its own Escape before the event reaches the document.
         if (layerOpen()) return;
@@ -817,7 +818,7 @@ document.addEventListener("keydown", event => {
     }
     // The columns answer Alt+1 and Alt+2 while nothing else has the keyboard. They
     // leave the workspace alone: each is switched from its own entry.
-    if (!layerOpen() && sidebar.shortcut(event)) return;
+    if (sidebarKeysAvailable() && sidebar.shortcut(event)) return;
     // A folder's flyout is for looking through it: arrows and Ctrl+Z work inside it.
     if (folders.navigate(event)) return;
     if (folders.isOpen() && shortcut(event)) return;
@@ -843,6 +844,6 @@ await Promise.all([
     attachMenu({
         state, itemsFor: menuItems, isCurrent: current, onError: error => showError(error, "menuFailed"),
         onClose: sidebar.unlockPreview, idle: settled, allowed: () => !!epoch && !isOpen() && !busy,
-    }).then(close => { closeMenu = close; }),
+    }).then(menu => { panelMenu = menu; }),
 ]);
 await quickPanelReady();

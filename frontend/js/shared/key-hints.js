@@ -29,7 +29,7 @@ export function markHeldModifiers(target, root, {alt = false, ctrl = false, acce
         // Not this surface's to act on now: the key is left exactly as it came.
         if (down && !accept(event)) return;
         // 抑制 WebView2 Alt 菜单激活，避免吞 keyup；Ctrl 保留原生输入行为。
-        if (event.key === "Alt") event.preventDefault();
+        if (event.key === "Alt" && (down || root.dataset[field])) event.preventDefault();
         if (down) root.dataset[field] = "true";
         else delete root.dataset[field];
     };

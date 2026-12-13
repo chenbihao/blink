@@ -150,7 +150,7 @@ const labels = {
     removeNote: ["永久移除便签", "Remove note permanently"],
     removeNoteAction: ["永久移除", "Remove permanently"],
     removeNoteConfirm: ["「{summary}」将被永久移除，无法恢复。", "\"{summary}\" will be removed permanently. This cannot be undone."],
-    removeNoteReconfirm: ["便签已有更新：「{summary}」。仍要永久移除吗？无法恢复。", "The note has changed: \"{summary}\". Remove it permanently anyway? This cannot be undone."],
+    removeNoteReconfirm: ["请确认永久移除「{summary}」。移除后无法恢复便签。", "Confirm that you want to permanently remove \"{summary}\". The note cannot be restored."],
     noteSaveFailed: ["便签保存失败，仍可在桌面编辑。", "The note could not be saved. You can still edit it on the desktop."],
     noteHideFailed: ["便签未能收起，请重试。", "Could not hide the note. Try again."],
     noteShowFailed: ["便签未能放到桌面，请重试。", "Could not show the note. Try again."],

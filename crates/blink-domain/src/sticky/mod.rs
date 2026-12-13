@@ -406,7 +406,10 @@ impl StickyService {
             .await
             .map_err(|e| StickyError::Db { detail: e })?
         {
-            StickyWriteOutcome::Applied { .. } => Ok(()),
+            StickyWriteOutcome::Applied { .. } => {
+                self.blank_drafts.lock().unwrap().remove(id);
+                Ok(())
+            }
             StickyWriteOutcome::NotFound => Err(StickyError::NotFound { id: id.to_string() }),
             StickyWriteOutcome::Conflict { actual_updated_at } => Err(StickyError::Conflict {
                 id: id.to_string(),

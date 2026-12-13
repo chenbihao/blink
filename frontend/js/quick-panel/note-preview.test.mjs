@@ -151,7 +151,7 @@ test("keys over the text are the text's: they scroll and select it and never rea
     await settle();
     closeButton.focus();
     for (const [keyName, fields] of [["ArrowDown", {}], ["ArrowUp", {}], ["PageDown", {}], ["Home", {}], ["End", {}],
-        ["Control", {ctrlKey: true}], ["Shift", {shiftKey: true}], ["Alt", {altKey: true}], ["Meta", {metaKey: true}],
+        ["Control", {ctrlKey: true}], ["Shift", {shiftKey: true}], ["Meta", {metaKey: true}],
         ["c", {ctrlKey: true}], ["c", {metaKey: true}]]) {
         assert.deepEqual(key(pane, {key: keyName, ...fields}), [true, false], `${keyName}: kept from the panel, its default kept`);
     }
@@ -160,7 +160,7 @@ test("keys over the text are the text's: they scroll and select it and never rea
     key(pane, {key: "a", ctrlKey: true});
     assert.deepEqual(selected, [body, body]);
     // Any other key is nobody's here, and an input method's keys are its own.
-    for (const event of [{key: "Enter"}, {key: "c"}, {key: "a", isComposing: true}, {key: "Process", keyCode: 229}]) {
+    for (const event of [{key: "Enter"}, {key: "c"}, {key: "Alt", altKey: true}, {key: "a", isComposing: true}, {key: "Process", keyCode: 229}]) {
         assert.deepEqual(key(pane, event), [false, false], event.key);
     }
     // The wheel over the text scrolls the text.

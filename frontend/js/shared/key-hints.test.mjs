@@ -65,6 +65,7 @@ test("a key the surface does not act on now is left to whatever has the keyboard
     const refused = down("Alt", {field: true});
     assert.deepEqual([refused.prevented, root.dataset], [false, {}],
         "AltGr and the input method's own Alt combinations still work in a field");
+    assert.equal(up("Alt").prevented, false, "an unhandled keydown also leaves the release alone");
     // Once nothing has the keyboard, Alt is the surface's again.
     assert.deepEqual([down("Alt").prevented, root.dataset], [true, {altDown: "true"}]);
     // A keyup always clears: a mark is never left on by a key that went another way.

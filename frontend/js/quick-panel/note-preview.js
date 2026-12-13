@@ -140,6 +140,7 @@ export function createNotePreview({epoch, focus, reread, isDialogOpen}) {
         const token = shown;
         const back = restoreFocus && token != null;
         shown = hover = menuHeld = null;
+        hovered = overCard = selecting = false;
         ++serial;
         clearTimeout(opening);
         clearTimeout(closing);
@@ -208,7 +209,7 @@ export function createNotePreview({epoch, focus, reread, isDialogOpen}) {
         if (event.isComposing || event.keyCode === 229) return;
         const command = event.ctrlKey || event.metaKey;
         const key = event.key.toLowerCase();
-        if (["Control", "Shift", "Alt", "Meta", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End",
+        if (["Control", "Shift", "Meta", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End",
             "PageUp", "PageDown"].includes(event.key) || (command && ["a", "c"].includes(key))) {
             event.stopPropagation();
             // All of the note, and nothing but it.

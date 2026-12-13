@@ -170,9 +170,10 @@ test("the entry module asks for the marks only while the workbench may act on th
     const entry = readFileSync(new URL("./main.js", import.meta.url), "utf8");
     assert.match(entry, /import \{markHeldModifiers\} from "\.\.\/shared\/key-hints\.js";/);
     // Not while there is no session, something has the panel, a field is being typed in, or an input method is composing.
-    assert.match(entry, /markHeldModifiers\(window, document\.documentElement, \{\s*alt: true,\s*accept: event => !!epoch && !layerOpen\(\) && !typing\(event\) && !event\.isComposing && event\.keyCode !== 229,?\s*\}\);/);
+    assert.match(entry, /const sidebarKeysAvailable = \(\) => !layerOpen\(\) && !panelMenu\?\.isOpen\(\);/);
+    assert.match(entry, /markHeldModifiers\(window, document\.documentElement, \{\s*alt: true,\s*accept: event => !!epoch && sidebarKeysAvailable\(\) && !typing\(event\) && !event\.isComposing && event\.keyCode !== 229,?\s*\}\);/);
     // The same gate is on the key itself; a dialog, a popover or an edit keeps the keyboard.
-    assert.match(entry, /if \(!layerOpen\(\) && sidebar\.shortcut\(event\)\) return;/);
+    assert.match(entry, /if \(sidebarKeysAvailable\(\) && sidebar\.shortcut\(event\)\) return;/);
     const dismiss = entry.slice(entry.indexOf("function dismiss()"));
     assert.match(dismiss.slice(0, dismiss.indexOf("epoch = 0;")), /forgetAlt\(\);/,
         "hidden with Alt still marked, the marks would be there when the window is shown again");

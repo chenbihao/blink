@@ -188,16 +188,21 @@
 }
 
 /* ── 0.31.11：永久移除确认（标题栏 × 的确认浮层）── */
-.sticky-confirm {
-    position: absolute;
+.sticky-confirm[open] {
     inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 12px;
-    background: var(--sticky-shadow, rgba(0, 0, 0, 0.35));
-    z-index: 300;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: var(--space-sm);
+    border: 0;
+    background: transparent;
 }
+.sticky-confirm::backdrop { background: color-mix(in srgb, var(--bg-deep) 35%, transparent); }
 
 .sticky-confirm-card {
     display: flex;
@@ -205,6 +210,8 @@
     gap: 10px;
     width: 100%;
     max-width: 240px;
+    max-height: 100%;
+    overflow: auto;
     padding: 12px;
     background: var(--sticky-bg, var(--surface));
     border: 1px solid var(--sticky-border, var(--surface-2));

@@ -53,7 +53,8 @@ function setup() {
         setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
         clearTimeout(id) { timers.delete(id); },
         // 0.31.11 移除确认的静态浮层。
-        confirmEl: element(), confirmText: element(), confirmOk, confirmCancel,
+        confirmEl: {...element(), open: false, showModal() { this.open = true; }, close() { this.open = false; }},
+        confirmText: element(), confirmOk, confirmCancel,
         confirmResolve: null, removeInFlight: null,
         getContent: () => state.body,
         async removeStickyNote(id, revision, reconfirmed) {
@@ -85,10 +86,7 @@ function setup() {
         section("let stickyUpdatedAt = null;", "/** 几何保存防抖计时器 */"),
         section("function scheduleSave()", "// ── 颜色面板"),
         section("function deriveTitle(content, locale) {", "// ── Tiptap IR 编辑器初始化"),
-        // 关闭与移除共用一段；段尾是 showError 的注释行，showError 用沙箱的替身。
-        section("/** 正在进行的关闭", " * 显示错误反馈（便签窗口内）。"),
-        // 错误码到文案的映射，到 showError 的注释行为止。
-        section("function hostErrorCode(error) {", " * 显示错误反馈（便签窗口内）。"),
+        section("/** 正在进行的关闭", "/**\n * 显示错误反馈（便签窗口内）。"),
         section("let panelHideBusy", "function showContextMenu"),
         "stickyUpdatedAt = 7; bindConfirm(); ({scheduleSave, flushSave, closeSticky, removeSticky, hidePopups, confirmEl, confirmText, confirmOk, confirmCancel});",
     ].join("\n"), context);
@@ -106,7 +104,7 @@ test("× on a blank note asks the host once: a blank draft is discarded, and the
     state.body = "";
     state.outcome = {kind: "discarded"};
     await api.removeSticky();
-    assert.deepEqual(removals, [{id: "note", revision: 7, reconfirmed: true}],
+    assert.deepEqual(removals, [{id: "note", revision: 7, reconfirmed: false}],
         "nothing to confirm: no body to lose, and the host may discard the draft itself");
     assert.deepEqual([context.stickyId, hides], [null, ["note"]], "the window is put away");
 });
@@ -128,14 +126,14 @@ test("× on a note with a body confirms first; cancelling leaves everything as i
     const {api, context, state, removals, errors, confirmText, focused} = setup();
     const removing = api.removeSticky();
     await new Promise(resolve => setTimeout(resolve, 0));
-    assert.equal(context.confirmEl.hidden, false, "the confirm is on show");
+    assert.equal(context.confirmEl.open, true, "the confirm is on show");
     assert.equal(confirmText.textContent, "removeNoteConfirm:Draft",
         "the summary is what the note's first line says");
     assert.deepEqual(removals, [], "nothing is asked of the host before the confirm");
 
     await answer({confirmOk: context.confirmOk, confirmCancel: context.confirmCancel}, false);
     await removing;
-    assert.equal(context.confirmEl.hidden, true);
+    assert.equal(context.confirmEl.open, false);
     assert.deepEqual([removals, errors, context.stickyId], [[], [], "note"], "cancelled: the note stays");
 
     // A second × goes through: the debounced body and geometry go with it.
@@ -156,7 +154,7 @@ test("what the host says is not current is confirmed again with what it returned
     await answer({confirmOk: context.confirmOk, confirmCancel: context.confirmCancel}, true);
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.deepEqual(removals, [{id: "note", revision: 7, reconfirmed: false}], "the first exchange ran");
-    assert.equal(context.confirmEl.hidden, false, "and the host's answer asks for another look");
+    assert.equal(context.confirmEl.open, true, "and the host's answer asks for another look");
     assert.equal(confirmText.textContent, "removeNoteReconfirm:新的一行",
         "the second confirm says what the note now holds");
 
@@ -182,7 +180,7 @@ test("what the host says is not current is confirmed again with what it returned
     assert.equal(next.context.stickyId, null, "removed at last: the window stands for no note");
 });
 
-test("a removal the host refuses keeps the note and says why; a save that failed does not stop the removal", async () => {
+test("a failed save or removal keeps the note and reports the error", async () => {
     const {api, context, state, removals, errors} = setup();
     state.removeError = {code: "conflict", message: "便签已被修改，请重试", retryable: true};
     const removing = api.removeSticky();
@@ -199,16 +197,19 @@ test("a removal the host refuses keeps the note and says why; a save that failed
     assert.deepEqual(failed.errors, ["noteHideFailed"]);
     assert.equal(failed.context.stickyId, "note", "the window still stands for its note");
 
-    // The debounced save failing does not hold the removal back: the host checks
-    // the revision, and a moved one comes back as a conflict to confirm again.
     const unsaved = setup();
     unsaved.state.writeFails = true;
+    unsaved.api.scheduleSave();
     const unsaving = unsaved.api.removeSticky();
     await new Promise(resolve => setTimeout(resolve, 0));
     await answer({confirmOk: unsaved.context.confirmOk, confirmCancel: unsaved.context.confirmCancel}, true);
     await unsaving;
-    assert.deepEqual(unsaved.removals, [{id: "note", revision: 7, reconfirmed: false}]);
-    assert.equal(unsaved.context.stickyId, null);
+    assert.deepEqual(unsaved.removals, []);
+    assert.deepEqual(unsaved.errors, ["noteSaveFailed"]);
+    assert.equal(unsaved.context.stickyId, "note");
+    assert.equal(unsaved.state.body, "Draft");
+    unsaved.state.writeFails = false;
+    assert.equal(await unsaved.api.flushSave(), true, "the pending body can be saved on retry");
 });
 
 test("Escape answers the confirm before it means anything else", async () => {
@@ -216,7 +217,7 @@ test("Escape answers the confirm before it means anything else", async () => {
     const removing = api.removeSticky();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(api.hidePopups(), true, "the confirm is a popup");
-    assert.equal(context.confirmEl.hidden, true, "and it is gone");
+    assert.equal(context.confirmEl.open, false, "and it is gone");
     await removing;
     assert.deepEqual(removals, [], "Esc cancelled it, as the confirm's own cancel does");
     assert.equal(api.hidePopups(), false, "with nothing open, Esc is free for the close");
