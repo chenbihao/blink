@@ -1257,7 +1257,8 @@ pub fn build_default_registry() -> ChordRegistry {
     reg.register(Arc::new(StickyAction {
         label: bilingual("钉为便签", "Sticky"),
     }));
-    reg.register(Arc::new(QuickPanelAction(bilingual("快捷面板", "Quick Panel"))));
+    // 0.31.10：用户可见名称统一为「工作台」；条目 id、绑定与布局存储仍是 `quick_panel`。
+    reg.register(Arc::new(QuickPanelAction(bilingual("工作台", "Workbench"))));
     reg
 }
 

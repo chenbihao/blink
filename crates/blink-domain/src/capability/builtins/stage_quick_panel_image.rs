@@ -27,7 +27,7 @@ impl Capability for StageQuickPanelImage {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: "stage_quick_panel_image".into(),
-            description: "Stash a stored image (image_ref) into the Quick Panel image shelf by content, without a pin window".into(),
+            description: "Stash a stored image (image_ref) into the Workbench image shelf by content, without a pin window".into(),
             parameters: json!({
                 "type": "object",
                 "required": ["image_ref"],
@@ -75,12 +75,12 @@ impl Capability for StageQuickPanelImage {
             .stage_panel_image(png.to_vec())
             .await
             .map_err(|e| CapabilityError::Internal {
-                detail: format!("暂存到快捷面板失败: {e}"),
+                detail: format!("暂存到工作台失败: {e}"),
             })?;
 
-        tracing::info!(id, bytes, "图片已暂存到快捷面板");
+        tracing::info!(id, bytes, "图片已暂存到工作台");
         Ok(CapabilityResult::Done {
-            summary: format!("图片已暂存到快捷面板（id={id}）"),
+            summary: format!("图片已暂存到工作台（id={id}）"),
         })
     }
 }

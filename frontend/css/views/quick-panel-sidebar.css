@@ -25,13 +25,23 @@
     backdrop-filter: var(--qp-surface-blur);
 }
 
-.qp-sidebar-tabs button { flex: 1; min-width: 0; padding-inline: var(--space-2xs); color: var(--text-sub); }
+.qp-sidebar-tabs button { position: relative; flex: 1; min-width: 0; padding-inline: var(--space-2xs); color: var(--text-sub); }
 .qp-sidebar-tabs button[aria-pressed="true"] {
     color: var(--text);
     background: var(--qp-tab-active-bg);
     box-shadow: 0 1px 3px -1px var(--shadow);
 }
 .qp-sidebar-tabs .icon, .qp-add-note .icon { flex: none; width: 14px; height: 14px; }
+
+/* Which number chooses a column while Alt is held (0.31.10): in the corner of each
+   tab, as a tool's is on the screenshot toolbar (the badge itself is kbd.css's). Too
+   narrow for the column, the tabs are out of sight in the drawer: both numbers then
+   sit just under the button that opens it, in the toolbar's own room below it — not
+   over the button beside it — for as long as the drawer is closed. */
+#sidebar-toggle { position: relative; }
+#sidebar-toggle .kbd-hint { right: auto; bottom: auto; top: calc(100% - 1px); left: 3px; }
+#sidebar-toggle .kbd-hint + .kbd-hint { left: 16px; }
+.qp-window #sidebar-toggle[aria-expanded="true"] .kbd-hint { display: none; }
 
 .qp-sidebar-scroll {
     padding: 0 var(--space-2xs) var(--space-2xs) var(--space-sm);
@@ -87,27 +97,41 @@
 }
 .qp-window .qp-note-card:hover { background: color-mix(in srgb, var(--sticky-bg) 28%, var(--surface)); }
 
-.qp-image-preview {
+/* ── Previews ────────────────────────────────────────────────────────────────
+   What a card in the column shows of its image or its note: over the grid, beside
+   the list. The title bar has what can be done with it and the way out; neither
+   yields to a long title, in a narrow window too. */
+.qp-preview-pane {
     position: absolute;
     z-index: 4;
     inset-block: var(--space-xs);
     inset-inline-end: var(--qp-sidebar-width);
-    width: min(390px, calc(100% - var(--qp-sidebar-width)));
     display: grid;
-    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
     min-width: 0;
     padding: var(--space-xs);
     gap: var(--space-2xs);
     overflow: hidden;
 }
+/* An image's width is set by the page from its picture's proportion and the room the
+   panel leaves (image-preview.js); the rest is what it is until the page says. */
+.qp-image-preview {
+    width: var(--qp-preview-width, min(390px, calc(100% - var(--qp-sidebar-width))));
+    max-width: calc(100% - var(--qp-sidebar-width));
+}
+/* A line saying what went wrong with the picture comes under it. */
+.qp-image-preview[data-failed] { grid-template-rows: auto minmax(0, 1fr) auto; }
+.qp-note-preview { width: min(340px, calc(100% - var(--qp-sidebar-width))); }
 .qp-image-header {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: var(--space-2xs);
     min-width: 0;
     padding-inline: var(--space-xs);
 }
-.qp-image-header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.qp-image-header strong { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.qp-image-tools { display: flex; flex: none; gap: var(--space-2xs); }
+.qp-window .qp-image-header button { flex: none; min-width: 26px; min-height: 26px; padding: var(--space-2xs); }
 .qp-image-header .icon { width: 15px; height: 15px; }
 /* The picture itself is the shared image viewer (components/image-viewer.css):
    it draws to the room this frame leaves and keeps its own overflow. */
@@ -117,10 +141,35 @@
     border-radius: var(--radius-sm);
 }
 .qp-window .qp-image-frame:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.qp-preview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2xs); padding-block: var(--space-2xs); }
-.qp-preview-actions button { padding-block: var(--space-2xs); }
-/* A picture that did not load is said on a line of its own, above what can still be done. */
-.qp-preview-notice { flex-basis: 100%; color: var(--warning); font-size: var(--text-sm); }
+/* A picture that did not load is said on a line of its own under it, with the way to try again. */
+.qp-preview-failure {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2xs);
+    padding-inline: var(--space-xs);
+    color: var(--warning);
+    font-size: var(--text-sm);
+}
+.qp-preview-failure span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.qp-window .qp-preview-failure button { flex: none; padding-block: var(--space-2xs); }
+/* A note's text: read at leisure, scrolled when it is long, selected to copy. */
+.qp-note-body {
+    overflow: auto;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+    padding: var(--space-sm);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--sticky-bg) 22%, var(--bg));
+    font-style: normal;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+}
+.qp-window .qp-note-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Still on its way, or not to be read: said in the note's own colour. */
+.qp-note-body:not([data-state="text"]) { color: var(--text-sub); }
 
 /* A line said in the list itself with the one button that acts on it: what the
    last recognition found, or that what is on show may be out of date. */
@@ -157,8 +206,14 @@
 }
 :root[data-narrow] .qp-sidebar-tabs,
 :root[data-narrow] .qp-sidebar-scroll { margin-inline: 0; padding-inline: var(--space-2xs); }
-:root[data-narrow] .qp-image-preview {
-    width: min(390px, max(210px, calc(100% - var(--qp-sidebar-width))));
+/* A preview keeps to what is left of the drawer, and is never drawn narrower than
+   its tools fit in. */
+:root[data-narrow] .qp-preview-pane {
     inset-inline-start: 0;
     inset-inline-end: auto;
 }
+:root[data-narrow] .qp-image-preview {
+    width: var(--qp-preview-width, min(390px, max(210px, calc(100% - var(--qp-sidebar-width)))));
+    max-width: 100%;
+}
+:root[data-narrow] .qp-note-preview { width: min(340px, max(210px, calc(100% - var(--qp-sidebar-width)))); }

@@ -309,10 +309,10 @@ impl<'a> RuntimeCapabilities<'a> {
 #[async_trait::async_trait]
 pub trait SurfacePort: Send + Sync {
     fn open_settings(&self) -> Result<(), SurfaceError>;
-    /// 打开便签管理（快捷面板的便签栏）。`sticky_id` 给出时定位到那条便签。
+    /// 打开便签管理（工作台的便签栏）。`sticky_id` 给出时定位到那条便签。
     fn open_sticky_manager(&self, sticky_id: Option<&str>) -> Result<(), SurfaceError>;
     fn open_quick_panel(&self) -> Result<(), SurfaceError> {
-        Err(SurfaceError::Unavailable { detail: "Quick Panel requires the desktop host".into() })
+        Err(SurfaceError::Unavailable { detail: "Workbench requires the desktop host".into() })
     }
     fn open_chat(&self, draft: &crate::ai::attachment::OpenChatDraft) -> Result<(), SurfaceError>;
     fn open_clipboard_mode(&self) -> Result<(), SurfaceError>;
@@ -354,7 +354,7 @@ pub trait SurfacePort: Send + Sync {
     /// 不依赖贴图窗口（区别于 pin 窗口发起的暂存命令）。无面板宿主的运行时
     /// 返回 `Unavailable`。
     async fn stage_panel_image(&self, _png: Vec<u8>) -> Result<u64, SurfaceError> {
-        Err(SurfaceError::Unavailable { detail: "Quick Panel requires the desktop host".into() })
+        Err(SurfaceError::Unavailable { detail: "Workbench requires the desktop host".into() })
     }
 
     /// 隐藏主窗口（GUI starter Capability 打开新窗口前调用）。

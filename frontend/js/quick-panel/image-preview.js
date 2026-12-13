@@ -6,8 +6,11 @@ import {tr} from "./strings.js";
 const preview = byId("image-preview");
 const frame = byId("preview-image-frame");
 const title = byId("preview-image-title");
-const actions = byId("preview-image-actions");
+const tools = byId("preview-image-actions");
+const failureRow = byId("preview-image-failure");
 const closeButton = byId("preview-image-close");
+const root = document.documentElement;
+const column = byId("sidebar");
 const imageKey = ({id, version}) => `${id}:${version}`;
 export const imageTitle = image => tr("imageTitle", image);
 
@@ -17,6 +20,24 @@ const SHOW_DELAY = 180;
 const LEAVE_DELAY = 240;
 // The thumbnails kept in memory for the list and for hovering.
 const THUMBNAILS = 24;
+// The narrowest a preview is drawn — its tools have to stay on show — and the
+// most one that only follows the pointer takes, so the layout stays in view.
+const MIN_WIDTH = 210;
+const HOVER_WIDTH = 390;
+
+/**
+ * How wide the preview of an image is (0.31.10): as wide as its picture is tall,
+ * in the picture's own proportion, within the room the panel leaves beside the
+ * column. A preview opened on purpose may take all of that room, so a large
+ * picture has the space to be looked at; one that follows the pointer keeps to a
+ * modest share. `tall` is the height the frame has and `room` the width there
+ * is, both without what the preview draws around the frame.
+ */
+export function previewWidth(image, locked, {tall, room}) {
+    const proportion = image.width > 0 && image.height > 0 ? image.width / image.height : 1;
+    const limit = Math.max(MIN_WIDTH, locked ? room : Math.min(room, HOVER_WIDTH));
+    return Math.round(Math.min(limit, Math.max(MIN_WIDTH, tall * proportion)));
+}
 
 /**
  * The preview of a stashed image, over the grid beside the list.
@@ -25,6 +46,11 @@ const THUMBNAILS = 24;
  * preview on purpose (a click, or Preview in the menu) keeps it on screen and
  * reads the original. If the original cannot be read the thumbnail stays and
  * the preview offers to try again.
+ *
+ * Copying the image and the way back to the desktop are in the title bar with
+ * the close button: a long title or a narrow window gives up its own room, never
+ * theirs. What went wrong with a picture is said under it, beside the way to try
+ * again.
  *
  * What the panel does around it is the sidebar's: `act` runs an action on the
  * image, `focus` returns the keyboard to the list once the preview closes,
@@ -76,8 +102,28 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
     // A result is its preview's only while that preview is on show in the session that asked.
     const stale = token => current !== token || epoch() !== token.epoch;
 
+    /**
+     * Draw the preview to the width its picture and the room there is make it.
+     * The notice at the foot of the panel stops short of the preview, so it reads
+     * that width from the root.
+     */
+    function size(token) {
+        const content = preview.parentElement;
+        // What the preview draws around its frame: its padding and its border.
+        const around = preview.offsetWidth - frame.offsetWidth;
+        if (!content || !(frame.clientHeight > 0) || !(around > 0)) return;
+        // The room is what lies between the content's edge and the column, which
+        // begins where the margin before its list does.
+        const lead = parseFloat(globalThis.getComputedStyle?.(column)?.marginInlineStart) || 0;
+        const room = column.getBoundingClientRect().left - lead - content.getBoundingClientRect().left - around;
+        const width = previewWidth(token.image, token.locked, {tall: frame.clientHeight, room}) + around;
+        root.style.setProperty("--qp-preview-width", `${width}px`);
+    }
+
     /** Draw the picture to the room the frame has now, less what the viewer takes around it. */
     function fit(token) {
+        // The frame's room follows the preview's width, so that is settled first.
+        size(token);
         const room = [frame.clientWidth, frame.clientHeight];
         if (!token.viewer || (token.room && room[0] === token.room[0] && room[1] === token.room[1])) return;
         // The caption under the picture, and the space above it: a margin is
@@ -110,7 +156,10 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         token?.viewer?.dispose();
         if (token?.picture) release(token.picture);
         frame.replaceChildren();
-        actions.replaceChildren();
+        tools.replaceChildren();
+        failureRow.replaceChildren();
+        failureRow.hidden = true;
+        preview.removeAttribute("data-failed");
     }
 
     /** Read the picture again, in the preview's own way. */
@@ -122,37 +171,47 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         if (token.locked) void loadOriginal(token);
     }
 
-    /** What can be done with the image on show, and what to do about a picture that did not load. */
+    /** What can be done with the image on show: in the title bar, each by its icon and its name. */
     function bar(token) {
-        const held = actions.contains(document.activeElement) ? document.activeElement.dataset.act : null;
-        const controls = [];
-        const add = (name, label, run) => {
-            const control = button(label);
+        const held = tools.contains(document.activeElement) ? document.activeElement.dataset.act : null;
+        tools.replaceChildren();
+        const add = (name, icon, label, run) => {
+            const control = button(label, icon, false);
             control.dataset.act = name;
             control.addEventListener("click", run);
-            controls.push(control);
+            tools.append(control);
         };
-        if (token.failure) {
-            const note = document.createElement("span");
-            note.className = "qp-preview-notice";
-            note.setAttribute("role", "status");
-            note.textContent = tr(token.failure === "original" && token.picture ? "originalUnreadable" : "imageUnreadable");
-            controls.push(note);
-            add("retry", tr("retry"), () => retry(token));
-        }
-        add("copy", tr("copyImage"), () => void act(token.image, "copy"));
+        add("copy", "copy", tr("copyImage"), () => void act(token.image, "copy"));
         // The same state the card's menu goes by: an image already on the desktop is gone to, not put back.
         token.onDesktop = visible(token.image.id);
-        add("restore", tr(token.onDesktop ? "focusDesktopImage" : "restoreDesktopImage"),
-            () => void act(token.image, "restore"));
-        actions.replaceChildren(...controls);
-        if (held) (actions.querySelector(`[data-act="${held}"]`) ?? frame).focus({preventScroll: true});
+        add("restore", token.onDesktop ? "external-link" : "pin",
+            tr(token.onDesktop ? "focusDesktopImage" : "restoreDesktopImage"), () => void act(token.image, "restore"));
+        if (held) (tools.querySelector(`[data-act="${held}"]`) ?? frame).focus({preventScroll: true});
     }
 
-    /** A picture that did not load is said in the preview, with a way to try again. */
+    /**
+     * A picture that did not load is said under it with the way to try again.
+     * `value` is which picture it was, or none once something is on show.
+     */
     function setFailure(token, value) {
+        const held = failureRow.contains(document.activeElement);
         token.failure = value;
-        bar(token);
+        failureRow.hidden = !value;
+        preview.toggleAttribute("data-failed", !!value);
+        failureRow.replaceChildren();
+        let again = null;
+        if (value) {
+            const note = document.createElement("span");
+            note.setAttribute("role", "status");
+            note.textContent = tr(value === "original" && token.picture ? "originalUnreadable" : "imageUnreadable");
+            again = button(tr("retry"));
+            again.dataset.act = "retry";
+            again.addEventListener("click", () => retry(token));
+            failureRow.append(note, again);
+        }
+        // The keyboard stays on the way to try again while there is one; once there
+        // is not, the picture takes it.
+        if (held) (again ?? frame).focus({preventScroll: true});
         // The notice takes a line of its own: the picture is drawn to what is left.
         fit(token);
     }
@@ -168,11 +227,9 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
             if (stale(token) || token.shown === "original") return release(img);
             token.shown = "thumbnail";
             mount(token, img);
-            if (token.failure) {
-                if (token.failure === "thumbnail") token.failure = null;
-                bar(token);
-                fit(token);
-            }
+            // Once something is on show, what could not be read is said of it.
+            if (token.failure === "thumbnail") setFailure(token, null);
+            else if (token.failure) setFailure(token, token.failure);
         } catch {
             if (!stale(token) && token.shown !== "original" && !token.failure) setFailure(token, "thumbnail");
         } finally {
@@ -196,7 +253,7 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
                 if (shown) release(shown);
                 token.picture = img;
             }
-            token.failure = null;
+            setFailure(token, null);
             if (!token.viewer) mount(token, img);
             // A notice that went away gives the picture its line back; if
             // nothing moved, the view the user had stays as it is.
@@ -231,6 +288,7 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         // Without an image on show the preview is no longer the menu's object.
         delete preview.dataset.sidebarItem;
         delete preview.dataset.sidebarRevision;
+        root.style.setProperty("--qp-preview-width", "");
         if (back) focus(token.image.id);
         return token != null;
     }
@@ -241,6 +299,8 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         if (!current) return;
         title.textContent = imageTitle(current.image);
         bar(current);
+        // Said again in the language now on show.
+        if (current.failure) setFailure(current, current.failure);
     }
 
     /** A picture takes the frame: its thumbnail, and the original only for a preview opened on purpose. */
@@ -252,6 +312,9 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
         preview.dataset.sidebarRevision = image.version;
         title.textContent = imageTitle(image);
         bar(token);
+        // The room is settled before anything is asked for, so the preview does not
+        // open at one width and change it when its picture arrives.
+        fit(token);
         void showThumbnail(token);
         // Only a preview opened on purpose reads the original.
         if (locked) void loadOriginal(token);
@@ -285,6 +348,8 @@ export function createImagePreview({epoch, act, focus, visible, isDialogOpen}) {
                 // A hovered image made a point of: it stays, and the original is read for it.
                 current.locked = true;
                 closeButton.focus({preventScroll: true});
+                // Opened on purpose, it may take the room a hovered one leaves to the layout.
+                fit(current);
                 if (current.shown !== "original") void loadOriginal(current);
             }
             return;

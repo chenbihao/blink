@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {beforeEach, test} from "node:test";
+import {readFileSync} from "node:fs";
 import {installPanel, standInImages} from "./panel-test-support.mjs";
 
 // The preview of a stashed image on a recording host: what it asks for, what
@@ -7,24 +8,16 @@ import {installPanel, standInImages} from "./panel-test-support.mjs";
 // picture loads and what an object URL is are the test's to answer.
 
 const panel = installPanel();
-const add = (id, tag = "div", parent = panel.body) => {
-    const node = document.createElement(tag);
-    if (id) node.setAttribute("id", id);
-    parent.append(node);
-    panel.byId.set(id, node);
-    return node;
-};
-// The preview, laid out as the page has it, with the room a window leaves it.
-const pane = add("image-preview", "section");
-const header = add("", "header", pane);
-add("preview-image-title", "strong", header);
-const closeButton = add("preview-image-close", "button", header);
-const frame = add("preview-image-frame", "div", pane);
-const bar = add("preview-image-actions", "footer", pane);
+// The preview and the column it leaves room for, as the page has them, with the room a window leaves them.
+const pane = panel.byId.get("image-preview");
+const header = pane.firstElementChild;
+const bar = panel.byId.get("preview-image-actions");
+const closeButton = panel.byId.get("preview-image-close");
+const frame = panel.byId.get("preview-image-frame");
+const failure = panel.byId.get("preview-image-failure");
+const column = panel.byId.get("sidebar");
 frame.clientWidth = 360;
 frame.clientHeight = 300;
-// On the page the preview starts out hidden.
-pane.hidden = true;
 
 const image = {id: 7, version: 3, width: 1536, height: 4608, saved_at: 1764573600000};
 const other = {id: 8, version: 1, width: 640, height: 480, saved_at: 1764573601000};
@@ -48,7 +41,7 @@ const live = new Set();
 URL.createObjectURL = () => {const url = `blob:${++made}`; live.add(url); return url;};
 URL.revokeObjectURL = url => live.delete(url);
 
-const {createImagePreview} = await import("./image-preview.js");
+const {createImagePreview, previewWidth} = await import("./image-preview.js");
 const {setLang} = await import("../i18n/index.js");
 
 /** A preview over the host, with what it was asked to do and where it sent the keyboard. */
@@ -71,9 +64,11 @@ beforeEach(() => {
     last?.reset();
     last = null;
     document.activeElement = document.body;
-    // The room of a wide window, as the page starts out.
+    // The room of a wide window, as the page starts out; nothing of it can be measured until a test lays it out.
     frame.clientWidth = 360;
     frame.clientHeight = 300;
+    for (const element of [panel.content, pane, frame, column]) element.box.width = 0;
+    column.box.left = 0;
     asked.length = 0;
     answers.length = 0;
     live.clear();
@@ -84,10 +79,13 @@ const root = () => frame.firstElementChild;
 const viewport = () => root()?.firstElementChild;
 const picture = () => viewport()?.firstElementChild;
 const caption = () => root()?.lastElementChild.textContent;
-/** What the bar offers, in order: its buttons by what they do, and a notice as "notice". */
-const offers = () => bar.children.map(node => node.dataset.act ?? "notice");
-const words = () => bar.children.map(node => node.getAttribute("aria-label") ?? node.textContent);
+/** What the title bar offers, in order, each by what it does and by its name. */
+const offers = () => bar.children.map(node => node.dataset.act);
+const words = () => bar.children.map(node => node.getAttribute("aria-label"));
 const shown = () => [pane.dataset.sidebarItem, pane.dataset.sidebarRevision, pane.hidden];
+/** What is said of a picture that did not load, under it: the notice, then the way to try again. */
+const said = () => failure.hidden ? [] : failure.children.map(node => node.getAttribute("aria-label") ?? node.textContent);
+const drawn = () => document.documentElement.style["--qp-preview-width"];
 const zoom = (node, factor, x = 180, y = 150) => viewport().emit("wheel",
     {deltaY: -Math.log(factor) / 0.002, deltaMode: 0, clientX: x, clientY: y});
 const place = transform => transform.match(/translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([\d.]+)\)/).slice(1).map(Number);
@@ -108,7 +106,10 @@ test("a hover shows the thumbnail in the shared viewer; opening it on purpose re
     assert.equal(picture(), images.asked[0], "the thumbnail is on show in the shared viewer");
     assert.equal(viewport().style.height, "300px", "a long image is drawn to the height there is");
     assert.equal(caption(), "滚轮缩放 · 拖拽平移 · 双击复位", "a thumbnail's pixels are not the image's: no percentage until the original is");
-    assert.deepEqual([offers(), words()], [["copy", "restore"], ["复制图片", "钉回桌面"]], "a narrow bar offers copying and the way back to the desktop");
+    assert.deepEqual([offers(), words()], [["copy", "restore"], ["复制图片", "钉回桌面"]],
+        "the title bar offers copying and the way back to the desktop, each by an icon and its name");
+    assert.ok(bar.children.every(node => node.children.length === 1 && node.children[0].classList.contains("icon")),
+        "each is an icon alone: a narrow preview has no room for words");
 
     // Zoomed into the thumbnail, then opened on purpose: the original takes its place where it is.
     const viewer = root();
@@ -148,11 +149,12 @@ test("an original that cannot be read leaves the thumbnail on show and offers to
     images.answer(images.asked[0], 384, 1152);
     await settle();
     assert.equal(picture(), images.asked[0], "the thumbnail stays on show");
-    assert.deepEqual([offers(), words()], [["notice", "retry", "copy", "restore"],
-        ["无法读取原图，当前显示缩略图。", "重试", "复制图片", "钉回桌面"]]);
+    assert.deepEqual([offers(), words(), said(), pane.hasAttribute("data-failed")],
+        [["copy", "restore"], ["复制图片", "钉回桌面"], ["无法读取原图，当前显示缩略图。", "重试"], true],
+        "the tools stay in the title bar; what went wrong is said under the picture");
 
     // Trying again reads the original once more; it takes the thumbnail's place and the notice goes.
-    const retry = bar.querySelector('[data-act="retry"]');
+    const retry = failure.querySelector('[data-act="retry"]');
     retry.focus();
     retry.emit("click");
     retry.emit("click");
@@ -162,7 +164,7 @@ test("an original that cannot be read leaves the thumbnail on show and offers to
     images.answer(images.asked.at(-1), 1536, 4608);
     await settle();
     assert.equal(picture(), images.asked.at(-1));
-    assert.deepEqual(offers(), ["copy", "restore"]);
+    assert.deepEqual([offers(), said(), pane.hasAttribute("data-failed")], [["copy", "restore"], [], false]);
     assert.equal(live.size, 1);
     assert.equal(document.activeElement, frame, "focus stays in the preview when the retry button disappears");
 });
@@ -181,7 +183,7 @@ test("a late thumbnail failure cannot replace an original that already loaded", 
     images.fail(images.asked[0]);
     await settle();
     assert.equal(picture(), images.asked[1]);
-    assert.deepEqual(offers(), ["copy", "restore"]);
+    assert.deepEqual([offers(), failure.hidden], [["copy", "restore"], true]);
     assert.equal(live.size, 1);
 });
 
@@ -195,17 +197,17 @@ test("a picture that does not decode is as one that could not be read: said in t
     images.fail(images.asked[0]);
     await settle();
     assert.equal(frame.children.length, 0, "nothing is on show");
-    assert.deepEqual([offers(), words()], [["notice", "retry", "copy", "restore"],
-        ["无法读取此图。", "重试", "复制图片", "钉回桌面"]]);
+    assert.deepEqual([offers(), words(), said()],
+        [["copy", "restore"], ["复制图片", "钉回桌面"], ["无法读取此图。", "重试"]]);
     assert.equal(live.size, 0, "a picture that did not decode is let go");
     // Trying again decodes the thumbnail again; its bytes were had, so they are not read twice.
-    bar.querySelector('[data-act="retry"]').emit("click");
+    failure.querySelector('[data-act="retry"]').emit("click");
     await settle();
     assert.deepEqual([asked.length, images.asked.length], [1, 2]);
     images.answer(images.asked[1], 384, 1152);
     await settle();
     assert.equal(picture(), images.asked[1]);
-    assert.deepEqual(offers(), ["copy", "restore"]);
+    assert.deepEqual([offers(), failure.hidden], [["copy", "restore"], true]);
 });
 
 test("what was asked for a preview that has since closed, changed or left its session is dropped, and nothing of it is kept", async t => {
@@ -420,4 +422,79 @@ test("a preview opened for a dialog is not, and one asked for in a language is d
     } finally {
         setLang("zh");
     }
+});
+
+test("a preview is as wide as its picture is tall in the picture's own proportion: a hovered one keeps to a modest share of the room, one opened on purpose may take all of it", () => {
+    const wide = {width: 1600, height: 900}, tall = {width: 900, height: 1600};
+    // A wide picture wants more than a hover is given; a tall one less than the narrowest preview.
+    assert.equal(previewWidth(wide, false, {tall: 300, room: 1000}), 390);
+    assert.equal(previewWidth(wide, true, {tall: 300, room: 1000}), 533, "opened on purpose, as wide as 300px of it is in proportion");
+    assert.equal(previewWidth(wide, true, {tall: 300, room: 400}), 400, "and never wider than the room the panel leaves");
+    assert.equal(previewWidth(tall, false, {tall: 300, room: 1000}), 210);
+    assert.equal(previewWidth(tall, true, {tall: 300, room: 1000}), 210, "a tall picture is not given width it cannot fill");
+    assert.equal(previewWidth(wide, false, {tall: 300, room: 240}), 240, "a narrow window gives what it has");
+    assert.equal(previewWidth(tall, true, {tall: 300, room: 150}), 210, "but never less than the tools fit in");
+    // A picture whose size is not known is drawn as a square one.
+    assert.equal(previewWidth({width: 0, height: 0}, true, {tall: 300, room: 1000}), 300);
+});
+
+test("the preview is drawn to that width from the room the panel leaves, and the notice at the foot of the panel is told it", async t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const images = standInImages();
+    const {preview} = create();
+    const wide = {id: 9, version: 1, width: 1600, height: 900, saved_at: 0};
+    // A window whose content is 1000px wide, the column taking the last 200px, and a
+    // preview that draws 18px around its frame.
+    column.box.left = 800;
+    pane.box.width = 378;
+    frame.box.width = 360;
+    assert.ok(!drawn(), "nothing is told while no preview is on show");
+
+    // A hover keeps to its share: 390px at the most, with what the preview draws around the frame.
+    preview.enter(wide);
+    t.mock.timers.tick(180);
+    assert.equal(drawn(), "408px", "the width is settled before the picture arrives, so the preview does not open at one width and change it");
+    await settle();
+    images.answer(images.asked[0], 1600, 900);
+    await settle();
+    assert.equal(drawn(), "408px");
+
+    // Opened on purpose it may take the room. There is 1000 - 200 - 18 of it, and 300px
+    // of a 16:9 picture is 533 wide.
+    preview.open(wide, true);
+    assert.equal(drawn(), "551px", "a hovered image made a point of is given the room");
+    images.answer(images.asked.at(-1), 1600, 900);
+    await settle();
+    assert.equal(drawn(), "551px");
+
+    // The window was made narrow: the picture is drawn to the room there is now.
+    column.box.left = 300;
+    preview.refit();
+    assert.equal(drawn(), "300px", "the 282px left of the column, with what the preview draws around the frame");
+    // Narrower still than the narrowest preview: it keeps the width its tools fit in.
+    column.box.left = 200;
+    preview.refit();
+    assert.equal(drawn(), "228px");
+    // Made wide but short: the picture is as wide as it is tall in proportion.
+    column.box.left = 800;
+    frame.clientHeight = 276;
+    preview.refit();
+    assert.equal(drawn(), "509px");
+
+    closeButton.emit("click");
+    assert.equal(drawn(), "", "with nothing on show the notice at the foot is no longer held back");
+});
+
+test("the stylesheet keeps the tools of a preview on show: they never yield to the title, in a narrow window too", () => {
+    const sheet = readFileSync(new URL("../../css/views/quick-panel-sidebar.css", import.meta.url), "utf8");
+    const rule = selector => sheet.slice(sheet.indexOf(selector)).split("}")[0];
+    assert.match(rule(".qp-image-tools {"), /flex:\s*none/, "the tools keep their width");
+    assert.match(rule(".qp-window .qp-image-header button {"), /flex:\s*none/, "each of them, too");
+    assert.match(rule(".qp-image-header strong {"), /flex:\s*1;\s*min-width:\s*0;[^}]*text-overflow:\s*ellipsis/, "it is the title that gives up its room");
+    assert.match(rule(".qp-preview-pane {"), /overflow:\s*hidden/, "and nothing spills out of the preview");
+    assert.match(rule(":root[data-narrow] .qp-note-preview {"), /min\(340px,\s*max\(210px/, "too narrow for the column, a preview keeps a width its tools fit in");
+    // What went wrong with a picture is said under it, beside the way to try again — not
+    // in the title bar, and not on the picture.
+    assert.match(rule(".qp-preview-failure {"), /display:\s*flex/, "a line of its own");
+    assert.match(rule(".qp-image-preview[data-failed] {"), /grid-template-rows:\s*auto minmax\(0, 1fr\) auto/, "which takes its height from the picture, not from the title bar");
 });

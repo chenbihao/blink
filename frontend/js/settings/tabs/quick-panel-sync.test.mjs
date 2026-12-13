@@ -110,8 +110,8 @@ test("panel sync opt-in, summary-first preview, conflict cards and the match off
         await setImmediate();
         assert.deepEqual(calls.at(-1), {kind: "commit", token: "resolved"});
         // The result says what the sync left for this device to find, and offers to go and do it.
-        assert.match(host.markup, /快捷面板布局已同步到版本 2。/);
-        assert.match(host.markup, /打开面板智能匹配（3）/);
+        assert.match(host.markup, /工作台布局已同步到版本 2。/);
+        assert.match(host.markup, /打开工作台智能匹配（3）/);
         assert.match(host.markup, /上次同步到版本 r2/);
         assert.match(host.markup, /已同步 r2/);
         assert.equal(controls.has("preview"), true);

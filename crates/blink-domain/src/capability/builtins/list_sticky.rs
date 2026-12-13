@@ -37,7 +37,7 @@ impl Capability for ListSticky {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: "list_sticky".into(),
-            description: "列出所有便签（包含桌面显示和已收起的），返回每个便签的id、内容、可见性、位置(x/y)、尺寸(w/h)、颜色和置顶状态。visible 为 false 表示已收起，收在快捷面板的便签栏里，可用 set_sticky_visibility 重新放到桌面。按更新时间倒序排列。".into(),
+            description: "列出所有便签（包含桌面显示和已收起的），返回每个便签的id、内容、可见性、位置(x/y)、尺寸(w/h)、颜色和置顶状态。visible 为 false 表示已收起，收在工作台的便签栏里，可用 set_sticky_visibility 重新放到桌面。按更新时间倒序排列。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {}

@@ -18,7 +18,7 @@ impl Capability for OpenQuickPanel {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: self.id().into(),
-            description: "Open the Quick Panel window".into(),
+            description: "Open the Workbench window".into(),
             parameters: json!({ "type": "object", "properties": {} }),
             ..Default::default()
         }
@@ -54,7 +54,7 @@ impl Capability for OpenQuickPanel {
                 detail: error.to_string(),
             })?;
         Ok(CapabilityResult::Done {
-            summary: "已请求打开快捷面板".into(),
+            summary: "已请求打开工作台".into(),
         })
     }
 }

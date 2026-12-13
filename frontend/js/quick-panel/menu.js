@@ -96,8 +96,8 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
             id: `quick-panel:${current.epoch}:${++serial}`,
             epoch: current.epoch, revision: current.layout?.revision,
             generation: serial, object: id, scope, shelf, shelfRevision: object?.dataset.sidebarRevision,
-            // The stashed image a menu is about is either a card in the list or the preview.
-            shelfRoot: shelf ? object.closest("#sidebar-scroll, #image-preview") : null,
+            // A stashed image or a note a menu is about is either a card in the list or the preview showing it.
+            shelfRoot: shelf ? object.closest("#sidebar-scroll, .qp-preview-pane") : null,
             keyboard, items,
         };
         menu = token;
@@ -115,16 +115,16 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
             onClose?.();
             if (!isCurrent(token.epoch)) return;
             if (token.shelf) {
-                // The item is a card in the list, or the preview showing a stashed image.
+                // The item is a card in the list, or the preview showing a stashed image or a note.
                 const selector = `[data-sidebar-item="${CSS.escape(token.shelf)}"]`;
                 const {shelfRoot} = token;
                 const current = shelfRoot?.matches(selector) ? shelfRoot : shelfRoot?.querySelector(selector);
-                // Gone, or not the copy of the image the menu was opened on: nothing is done to it.
+                // Gone, or not the copy of what the menu was opened on: nothing is done to it.
                 if (!current || current.dataset.sidebarRevision !== token.shelfRevision) return;
                 // A card takes the keyboard back before the action runs. The
                 // preview leaves it where the menu found it, and hands it back
                 // to the card when it closes.
-                if (shelfRoot !== view.byId("image-preview")) current.focus({preventScroll: true});
+                if (!shelfRoot?.classList.contains("qp-preview-pane")) current.focus({preventScroll: true});
             } else if (token.revision !== state().layout?.revision) return;
             const item = token.items[payload.actionId];
             if (!item?.run || item.disabled) return;

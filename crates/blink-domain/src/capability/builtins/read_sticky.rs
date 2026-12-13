@@ -22,7 +22,7 @@ impl Capability for ReadSticky {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: self.id().into(),
-            description: "按 id 读取一条便签的正文、外观、几何和当前 updated_at 版本；visible 为 false 表示已收起（收在快捷面板的便签栏里）。已不存在的便签会明确报错。".into(),
+            description: "按 id 读取一条便签的正文、外观、几何和当前 updated_at 版本；visible 为 false 表示已收起（收在工作台的便签栏里）。已不存在的便签会明确报错。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

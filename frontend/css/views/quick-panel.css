@@ -198,7 +198,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 ) { color: var(--accent); background: var(--accent-bg); }
 .qp-toolbar #close:hover { color: var(--red); background: var(--danger-hover-bg); }
 
-.qp-options, .qp-image-preview, .qp-overflow, .qp-popover {
+.qp-options, .qp-preview-pane, .qp-overflow, .qp-popover {
     color: var(--text);
     background: var(--qp-flyout-bg);
     backdrop-filter: var(--qp-surface-blur);
@@ -661,16 +661,17 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-feedback #status { min-width: 0; overflow-wrap: anywhere; }
 #status-actions { display: flex; flex-wrap: wrap; }
 #status-actions:empty { display: none; }
-/* While a preview is on show, a notice stops short of it: the preview's own
-   actions stay within reach, in a narrow window too, where the two share a row. */
-.qp-window:has(#image-preview:not([hidden])) .qp-feedback {
-    --qp-preview-width: min(390px, calc(100% - 2 * var(--qp-gutter) - var(--qp-sidebar-width)));
-    max-width: calc(100% - var(--qp-sidebar-width) - var(--qp-preview-width) - 4 * var(--qp-gutter));
+/* While a preview is on show, a notice stops short of it, so long as that leaves the
+   notice room to be read: a preview opened on purpose may take most of the width. The
+   preview's own tools are in its title bar, above where a notice comes. The width is
+   the preview's, which the page sets on the root (image-preview.js, note-preview.js). */
+.qp-window:has(.qp-preview-pane:not([hidden])) .qp-feedback {
+    max-width: max(180px, calc(100% - var(--qp-sidebar-width) - var(--qp-preview-width, 390px) - 4 * var(--qp-gutter)));
 }
-:root[data-narrow] .qp-window:has(#image-preview:not([hidden])) .qp-feedback {
-    --qp-preview-width: min(390px, max(210px, calc(100% - 2 * var(--qp-gutter) - var(--qp-sidebar-width))));
-    left: calc(2 * var(--qp-gutter) + var(--qp-preview-width));
-    max-width: calc(100% - var(--qp-preview-width) - 4 * var(--qp-gutter));
+:root[data-narrow] .qp-window:has(.qp-preview-pane:not([hidden])) .qp-feedback {
+    left: min(calc(2 * var(--qp-gutter) + var(--qp-preview-width, 390px)),
+        calc(100% - 2 * var(--qp-gutter) - 180px));
+    max-width: max(180px, calc(100% - var(--qp-preview-width, 390px) - 4 * var(--qp-gutter)));
 }
 
 /* Why the layout cannot be worked on, and the way back from that. It takes a
@@ -690,7 +691,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-recovery span { flex: 1; min-width: 0; }
 .qp-recovery button { flex: none; color: var(--text); background: var(--surface); }
 .qp-content:has(> .qp-recovery:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
-.qp-content:has(> .qp-recovery:not([hidden])) > .qp-image-preview,
+.qp-content:has(> .qp-recovery:not([hidden])) > .qp-preview-pane,
 :root[data-narrow] .qp-content:has(> .qp-recovery:not([hidden])) > .qp-sidebar { grid-row: 2; }
 
 /* Center modal: only for tasks that do not depend on the grid behind them. */

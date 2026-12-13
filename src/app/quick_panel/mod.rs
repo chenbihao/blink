@@ -253,10 +253,11 @@ pub(crate) fn request(app: &AppHandle) {
     request_with(app, None);
 }
 
-/// 打开面板的便签栏（便签管理的唯一入口）。`sticky_id` 给出时定位到那条便签，
-/// 用于从桌面便签的菜单进来；托盘与主窗不带。
+/// 打开工作台的便签栏（便签管理的唯一入口）。`sticky_id` 给出时定位到那条便签，
+/// 用于从桌面便签的菜单进来；主窗不带。
 ///
-/// 便签栏不随 Chord 开关：关掉 Chord 之后收起的便签仍要找得回来。
+/// 便签栏不随 Chord 开关：关掉 Chord 之后收起的便签仍要找得回来。托盘不直达这里
+/// （0.31.10 只留「打开工作台」一项），经不带意图的 [`request`] 进来后沿用上次的右栏页签。
 pub(crate) fn open_notes(app: &AppHandle, sticky_id: Option<String>) {
     request_with(app, Some(ShowIntent::SidebarNote { id: sticky_id }));
 }
@@ -457,7 +458,7 @@ fn build(app: &AppHandle, anchor: Option<(i32, i32)>) -> tauri::Result<WebviewWi
     let (width, height) =
         position::default_size(position::Metrics::for_density(state.store.density()));
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("quick-panel.html".into()))
-        .title("Blink · Quick Panel")
+        .title("Blink · Workbench")
         .inner_size(width, height)
         .min_inner_size(280.0, 200.0)
         .decorations(false)

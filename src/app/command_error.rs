@@ -224,7 +224,7 @@ impl From<crate::app::sticky_host::StickyHostError> for CommandError {
             Host::ShowFailed => Self::new("window_error", "便签未能放到桌面，请重试", true),
             Host::StashUnavailable => Self::new(
                 "invalid_state",
-                "收纳进快捷面板当前不可用：Chord 或快捷面板已关闭",
+                "收纳进工作台当前不可用：Chord 或工作台已关闭",
                 false,
             ),
             Host::Expired => Self::new("old_session", "这次操作已经结束，请重试", true),

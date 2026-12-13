@@ -3,12 +3,12 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Quick Panel</title>
+    <title>Workbench</title>
     <link href="css/entries/quick-panel.css" rel="stylesheet">
 </head>
 <body>
 <div class="qp-window">
-    <header class="qp-toolbar" data-tauri-drag-region aria-label="Quick Panel">
+    <header class="qp-toolbar" data-tauri-drag-region aria-label="Workbench">
         <div class="qp-title" data-tauri-drag-region id="title">
             <span id="title-text"></span>
         </div>
@@ -51,13 +51,24 @@
             </div>
             <div class="qp-sidebar-scroll" id="sidebar-scroll"></div>
         </aside>
-        <section class="qp-image-preview" id="image-preview" hidden>
+        <!-- What a card in the column shows of its image or note: over the grid, beside the
+             list. An image's tools sit with its close button, so a long title or a narrow
+             window never pushes them out; what went wrong with a picture is said under it. -->
+        <section class="qp-image-preview qp-preview-pane" id="image-preview" hidden>
             <header class="qp-image-header">
                 <strong id="preview-image-title"></strong>
+                <div class="qp-image-tools" id="preview-image-actions"></div>
                 <button type="button" id="preview-image-close"></button>
             </header>
             <div class="qp-image-frame" id="preview-image-frame" tabindex="0"></div>
-            <footer class="qp-preview-actions" id="preview-image-actions"></footer>
+            <div class="qp-preview-failure" id="preview-image-failure" hidden></div>
+        </section>
+        <section class="qp-note-preview qp-preview-pane" id="note-preview" hidden>
+            <header class="qp-image-header">
+                <strong id="preview-note-title"></strong>
+                <button type="button" id="preview-note-close"></button>
+            </header>
+            <div class="qp-note-body" id="preview-note-body" tabindex="0"></div>
         </section>
     </div>
     <div class="qp-feedback" id="feedback" hidden>

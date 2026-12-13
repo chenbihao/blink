@@ -752,12 +752,12 @@ function unifiedMenu() {
         });
     }
 
-    // 快捷面板与便签管理（0.31.9 起是快捷面板的便签栏）在打开设置上方
+    // 工作台与它的便签栏直达（0.31.9 起便签管理就是工作台的便签栏）在打开设置上方
     items.push({separator: true});
     items.push({label: t("menu.quickPanel"), run: () => {
         showQuickPanel().catch(error => showActionError("quick_panel", error));
     }});
-    items.push({label: t("menu.stickyManager"),
+    items.push({label: t("menu.openNotes"),
         run: () => openStickyManager().catch(error => showActionError("sticky_manager", error))});
     items.push({separator: true});
     items.push({label: t("menu.openSettings"), run: () => runBuiltinAction("open_settings")});

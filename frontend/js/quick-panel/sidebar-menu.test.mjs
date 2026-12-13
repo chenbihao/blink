@@ -7,27 +7,14 @@ import {installPanel} from "./panel-test-support.mjs";
 // builds it, the menu that shows it, and the shared adapter that runs a content
 // action. The host behind them is a recording stand-in.
 const panel = installPanel();
-const add = (id, tag = "div", parent = panel.body) => {
-    const node = document.createElement(tag);
-    node.setAttribute("id", id);
-    parent.append(node);
-    panel.byId.set(id, node);
-    return node;
-};
-// The right column of the panel, laid out as the page has it.
-const aside = add("sidebar", "aside");
-const tabs = add("sidebar-tabs", "div", aside);
-const imagesTab = add("sidebar-images", "button", tabs);
-add("sidebar-notes", "button", tabs);
-const list = add("sidebar-scroll", "div", aside);
-const toggle = add("sidebar-toggle", "button");
-const previewPane = add("image-preview", "section");
-previewPane.hidden = true;
-const header = add("", "header", previewPane);
-add("preview-image-title", "strong", header);
-const closeButton = add("preview-image-close", "button", header);
-const frame = add("preview-image-frame", "div", previewPane);
-add("preview-image-actions", "footer", previewPane);
+// The right column of the panel, and the preview of an image in it, as the page has them.
+const aside = panel.byId.get("sidebar");
+const imagesTab = panel.byId.get("sidebar-images");
+const list = panel.byId.get("sidebar-scroll");
+const toggle = panel.byId.get("sidebar-toggle");
+const previewPane = panel.byId.get("image-preview");
+const closeButton = panel.byId.get("preview-image-close");
+const frame = panel.byId.get("preview-image-frame");
 
 const image = {id: 7, version: 3, width: 640, height: 480, saved_at: 1764573600000};
 const copy = (id, version = 1) => ({...image, id, version});
@@ -78,7 +65,7 @@ const view = await import("./view.js");
 const sidebar = createSidebar({epoch: () => epoch});
 // The entry module routes a right-click to the sidebar by the item it landed on.
 const route = (id, event) => sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem,
-    {preview: !!event.target.closest("#image-preview")});
+    {preview: !!event.target.closest(".qp-preview-pane")});
 await attachMenu({state: () => ({epoch, layout: {revision: 1}}), itemsFor: route,
     isCurrent: value => value === epoch, allowed: () => epoch !== 0, onClose: sidebar.unlockPreview});
 await sidebar.start(epoch);

@@ -56,12 +56,12 @@ tokio::task_local! {
     pub(crate) static CALLER_WINDOW: String;
 }
 
-/// 由调用窗口派生 surface；主窗、快捷面板、贴图窗口之外一律拒绝。
+/// 由调用窗口派生 surface；主窗、工作台（quick_panel）、贴图窗口之外一律拒绝。
 fn calling_surface(window: &WebviewWindow) -> Result<ContentSurface, CommandError> {
     ContentSurface::from_window_label(window.label()).ok_or_else(|| {
         CommandError::new(
             "wrong_window",
-            "内容动作只能从主窗口、快捷面板或贴图窗口发起",
+            "内容动作只能从主窗口、工作台或贴图窗口发起",
             false,
         )
     })

@@ -93,7 +93,7 @@ Press `Alt+C` in the main window, or type `剪贴板` / `clip` / `jtb`. Find tex
 | Paste out | `Enter` / double-click / `Alt+number` | Text is pasted into the previous input; images and files are copied for manual pasting |
 | Edit / create note | `Alt+E` / `Alt+S` | Send text to the editor or a sticky note |
 | Pin an entry | Right-click → pin for 1 / 3 / 7 days | Keep frequently used content at the top, or unpin it |
-| Image actions | Right-click an image | Edit image, recognize text, translate image, pin to desktop, stash in Quick Panel, ask AI, save to clipboard, save as |
+| Image actions | Right-click an image | Edit image, recognize text, translate image, pin to desktop, stash in Workbench, ask AI, save to clipboard, save as |
 | Text actions | Right-click text | Copy, edit, pin as a sticky note, ask AI, translate; open links or paths directly |
 | File actions | Right-click a file | Open, reveal in Explorer, copy path, copy file; static image files offer image actions directly, text files support Ask AI, and WAV audio can be transcribed to text or sent to AI chat (set Voice input to local mode with a model selected) |
 | Delete | `Alt+D` / `Delete` with empty input | Delete the selection or current entry; deleting file history keeps the original files |
@@ -188,9 +188,9 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 | Zoom | Wheel (`Ctrl+wheel` for bigger steps) | Resize the pin; a brief overlay shows the zoom level |
 | Shrink to mini | **Double-click** | Shrinks to a small window with a 160px max side; double-click again to restore (wheel or "reset zoom" also restores) |
 | Context menu | Right-click | Three parts: copy selected text (when text is selected), image actions, reset zoom / close; mini state keeps only reset zoom and close |
-| Image actions | Middle of the menu | Edit image / recognize text / translate image / stash in Quick Panel / ask AI / save to clipboard / save as…, the same as a clipboard image except "Pin to desktop"; "Save as…" only saves the file and leaves the clipboard alone |
+| Image actions | Middle of the menu | Edit image / recognize text / translate image / stash in Workbench / ask AI / save to clipboard / save as…, the same as a clipboard image except "Pin to desktop"; "Save as…" only saves the file and leaves the clipboard alone |
 | Recognize text | Right-click "Recognize text" | A selectable text layer appears on the image; double-click selects the whole line |
-| Translate & replace | Right-click "Translate image" | The translation renders in place with a selection layer attached; the menu becomes "Restore original" (restorable within this session only). Requires the Translate plugin; on a clipboard or Quick Panel image, "Translate image" opens a new pin and translates it |
+| Translate & replace | Right-click "Translate image" | The translation renders in place with a selection layer attached; the menu becomes "Restore original" (restorable within this session only). Requires the Translate plugin; on a clipboard or Workbench image, "Translate image" opens a new pin and translates it |
 
 ### Silky tricks
 
@@ -207,12 +207,13 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 
 | Operation | Trigger | Notes |
 |---|---|---|
-| New | `Alt+S` (input box text goes into the note; empty input = blank note) / main-window right-click "Create note from search text" / clipboard entry right-click "Pin as note" | You can also choose "New note" in Quick Panel's Notes column |
+| New | `Alt+S` (input box text goes into the note; empty input = blank note) / main-window right-click "Create note from search text" / clipboard entry right-click "Pin as note" | You can also choose "New note" in Workbench's Notes column |
 | Edit | Click the body and type | Live Markdown rendering (`#`, `**`, task lists, etc.), autosave, window title follows the first line |
 | Pin / color | Title-bar pin / palette button | 7 note colors |
-| Close semantics | `Esc` or `✕` | Saved first, then put away; the note stays in Quick Panel's Notes column and can be brought back any time. A blank note created this run that never had text is discarded |
-| Find & manage | Quick Panel's Notes column; "Sticky Manager" in a note's right-click or "More" menu, in the tray, and in the main window's right-click menu goes straight there | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor |
-| Stash in Quick Panel | Note right-click / "More" menu | Needs both the Chord switch and the Quick Panel entry on; the same thing as closing, and the note can still be found in the Notes column after Chord is turned off |
+| Close semantics | `Esc` or `✕` | Saved first, then put away; the note stays in Workbench's Notes column and can be brought back any time. A blank note created this run that never had text is discarded |
+| Find & manage | Workbench's Notes column; "Sticky Manager" in a note's right-click or "More" menu and "Open Notes column" in the main window's right-click menu go straight there; from the tray's "Open Workbench", press `Alt+2` | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor |
+| Read the whole note | Hover a note card; right-click "Preview" | A card has only a summary; rest on it a moment to read the full text in the preview, which scrolls and can be selected to copy; `Esc` closes the preview |
+| Stash in Workbench | Note right-click / "More" menu | Needs both the Chord switch and the Workbench entry on; the same thing as closing, and the note can still be found in the Notes column after Chord is turned off |
 | Font zoom | **`Ctrl+wheel`** | 0.7~2.0× zoom; `Ctrl+middle-click` restores the default |
 
 ### Content editor
@@ -357,8 +358,8 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 8. **`/prompt` inserts reusable instructions; `@` finds recently copied attachments**. Review before sending.
 9. **Press `Alt+Q` again in the main window's AI mode** to save the temporary conversation in a separate window.
 10. **Give Chord actions global hotkeys** to take screenshots or open chat while the main window is hidden.
-11. **Where an image edit goes depends on where it came from**: confirming replaces a pin in place (same position and zoom), updates the same Quick Panel entry, or copies to the clipboard for everything else. If the original changed while you were editing, you get a conflict notice and your edit stays open — copy it to the clipboard or save it as a file.
-12. **Closing a note doesn't delete it**: `✕` or `Esc` only puts it away. The Notes column of Quick Panel lists every note; click one to put it back where it was. "Sticky Manager" in the tray goes straight there.
+11. **Where an image edit goes depends on where it came from**: confirming replaces a pin in place (same position and zoom), updates the same Workbench entry, or copies to the clipboard for everything else. If the original changed while you were editing, you get a conflict notice and your edit stays open — copy it to the clipboard or save it as a file.
+12. **Closing a note doesn't delete it**: `✕` or `Esc` only puts it away. The Notes column of Workbench lists every note; click one to put it back where it was. "Open Workbench" in the tray gets you there — press `Alt+2` for the notes.
 
 ---
 
@@ -399,6 +400,16 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 | `Tab` / `Shift+Tab` | Cycle the type filter |
 | `Alt+E` / `Alt+S` | Edit / create a note from text-only selections (merge multiple entries) |
 | `Alt+D` / `Delete` | Delete the selection, or the current entry if none; Delete requires empty input |
+
+### Inside the Workbench
+
+| Keys | Action |
+|---|---|
+| `Alt+1` / `Alt+2` | Switch the right column to Images / Notes; in a narrow window it also opens the column's drawer |
+| Hold `Alt` | Show `1` and `2` badges on the column's tabs |
+| `Tab` / `Shift+Tab` | Switch workspace (with two or more workspaces; focus on the grid or the workspace tabs, or together with `Ctrl`) |
+| `Ctrl+Z` | Undo the last layout change |
+| `Esc` | Close the preview → close the column's drawer → hide the Workbench |
 
 ### Inside screenshot annotation
 

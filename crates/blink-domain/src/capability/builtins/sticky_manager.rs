@@ -37,7 +37,7 @@ impl Capability for StickyManager {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: self.id().into(),
-            description: "打开快捷面板的便签栏，其中列出全部便签，可收起、放到桌面或在编辑器中打开。可选传入便签 id，定位到那条便签。".into(),
+            description: "打开工作台的便签栏，其中列出全部便签，可收起、放到桌面或在编辑器中打开。可选传入便签 id，定位到那条便签。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

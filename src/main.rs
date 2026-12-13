@@ -863,7 +863,7 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     // 后台静默检查：≥2min 首查、24h 节流、失败仅 warn（不进启动热路径）
     app::update_reminder::spawn_background_task(app.handle().clone());
 
-    // 托盘菜单：显示主窗口 + 设置 + 便签管理 + 关于 + 检查更新 + 退出
+    // 托盘菜单：显示主窗口 + 工作台 + AI 对话窗口 + 设置 + 检查更新 + 退出
     //（按当前语言构建，运行时切语言/更新提示变化会重建）
     let menu = app::tray::build_menu(
         app,
@@ -877,6 +877,8 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
         .on_menu_event(|app, event| match event.id().as_ref() {
             // 0.17.2：托盘菜单第一项"显示主窗口"，走 invoke 全流程拉起搜索框
             "show_main" => app::window_orchestrator::invoke(app),
+            // 工作台在托盘只有这一项（0.31.10）：直接经 Registry 打开，不看 Chord 开关。
+            // 便签栏不单列——打开后停在上次使用的右栏页签，可在工作台内切到「便签」。
             "quick_panel" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -888,22 +890,6 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
                 });
             }
             "settings" => open_settings(app),
-            // 便签管理就是快捷面板的便签栏（0.31.9）：经 Registry 调 `sticky_manager` 能力，
-            // 与主窗、桌面便签的入口同一个，不带便签 id。
-            "sticky_manager" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = app::quick_panel::invoke_capability(
-                        &app,
-                        "sticky_manager",
-                        serde_json::json!({}),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "sticky manager tray activation failed");
-                    }
-                });
-            }
             // 0.18.4：托盘新增"AI 对话窗口"项，复用 chord Alt+Q 的 show_chat_window 链路
             "chat_window" => {
                 let _ = crate::infra::platform::window::show_chat_window(app, None);

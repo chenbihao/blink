@@ -55,3 +55,22 @@
     margin-inline-start: var(--space-sm);
     vertical-align: middle;
 }
+
+/* 角标（0.31.10）：贴在按钮右下角的小号键帽，沿用截图工具栏的提示样式，不占布局、
+   不收指针。平时不可见，根元素带 `data-alt-down`（按住 Alt，见 shared/key-hints.js）
+   时出现。只切换 visibility、不做透明度过渡：透明窗口在分数缩放下不该多出合成层
+   （spec-frontend §3.4）。所在按钮需自行 position: relative。 */
+.kbd.kbd-hint {
+    position: absolute;
+    right: 2px;
+    bottom: 1px;
+    min-width: 0;
+    padding: 0 3px;
+    font-size: 9px;
+    font-weight: 600;
+    line-height: 1.3;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+:root[data-alt-down] .kbd-hint { visibility: visible; }

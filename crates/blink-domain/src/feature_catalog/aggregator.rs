@@ -554,8 +554,8 @@ const CAPABILITY_TITLES: &[(&str, &str, &str)] = &[
     ),
     (
         "stage_quick_panel_image",
-        "暂存到快捷面板",
-        "Stage to Quick Panel",
+        "暂存到工作台",
+        "Stage to Workbench",
     ),
     ("transcribe_audio", "音频转文字", "Transcribe Audio"),
     ("update_setting", "更新设置", "Update Setting"),

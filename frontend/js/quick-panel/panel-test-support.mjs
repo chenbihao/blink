@@ -216,9 +216,11 @@ function page() {
     const byId = new Map();
     const element = (id, tag = "div", parent = body) => {
         const node = new Element(tag);
-        node.setAttribute("id", id);
+        if (id) {
+            node.setAttribute("id", id);
+            byId.set(id, node);
+        }
         parent.append(node);
-        byId.set(id, node);
         return node;
     };
     for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "add", "group", "lock",
@@ -251,7 +253,33 @@ function page() {
     element("dialog-message", "p", form);
     element("dialog-actions", "div", form);
     element("inline-input", "input");
-    return {root, body, byId, popover};
+    // The right column and the previews of what is in it, under the panel's content as
+    // the page has them (quick-panel.html). An image has what can be done with it in
+    // its title bar and what went wrong with it under the picture; a note has its text.
+    // Both start out hidden.
+    const content = new Element("main");
+    content.classList.add("qp-content");
+    body.append(content);
+    const column = element("sidebar", "aside", content);
+    const columnTabs = element("sidebar-tabs", "div", column);
+    element("sidebar-images", "button", columnTabs);
+    element("sidebar-notes", "button", columnTabs);
+    element("sidebar-scroll", "div", column);
+    element("sidebar-toggle", "button");
+    const parts = {image: ["actions", "close", "frame", "failure"], note: ["close", "body"]};
+    for (const [kind, names] of Object.entries(parts)) {
+        const pane = element(`${kind}-preview`, "section", content);
+        pane.classList.add("qp-preview-pane");
+        pane.hidden = true;
+        const header = element("", "header", pane);
+        element(`preview-${kind}-title`, "strong", header);
+        for (const name of names) {
+            const part = element(`preview-${kind}-${name}`, name === "close" ? "button" : "div",
+                name === "title" || ["actions", "close"].includes(name) ? header : pane);
+            if (name === "failure") part.hidden = true;
+        }
+    }
+    return {root, body, byId, popover, content};
 }
 
 /**
@@ -259,7 +287,7 @@ function page() {
  * before importing them: they look their elements up as they load.
  */
 export function installPanel() {
-    const {root, body, byId} = page();
+    const {root, body, byId, content} = page();
     const document = {
         body,
         documentElement: root,
@@ -302,7 +330,7 @@ export function installPanel() {
     workspace.box = viewport;
     Object.assign(workspace, {clientWidth: viewport.width, clientHeight: viewport.height, scrollLeft: 0, scrollTop: 0});
     grid.box = viewport;
-    return {body, byId, grid, workspace, popover: byId.get("popover")};
+    return {body, byId, grid, workspace, popover: byId.get("popover"), content};
 }
 
 /**

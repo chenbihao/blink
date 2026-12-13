@@ -2,45 +2,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {installPanel} from "./panel-test-support.mjs";
 
-// The notes column of the Quick Panel (0.31.9): every note is on it, on the
-// desktop or put away, and Sticky Manager from the tray, the main window or a
-// desktop note arrives here. The host behind it is a recording stand-in.
+// The notes column of the Workbench (0.31.9): every note is on it, on the desktop
+// or put away, and Sticky Manager from the tray, the main window or a desktop
+// note arrives here. The host behind it is a recording stand-in. 0.31.10: a
+// note's whole text is previewed from its card.
 const panel = installPanel();
-const add = (id, tag = "div", parent = panel.body) => {
-    const node = document.createElement(tag);
-    node.setAttribute("id", id);
-    parent.append(node);
-    panel.byId.set(id, node);
-    return node;
-};
-// The right column of the panel, laid out as the page has it.
-const aside = add("sidebar", "aside");
-const tabs = add("sidebar-tabs", "div", aside);
-const imagesTab = add("sidebar-images", "button", tabs);
-const notesTab = add("sidebar-notes", "button", tabs);
-const list = add("sidebar-scroll", "div", aside);
-const toggle = add("sidebar-toggle", "button");
-const previewPane = add("image-preview", "section");
-previewPane.hidden = true;
-const header = add("", "header", previewPane);
-add("preview-image-title", "strong", header);
-add("preview-image-close", "button", header);
-add("preview-image-frame", "div", previewPane);
-add("preview-image-actions", "footer", previewPane);
+// The right column of the panel, and the preview of a note's text, as the page has them.
+const aside = panel.byId.get("sidebar");
+const imagesTab = panel.byId.get("sidebar-images");
+const notesTab = panel.byId.get("sidebar-notes");
+const list = panel.byId.get("sidebar-scroll");
+const toggle = panel.byId.get("sidebar-toggle");
+const notePane = panel.byId.get("note-preview");
+const noteTitle = panel.byId.get("preview-note-title");
+const noteBody = panel.byId.get("preview-note-body");
+const noteClose = panel.byId.get("preview-note-close");
 
-const note = (id, fields) => ({id, title: "", summary: "", color: "theme", visible: false, ...fields});
+const note = (id, fields) => ({id, title: "", summary: "", color: "theme", visible: false, revision: 1, ...fields});
 // One on the desktop with a body, one put away, one put away that never got text.
 const notes = [
     note("a", {title: "买菜", summary: "鸡蛋 牛奶 韭菜", color: "yellow", visible: true}),
     note("b", {title: "周会", summary: "看板过一遍", color: "blue"}),
     note("c"),
 ];
+// What each note holds, as `get_sticky_note` would answer for it.
+const bodies = {
+    a: {id: "a", content: "买菜\n鸡蛋\n牛奶\n韭菜\n酱油\n虾仁\n韭菜洗净", visible: true, updated_at: 1},
+    b: {id: "b", content: "周会\n看板过一遍", visible: false, updated_at: 1},
+    c: {id: "c", content: "", visible: false, updated_at: 1},
+};
 const calls = [];
 const listeners = new Map();
 let epoch = 1;
 // What the host answers, until a test changes it.
 const host = {tab: "images", notes, answer: null, editError: null, createError: null,
-    created: note("new", {visible: true})};
+    created: note("new", {visible: true}), bodies, readError: null};
 globalThis.__TAURI__ = {
     core: {async invoke(command, args) {
         calls.push({command, args});
@@ -49,7 +45,15 @@ globalThis.__TAURI__ = {
                 return host.answer ?? {tab: host.tab, images: [], visible_images: [], notes: host.notes, revision: 1, blocked: false};
             case "quick_panel_sidebar_edit":
                 if (host.editError) throw host.editError;
+                // When a test has the desktop do as asked, the list says where the note is now.
+                if (host.mirrorEdits && ["show_note", "hide_note"].includes(args.edit.kind)) {
+                    host.notes = host.notes.map(note => note.id !== args.edit.id ? note
+                        : {...note, visible: args.edit.kind === "show_note"});
+                }
                 return null;
+            case "get_sticky_note":
+                if (host.readError) throw host.readError;
+                return host.bodies[args.id] ?? null;
             case "create_sticky_note":
                 if (host.createError) throw host.createError;
                 return host.created;
@@ -73,7 +77,7 @@ const view = await import("./view.js");
 const sidebar = createSidebar({epoch: () => epoch});
 // The entry module routes a right-click to the sidebar by the item it landed on.
 const route = (id, event) => sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem,
-    {preview: !!event.target.closest("#image-preview")});
+    {preview: !!event.target.closest(".qp-preview-pane")});
 await attachMenu({state: () => ({epoch, layout: {revision: 1}}), itemsFor: route,
     isCurrent: value => value === epoch, allowed: () => epoch !== 0, onClose: sidebar.unlockPreview});
 
@@ -172,15 +176,15 @@ test("choosing a note asks the host for it: put away, it is shown where it was; 
     assert.deepEqual(edits(), [{kind: "show_note", id: "c"}]);
 });
 
-test("the menu offers, by where the note is, the way into the list or back out of it, then the editor", async () => {
+test("the menu offers a look first, then by where the note is the way into the list or back out of it, then the editor", async () => {
     await toNotes();
     const onDesktop = await rightClick(card("a"));
-    assert.deepEqual(labels(onDesktop.rows), ["收起", "在编辑器中打开"]);
+    assert.deepEqual(labels(onDesktop.rows), ["预览", "收起", "在编辑器中打开"]);
     await choose(onDesktop, "收起");
     assert.deepEqual(edits(), [{kind: "hide_note", id: "a"}]);
 
     const putAway = await rightClick(card("b"));
-    assert.deepEqual(labels(putAway.rows), ["放到桌面", "在编辑器中打开"]);
+    assert.deepEqual(labels(putAway.rows), ["预览", "放到桌面", "在编辑器中打开"]);
     await choose(putAway, "放到桌面");
     assert.deepEqual(edits(), [{kind: "show_note", id: "b"}]);
 
@@ -190,8 +194,8 @@ test("the menu offers, by where the note is, the way into the list or back out o
 
     setLang("en");
     try {
-        assert.deepEqual(labels((await rightClick(card("a"))).rows), ["Hide", "Open in editor"]);
-        assert.deepEqual(labels((await rightClick(card("b"))).rows), ["Show on desktop", "Open in editor"]);
+        assert.deepEqual(labels((await rightClick(card("a"))).rows), ["Preview", "Hide", "Open in editor"]);
+        assert.deepEqual(labels((await rightClick(card("b"))).rows), ["Preview", "Show on desktop", "Open in editor"]);
     } finally {
         setLang("zh");
         await toNotes();
@@ -292,4 +296,206 @@ test("what the host refuses is said in so many words; a request from a session t
     assert.deepEqual([notice(), edits("show_note").length], [{text: "", error: false}, 1],
         "the request was made; the panel that asked is gone, so nobody is left to tell");
     host.editError = null;
+});
+
+// ── The preview of a note's text (0.31.10) ─────────────────────────────────
+
+/** A few macrotasks for what does not wait on a timer. */
+const soon = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
+const preview = () => [notePane.hidden, noteTitle.textContent, noteBody.dataset.state, noteBody.textContent];
+
+test("hovering a note reads its whole text into the preview after a moment; nothing is asked of where the note is", async t => {
+    await toNotes();
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    // The dwell is the clipboard's full-text preview's: a line is not read for a pointer passing through.
+    card("a").emit("pointerenter");
+    t.mock.timers.tick(349);
+    assert.deepEqual([notePane.hidden, asked("get_sticky_note")], [true, []]);
+    t.mock.timers.tick(1);
+    await soon();
+    assert.deepEqual([asked("get_sticky_note"), preview()],
+        [[{id: "a"}], [false, "买菜", "text", bodies.a.content]], "the whole text, not the summary");
+    // The preview is the note its card is, as the context menu reads them.
+    assert.deepEqual([notePane.dataset.sidebarItem, notePane.dataset.sidebarRevision === card("a").dataset.sidebarRevision],
+        ["note:a", true]);
+    // Looking is all it does: the list still has the summary, and the note stays where it is.
+    assert.deepEqual([cardText("a", "small"), edits()], ["仍在桌面 · 鸡蛋 牛奶 韭菜", []]);
+    // The pointer goes: the preview follows after a buffer, and keeps nothing of the text.
+    card("a").emit("pointerleave");
+    t.mock.timers.tick(239);
+    assert.equal(notePane.hidden, false);
+    t.mock.timers.tick(1);
+    assert.deepEqual([notePane.hidden, noteBody.textContent, notePane.dataset.sidebarItem], [true, "", undefined]);
+    // A note that never got text says so.
+    card("c").emit("pointerenter");
+    t.mock.timers.tick(350);
+    await soon();
+    assert.deepEqual(preview(), [false, "空白便签", "blank", "空白便签"]);
+    card("c").emit("pointerleave");
+    t.mock.timers.tick(240);
+    t.mock.timers.reset();
+});
+
+test("Preview in the menu keeps the text on show; Escape hands the keyboard back to the card", async () => {
+    await toNotes();
+    card("b").focus();
+    await choose(await rightClick(card("b")), "预览");
+    await settle();
+    assert.deepEqual([...preview(), focused()], [false, "周会", "text", bodies.b.content, "preview-note-close"],
+        "the keyboard is in the preview, on its way out");
+    // The pointer going does not close it, and the note is left where it is.
+    card("b").emit("pointerleave");
+    await settle();
+    assert.deepEqual([notePane.hidden, edits()], [false, []]);
+    assert.equal(sidebar.escape(), true, "the panel's own Escape closes the preview first");
+    assert.deepEqual([notePane.hidden, noteBody.textContent, focused(), notePane.dataset.sidebarItem], [true, "", "note:b", undefined]);
+    assert.equal(sidebar.escape(), false, "with nothing on show the Escape is somebody else's");
+
+    // Its close button does the same.
+    await choose(await rightClick(card("b")), "预览");
+    await settle();
+    noteClose.emit("click");
+    assert.deepEqual([notePane.hidden, focused()], [true, "note:b"]);
+});
+
+test("a right-click in the preview is its note's menu, without offering the preview it is in", async () => {
+    await toNotes();
+    card("b").focus();
+    await choose(await rightClick(card("b")), "预览");
+    await settle();
+    const inside = await rightClick(notePane);
+    assert.deepEqual(labels(inside.rows), ["放到桌面", "在编辑器中打开"]);
+    // Chosen there, it is the note's card the request is for. The preview stays: the
+    // note only moved, its text is the same.
+    host.mirrorEdits = true;
+    try {
+        await choose(inside, "放到桌面");
+        assert.deepEqual([edits(), notePane.hidden], [[{kind: "show_note", id: "b"}], false]);
+        await settle();
+        assert.deepEqual([preview(), cardText("b", "small"), notePane.dataset.sidebarRevision === card("b").dataset.sidebarRevision],
+            [[false, "周会", "text", bodies.b.content], "仍在桌面 · 看板过一遍", true], "and keeps being the note its card is");
+    } finally {
+        host.mirrorEdits = false;
+        host.notes = notes;
+        await toNotes();
+    }
+});
+
+test("the keyboard reaches Preview: the menu a card's context key opens has it", async () => {
+    await toNotes();
+    card("a").focus();
+    calls.length = 0;
+    document.fire("keydown", {target: card("a"), key: "F10", shiftKey: true});
+    await settle();
+    const menu = shown().at(-1);
+    assert.deepEqual([labels(menu.rows), menu.anchor], [["预览", "收起", "在编辑器中打开"], [0, 0]],
+        "the menu opens at the card, for the keyboard");
+    await choose(menu, "预览");
+    await settle();
+    assert.deepEqual(preview(), [false, "买菜", "text", bodies.a.content]);
+    sidebar.escape();
+    // The Menu key is the other way to it.
+    calls.length = 0;
+    document.fire("keydown", {target: card("a"), key: "ContextMenu"});
+    await settle();
+    assert.ok(labels(shown().at(-1).rows).includes("预览"));
+    listeners.get(EVENTS.CONTEXT_MENU_CLOSED)({payload: {menuId: shown().at(-1).rows[0].menuId}});
+    await settle();
+});
+
+test("a text that arrives after its column was left, the panel was closed, or the session ended shows nothing", async () => {
+    // Each read is answered on the test's word.
+    let answer;
+    const pending = id => ({...bodies, [id]: new Promise(resolve => { answer = resolve; })});
+    await toNotes();
+    host.bodies = pending("a");
+    card("a").focus();
+    await choose(await rightClick(card("a")), "预览");
+    await settle();
+    assert.deepEqual([preview(), asked("get_sticky_note")], [[false, "买菜", "loading", "正在读取…"], [{id: "a"}]]);
+    // The column was left for the images.
+    imagesTab.emit("click");
+    await settle();
+    await settle();
+    assert.equal(notePane.hidden, true);
+    answer(bodies.a);
+    await settle();
+    assert.deepEqual([notePane.hidden, noteBody.textContent], [true, ""], "dropped");
+
+    // The panel was closed and opened again while the text was on its way.
+    host.bodies = pending("b");
+    await toNotes();
+    card("b").focus();
+    await choose(await rightClick(card("b")), "预览");
+    await settle();
+    assert.equal(notePane.hidden, false);
+    const before = epoch;
+    sidebar.hide();
+    epoch += 1;
+    await sidebar.start(epoch);
+    answer(bodies.b);
+    await settle();
+    assert.deepEqual([notePane.hidden, noteBody.textContent], [true, ""], "the panel that asked for it is gone");
+
+    // The same by a session that has ended without the panel being closed: that is not
+    // the one that asked, and the text is not shown over its card.
+    host.bodies = pending("c");
+    await toNotes();
+    card("c").focus();
+    await choose(await rightClick(card("c")), "预览");
+    await settle();
+    assert.equal(notePane.hidden, false);
+    epoch += 1;
+    answer(bodies.c);
+    await settle();
+    assert.deepEqual([...preview(), cardText("c", "small")], [false, "空白便签", "loading", "正在读取…", "已收起"],
+        "nothing of the text arrives");
+    host.bodies = bodies;
+    sidebar.hide();
+    await toNotes();
+});
+
+test("a note that changed while its text was on show is followed to the text it has now; one that went away closes the preview", async () => {
+    await sidebar.listen();
+    await toNotes();
+    card("a").focus();
+    await choose(await rightClick(card("a")), "预览");
+    await settle();
+    assert.equal(noteBody.textContent, bodies.a.content);
+    // Edited on the desktop: the list says so, and the preview follows.
+    host.bodies = {...bodies, a: {...bodies.a, content: bodies.a.content + "\n再买点葱", updated_at: 2}};
+    host.notes = [{...notes[0], revision: 2}, ...notes.slice(1)];
+    const changed = () => new Promise(resolve => setTimeout(resolve, 60));
+    listeners.get(EVENTS.STICKY_CONTENT_CHANGED)({payload: {id: "a"}});
+    await changed();
+    assert.deepEqual(preview(), [false, "买菜", "text", host.bodies.a.content]);
+    // Deleted: there is no note to show, and the keyboard goes to the card that now
+    // stands where its card did.
+    host.notes = notes.slice(1);
+    listeners.get(EVENTS.STICKY_DELETED)({payload: {id: "a"}});
+    await changed();
+    assert.deepEqual([notePane.hidden, noteBody.textContent, focused()], [true, "", "note:b"]);
+    host.bodies = bodies;
+    host.notes = notes;
+    await toNotes();
+});
+
+test("a text that is not what the list says is there is not shown: the list is read again", async () => {
+    await toNotes();
+    // The note moved on since the list was read.
+    host.bodies = {...bodies, b: {...bodies.b, content: "周会\n看板过一遍\n下周再说", updated_at: 9}};
+    card("b").focus();
+    await choose(await rightClick(card("b")), "预览");
+    await settle();
+    assert.deepEqual([preview(), asked("quick_panel_sidebar").length, edits()],
+        [[false, "周会", "loading", "正在读取…"], 1, []], "neither text is put over a card that says another; the list is read again");
+    // The list comes back with the note as it is, and the preview follows it.
+    host.notes = [notes[0], {...notes[1], summary: "看板过一遍 下周再说", revision: 9}, notes[2]];
+    await sidebar.start(epoch);
+    await settle();
+    assert.deepEqual(preview(), [false, "周会", "text", host.bodies.b.content]);
+    host.bodies = bodies;
+    host.notes = notes;
+    sidebar.escape();
+    await toNotes();
 });

@@ -8,6 +8,7 @@ import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
 import {EVENTS} from "../shared/event-names.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
+import {markHeldModifiers} from "../shared/key-hints.js";
 import {applyI18n} from "../i18n/index.js";
 import {
     createDialogs, confirmPanelAction, editSharedUrl, isOpen, close, error as dialogError,
@@ -61,6 +62,7 @@ const current = value => value !== 0 && value === epoch;
 const editable = () => !!layout && !layout.locked && !recovery;
 // The dialog, a popover and an inline edit each own input while open.
 const layerOpen = () => isOpen() || isPopoverOpen() || isEditing();
+const typing = event => !!event.target.closest?.("input, textarea, select, [contenteditable]");
 const dialogs = createDialogs({
     state, commit, pick: pickQuickPanelTarget, isCurrent: current, busy: () => busy, failed: () => failed,
     // A review binds its cards in one commit, so one step takes all of it back.
@@ -84,6 +86,14 @@ const external = attachExternalDrop({
 let closeMenu = () => false;
 let viewportFrame;
 const sidebar = createSidebar({epoch: () => epoch});
+// Alt is the workbench's while it may act on `Alt+1` / `Alt+2` (see `sidebar.shortcut`):
+// held, it shows which number chooses a column. A field the user is typing in, an IME
+// composition, or a dialog, popover or edit that has the panel keeps the key, and
+// nothing is marked. The marks go when the window loses focus or is hidden.
+const forgetAlt = markHeldModifiers(window, document.documentElement, {
+    alt: true,
+    accept: event => !!epoch && !layerOpen() && !typing(event) && !event.isComposing && event.keyCode !== 229,
+});
 const folders = createFolders({state, usage: () => usage, failed: () => failed, opening: () => opening});
 
 function noteViewport() {
@@ -410,10 +420,10 @@ function moveWithin(card, owner, front) {
 }
 
 function menuItems(id, event) {
-    // A stashed image is asked about from its card or from the preview it is shown in.
-    if (event.target.closest("#sidebar, #image-preview")) {
+    // A stashed image or a note is asked about from its card or from the preview it is shown in.
+    if (event.target.closest("#sidebar, .qp-preview-pane")) {
         return sidebar.menuItems(event.target.closest("[data-sidebar-item]")?.dataset.sidebarItem,
-            {preview: !!event.target.closest("#image-preview")});
+            {preview: !!event.target.closest(".qp-preview-pane")});
     }
     if (!layout || recovery) return [];
     // A popover opens where the menu was, or under the focused object when
@@ -520,7 +530,7 @@ function menuItems(id, event) {
 
 // Ctrl+Z and F2 act on the panel, never on a field the user is typing in.
 function shortcut(event) {
-    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return false;
+    if (typing(event)) return false;
     const key = event.key.toLowerCase();
     if (event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && key === "z") {
         event.preventDefault();
@@ -554,6 +564,8 @@ function dismiss() {
     closePopover();
     cancelEdit();
     sidebar.hide();
+    // Hidden with Alt still marked, the marks would be there when the window is shown again.
+    forgetAlt();
     if (view.overflow.matches(":popover-open")) view.overflow.hidePopover();
     epoch = 0;
     busy = false;
@@ -793,8 +805,7 @@ document.addEventListener("keydown", event => {
     if (event.key === "Tab" && !event.altKey && !event.metaKey) {
         if (cancelDrag()) { event.preventDefault(); return; }
         const multi = (layout?.workspaces?.length ?? 0) > 1;
-        const inInput = !!event.target.closest?.("input, textarea, select, [contenteditable]");
-        if (multi && !layerOpen() && !inInput) {
+        if (multi && !layerOpen() && !typing(event)) {
             const inGridOrTabs = !!event.target.closest?.("#workspace, #workspaces")
                 || event.target === document.body;
             if (event.ctrlKey || inGridOrTabs) {
@@ -804,6 +815,9 @@ document.addEventListener("keydown", event => {
             }
         }
     }
+    // The columns answer Alt+1 and Alt+2 while nothing else has the keyboard. They
+    // leave the workspace alone: each is switched from its own entry.
+    if (!layerOpen() && sidebar.shortcut(event)) return;
     // A folder's flyout is for looking through it: arrows and Ctrl+Z work inside it.
     if (folders.navigate(event)) return;
     if (folders.isOpen() && shortcut(event)) return;

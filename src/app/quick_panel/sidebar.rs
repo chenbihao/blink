@@ -26,6 +26,9 @@ pub(crate) struct NoteCard {
     color: &'static str,
     /// 在桌面上（true）还是已收起（false）。
     visible: bool,
+    /// 正文的版本（`updated_at`）。便签的全文预览按需读正文，读到的是不是列表所示
+    /// 的那一版，靠它核对；可见性变化不推进它（phase 0.31 §3.17）。
+    revision: i64,
 }
 
 impl NoteCard {
@@ -50,6 +53,7 @@ impl NoteCard {
             summary,
             color: note.color.as_str(),
             visible: note.visible,
+            revision: note.updated_at,
         }
     }
 }

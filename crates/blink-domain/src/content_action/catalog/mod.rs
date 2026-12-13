@@ -622,7 +622,7 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
     },
     ContentActionDef {
         id: "image.stage_quick_panel",
-        title: ("暂存到快捷面板", "Stash in Quick Panel"),
+        title: ("暂存到工作台", "Stash in Workbench"),
         icon: "gallery-horizontal",
         group: ContentActionGroup::Destinations,
         kinds: IMAGE_AND_IMAGE_FILE,
@@ -633,12 +633,12 @@ pub const CONTENT_ACTIONS: &[ContentActionDef] = &[
         exclude_surfaces: &[ContentSurface::QuickPanel],
         target: ContentTarget::Capability("stage_quick_panel_image"),
         bind: Some(image_ref),
-        // 暂存能力自己没有 chord 条目，跟随打开快捷面板的 `quick_panel` 条目。
+        // 暂存能力自己没有 chord 条目，跟随打开工作台的 `quick_panel` 条目。
         requires: &[Precondition::Chord(ChordGate::Follows(
             crate::quick_panel::OPEN_CAPABILITY,
         ))],
         result: ResultPolicy::Done {
-            message: ("已暂存到快捷面板", "Stashed in Quick Panel"),
+            message: ("已暂存到工作台", "Stashed in Workbench"),
         },
     },
     ContentActionDef {
