@@ -217,6 +217,10 @@ impl From<crate::app::sticky_host::StickyHostError> for CommandError {
             // 这三种都发生在桌面内容还在的时候：窗口不动，用户可以再试。
             Host::SaveFailed => Self::new("io_error", "便签保存失败，内容仍在桌面上，请重试", true),
             Host::HideFailed => Self::new("window_error", "便签未能收起，内容已保存，请重试", true),
+            Host::CloseHideFailed { updated_at } => Self::with_detail(
+                "note_hide_failed", "便签未能收起，内容已保存，请重试", true,
+                serde_json::json!({ "updatedAt": updated_at }),
+            ),
             Host::ShowFailed => Self::new("window_error", "便签未能放到桌面，请重试", true),
             Host::StashUnavailable => Self::new(
                 "invalid_state",

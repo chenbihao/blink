@@ -339,7 +339,10 @@ async fn migrate_trash_to_collapsed(pool: &SqlitePool, backup_path: &Path) -> Re
         return Ok(());
     }
 
-    if !backup_path.exists() {
+    if backup_path.try_exists().map_err(|error| error.to_string())? {
+        // 上一次启动可能在写完备份后、提交迁移前退出。先确认备份仍能读取。
+        read_backup(backup_path).await?;
+    } else {
         let rows = read_pool_rows(pool).await?;
         // 没有便签就没有什么可丢的：全新安装不落备份文件。
         if !rows.is_empty() {
@@ -391,13 +394,15 @@ async fn write_backup(path: &Path, rows: &[LegacyRow]) -> Result<(), String> {
         let mut backup = sqlx::SqliteConnection::connect_with(&options)
             .await
             .map_err(|e| e.to_string())?;
+        let mut tx = backup.begin().await.map_err(|e| e.to_string())?;
         sqlx::query(CREATE_BACKUP_TABLE)
-            .execute(&mut backup)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         for row in rows {
-            insert_legacy_row(&mut backup, row).await?;
+            insert_legacy_row(&mut *tx, row).await?;
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         backup.close().await.map_err(|e| e.to_string())
     }
     .await;
@@ -405,7 +410,10 @@ async fn write_backup(path: &Path, rows: &[LegacyRow]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
     tracing::debug!(count = rows.len(), path = %path.display(), "sticky 备份已写入");
     Ok(())
 }
@@ -440,7 +448,7 @@ async fn read_legacy_rows(db: &mut sqlx::SqliteConnection) -> Result<Vec<LegacyR
 }
 
 /// 写入一行便签，连同遗留的两列。
-async fn insert_legacy_row(db: &mut sqlx::SqliteConnection, row: &LegacyRow) -> Result<(), String> {
+async fn insert_legacy_row(db: &mut sqlx::SqliteConnection, row: &LegacyRow) -> Result<u64, String> {
     let note = &row.note;
     sqlx::query(concat!(
         "INSERT OR IGNORE INTO sticky_notes (id, content, format, color, visible, x, y, width, height,",
@@ -463,8 +471,16 @@ async fn insert_legacy_row(db: &mut sqlx::SqliteConnection, row: &LegacyRow) -> 
     .bind(row.deleted_at)
     .execute(db)
     .await
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    .map(|result| result.rows_affected())
+    .map_err(|e| e.to_string())
+}
+
+async fn read_backup(path: &Path) -> Result<Vec<LegacyRow>, String> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true);
+    let mut backup = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|e| e.to_string())?;
+    read_legacy_rows(&mut backup).await
 }
 
 /// 把备份里还在、库里已经没有的便签恢复回来，一律保持收起。
@@ -472,44 +488,19 @@ async fn insert_legacy_row(db: &mut sqlx::SqliteConnection, row: &LegacyRow) -> 
 /// 旧版启动时会删除已收起的活跃便签，降级一次就会丢掉它们；再升级时由这里找回。
 /// 返回恢复的条数；备份不存在时什么也不做。
 pub async fn restore_missing_notes(pool: &SqlitePool, backup_path: &Path) -> Result<usize, String> {
-    if !backup_path.exists() {
+    if !backup_path.try_exists().map_err(|error| error.to_string())? {
         return Ok(0);
     }
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(backup_path)
-        .read_only(true);
-    let rows = async {
-        let mut backup = sqlx::SqliteConnection::connect_with(&options)
-            .await
-            .map_err(|e| e.to_string())?;
-        let rows = read_legacy_rows(&mut backup).await;
-        let _ = backup.close().await;
-        rows
+    let rows = read_backup(backup_path).await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let mut restored = 0;
+    for mut row in rows {
+        row.note.visible = false;
+        row.trashed = 0;
+        row.deleted_at = None;
+        restored += insert_legacy_row(&mut *tx, &row).await? as usize;
     }
-    .await?;
-
-    let mut restored = 0usize;
-    for row in &rows {
-        let present: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM sticky_notes WHERE id = ?1")
-            .bind(&row.note.id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        if present.is_some() {
-            continue;
-        }
-        let recovered = LegacyRow {
-            note: StickyNote {
-                visible: false, // 保持收起
-                ..row.note.clone()
-            },
-            trashed: 0,
-            deleted_at: None,
-        };
-        let mut db = pool.acquire().await.map_err(|e| e.to_string())?;
-        insert_legacy_row(&mut *db, &recovered).await?;
-        restored += 1;
-    }
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(restored)
 }
 
@@ -1172,6 +1163,20 @@ mod tests {
         init_db(&fixture.pool, fixture.dir.path()).await.unwrap();
         assert!(fixture.backup().exists());
         assert_eq!(fixture.raw_get("trashed").await.unwrap().trashed, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_backup_does_not_authorize_first_migration() {
+        let fixture = Fixture::legacy().await;
+        std::fs::write(fixture.backup(), b"incomplete backup").unwrap();
+
+        assert!(init_db(&fixture.pool, fixture.dir.path()).await.is_err());
+        assert_eq!(fixture.raw_get("trashed").await.unwrap().trashed, 1);
+        let markers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sticky_migrations")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(markers, 0);
     }
 
     #[tokio::test]

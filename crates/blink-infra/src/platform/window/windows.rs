@@ -71,14 +71,14 @@ fn last_pin() -> &'static Mutex<Option<(String, u64)>> {
     LAST.get_or_init(|| Mutex::new(None))
 }
 
-// 0.20.x：pin 来源打开编辑器时被临时降级的 pin 窗口 label。
+// 0.20.x：pin 来源打开编辑器时被临时降级的 pin 窗口身份。
 // 编辑器是 always_on_top 截图 overlay 复用窗、但被 cancel_topmost 取消置顶（用户要参考
 // 其它窗口）；而 pin 窗口是置顶的，会盖住编辑器。编辑期间把该 pin 临时降级，
 // 编辑会话结束（hide_image_editor_window）时恢复置顶。
-static EDITOR_DEMOTED_PIN_LABEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static EDITOR_DEMOTED_PIN: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
 
-fn editor_demoted_pin_label() -> &'static Mutex<Option<String>> {
-    EDITOR_DEMOTED_PIN_LABEL.get_or_init(|| Mutex::new(None))
+fn editor_demoted_pin() -> &'static Mutex<Option<(String, u64)>> {
+    EDITOR_DEMOTED_PIN.get_or_init(|| Mutex::new(None))
 }
 
 // ── 0.19.14：pin 图片进程内 registry ──────────────────────
@@ -1068,12 +1068,14 @@ pub fn cancel_topmost(hwnd: HWND) {
 /// 背景：编辑器复用 always_on_top 的截图 overlay 窗口、但被 `cancel_topmost` 取消置顶
 /// （用户编辑时要能参考其它窗口）；而 pin 窗口本身置顶，会盖住编辑器挡住操作。
 /// 编辑期间把被编辑的 pin 降级，让位于编辑器；编辑会话结束由 `restore_demoted_pin` 恢复。
-fn demote_pin_for_editor(app: &AppHandle, label: &str) {
-    if let Some(win) = app.get_webview_window(label)
+fn demote_pin_for_editor(app: &AppHandle, label: &str, session: u64) {
+    let pins = active_pins().lock().unwrap();
+    if pins.get(label).is_some_and(|pin| pin.session == session)
+        && let Some(win) = app.get_webview_window(label)
         && let Ok(hwnd) = win.hwnd()
     {
         cancel_topmost(HWND(hwnd.0 as _));
-        *editor_demoted_pin_label().lock().unwrap() = Some(label.to_string());
+        *editor_demoted_pin().lock().unwrap() = Some((label.to_owned(), session));
         tracing::debug!(label = %label, "pin 窗口已临时降级，编辑期间让位于编辑器");
     }
 }
@@ -1082,8 +1084,11 @@ fn demote_pin_for_editor(app: &AppHandle, label: &str) {
 ///
 /// 仅当窗口仍存在且可见时恢复；用户编辑期间已关掉该 pin（被回收为隐藏 spare）时跳过。
 fn restore_demoted_pin(app: &AppHandle) {
-    let label = editor_demoted_pin_label().lock().unwrap().take();
-    if let Some(label) = label
+    let Some((label, session)) = editor_demoted_pin().lock().unwrap().take() else {
+        return;
+    };
+    let pins = active_pins().lock().unwrap();
+    if pins.get(&label).is_some_and(|pin| pin.session == session)
         && let Some(win) = app.get_webview_window(&label)
         && let Ok(hwnd) = win.hwnd()
         && win.is_visible().unwrap_or(false)
@@ -2144,62 +2149,7 @@ pub struct ChatCloseCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync
 /// welcome 窗口关闭回调：`(app) -> ()`（async spawn 中调用）。
 pub struct WelcomeCloseCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync>);
 
-/// 便签窗口 CloseRequested 兜底关闭回调：参数为 (app, sticky_id)。
-/// 按已持久化的数据收起便签；实现自行决定异步执行方式，infra 只负责在兜底路径调用。
-pub type StickyCloseFallback = std::sync::Arc<dyn Fn(&AppHandle, &str) + Send + Sync>;
-
-static STICKY_CLOSE_FALLBACK: std::sync::OnceLock<StickyCloseFallback> = std::sync::OnceLock::new();
-
-/// 等前端确认关闭的上限。留足一次慢保存的时间；超时才按已持久化的数据收起。
-const STICKY_CLOSE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// 便签关闭请求编号（单调递增）。每次系统关闭生成一个，前端 ack 时回传以匹配。
-static STICKY_CLOSE_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// 全局 ack 注册表：关闭请求登记一个 oneshot，等前端 `sticky_close_ack` 触发。
-type AckMap = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
->;
-static STICKY_CLOSE_ACK_MAP: OnceLock<AckMap> = OnceLock::new();
-
-fn ack_map() -> AckMap {
-    STICKY_CLOSE_ACK_MAP
-        .get_or_init(|| {
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
-        })
-        .clone()
-}
-
-/// 为一次关闭请求登记 ack 通道，返回等待 ack 的一端。
-fn register_sticky_close_ack(request_id: u64) -> tokio::sync::oneshot::Receiver<()> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    ack_map().lock().unwrap().insert(request_id, tx);
-    rx
-}
-
-/// 前端 `sticky_close_ack` 命令调用：触发对应请求的 ack。取出后即从表中删除。
-pub fn signal_sticky_close_ack(request_id: u64) -> bool {
-    let map = ack_map();
-    let mut guard = map.lock().unwrap();
-    match guard.remove(&request_id) {
-        Some(tx) => tx.send(()).is_ok(),
-        None => false,
-    }
-}
-
-/// 注册便签兜底关闭回调（app 层启动 wiring 时调用，只应注册一次；重复注册被忽略）。
-pub fn set_sticky_close_fallback(f: StickyCloseFallback) {
-    if STICKY_CLOSE_FALLBACK.set(f).is_err() {
-        tracing::warn!("set_sticky_close_fallback: 回调已注册，忽略重复注册");
-    }
-}
-
-/// 桌面便签窗口收到关闭请求（Alt+F4、任务栏关闭）时的统一处理（0.31.9）。
-///
-/// 专属窗口与借出的预热窗口共用：关闭与 `×`、`Esc` 是同一条路径——拦下系统关闭，
-/// 请前端保存最后一版正文并收起，前端完成后回 ack。前端没能在期限内回应时才降级，
-/// 按已持久化的数据收起（见 [`StickyCloseFallback`]），不声称保存了未确认的内容。
-/// conflict 时前端保持窗口可见是预期行为，收到 ack 就不降级。
+/// 系统关闭也由便签页面保存并收起，保存未确认时保留原窗口。
 fn request_sticky_close(
     app: &AppHandle,
     label: &str,
@@ -2207,70 +2157,16 @@ fn request_sticky_close(
     api: &tauri::CloseRequestApi,
 ) {
     if IS_APP_EXITING.load(Ordering::SeqCst) {
-        // 应用整体退出：便签保持它持久化的可见性，下次启动照常恢复。
-        tracing::debug!(
-            sticky_id,
-            "sticky window: CloseRequested during app exit → 保持可见性"
-        );
         return;
     }
     api.prevent_close();
 
-    let request_id = STICKY_CLOSE_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let eval_code = format!(
-        "if (typeof window.__stickyRequestClose === 'function') window.__stickyRequestClose({request_id});"
-    );
-    let reached_frontend = app
-        .get_webview_window(label)
-        .is_some_and(|window| window.eval(&eval_code).is_ok());
-    let app = app.clone();
-    let label = label.to_string();
-    let sticky_id = sticky_id.to_string();
-    if reached_frontend {
-        tracing::debug!(
-            sticky_id = %sticky_id,
-            request_id,
-            "sticky window: CloseRequested → prevent_close + 请求前端保存并收起"
-        );
-        tauri::async_runtime::spawn(async move {
-            let ack = register_sticky_close_ack(request_id);
-            if tokio::time::timeout(STICKY_CLOSE_ACK_TIMEOUT, ack)
-                .await
-                .is_ok()
-            {
-                tracing::debug!(sticky_id = %sticky_id, "sticky close ack 收到，取消超时降级");
-                return;
-            }
-            // 没等到 ack：窗口还看得见，说明前端没能完成关闭。
-            if app
-                .get_webview_window(&label)
-                .is_some_and(|window| window.is_visible().unwrap_or(false))
-            {
-                tracing::warn!(
-                    sticky_id = %sticky_id,
-                    timeout_secs = STICKY_CLOSE_ACK_TIMEOUT.as_secs(),
-                    "便签关闭前端未回应，降级到 fallback"
-                );
-                fallback_close(&app, &sticky_id);
-            }
-        });
-    } else {
-        tracing::warn!(sticky_id = %sticky_id, "sticky window: WebView 不可用，降级到 fallback 关闭");
-        tauri::async_runtime::spawn(async move {
-            fallback_close(&app, &sticky_id);
-            // WebView 不可用时 hide 未必能执行，仍然试一下。
-            if let Some(window) = app.get_webview_window(&label) {
-                let _ = window.hide();
-            }
-        });
-    }
-}
-
-/// 前端没能完成关闭时，按已持久化的数据收起便签。
-fn fallback_close(app: &AppHandle, sticky_id: &str) {
-    match STICKY_CLOSE_FALLBACK.get() {
-        Some(fallback) => fallback(app, sticky_id),
-        None => tracing::warn!(sticky_id, "便签兜底关闭回调未注册，跳过"),
+    let id = serde_json::Value::String(sticky_id.to_owned());
+    let script = format!("window.__stickyRequestClose?.({id});");
+    if let Some(window) = app.get_webview_window(label)
+        && let Err(error) = window.eval(&script)
+    {
+        tracing::warn!(sticky_id, %error, "便签关闭请求未送达，保留窗口和待保存内容");
     }
 }
 
@@ -3183,12 +3079,12 @@ pub struct ImageEditorInit<'a> {
 /// `init` 随初始化脚本写进 `window.__blinkEditorSource`：`kind` 是来源（clipboard /
 /// history / pin），前端据此走不同初始化路径；会话身份与目标种类供前端提交时回传。
 ///
-/// `source_label` 仅贴图来源传入原 pin 窗口 label：编辑器摆到它所在的屏，并在
+/// `source_pin` 仅贴图来源传入原窗口身份：编辑器摆到它所在的屏，并在
 /// 编辑期间降级它的置顶。目标身份留在应用层会话，这里只用于摆放窗口。
 pub fn show_image_editor_window(
     app: &AppHandle,
     image: crate::platform::image_editor::ImageEditorMeta,
-    source_label: Option<&str>,
+    source_pin: Option<(&str, u64)>,
     init: ImageEditorInit<'_>,
 ) -> Result<(), String> {
     super::scroll_capture::reset_capture_input(app);
@@ -3202,10 +3098,9 @@ pub fn show_image_editor_window(
     // pin 来源：编辑器摆到 pin 所在显示器。原固定主屏——跨 DPI 屏时图片按编辑器
     // 所在屏的比例换算 CSS 尺寸，pin 图的视觉尺寸会随之放大/缩小（保存无损，
     // 但编辑观感错误）；摆回来源屏后「图片像素 1:1 物理」即 pin 的原始观感。
-    let source_display = match source_label {
-        Some(label) if init.kind == "pin" => pin_window_display(app, label, &displays),
-        _ => None,
-    };
+    let source_display = source_pin
+        .filter(|(label, session)| get_pin_snapshot(label).is_some_and(|pin| pin.session == *session))
+        .and_then(|(label, _)| pin_window_display(app, label, &displays));
     let display = source_display
         .or_else(|| displays.iter().find(|display| display.primary).cloned())
         .or_else(|| displays.first().cloned());
@@ -3291,7 +3186,7 @@ pub fn show_image_editor_window(
         init.target,
     );
     let app_for_activation = app.clone();
-    let source_label_owned = source_label.map(str::to_string);
+    let source_pin = source_pin.map(|(label, session)| (label.to_owned(), session));
     let image_width = image.width;
     let image_height = image.height;
     let ready = activate_window_when_ready(app, LABEL, move |win| {
@@ -3299,10 +3194,13 @@ pub fn show_image_editor_window(
         // 0.20.x：pin 来源编辑——先降级原 pin 窗口（取消置顶），再 show 编辑器。
         // 顺序很关键：编辑器 show 时是 topmost，随后 cancel_topmost 落到非置顶带顶部，
         // 仍压在已降级的 pin 之上。
-        if let Some(label) = source_label_owned.as_deref() {
-            demote_pin_for_editor(&app_for_activation, label);
+        if let Some((label, session)) = &source_pin {
+            demote_pin_for_editor(&app_for_activation, label, *session);
         }
-        win.show().map_err(|e| e.to_string())?;
+        if let Err(error) = win.show() {
+            restore_demoted_pin(&app_for_activation);
+            return Err(error.to_string());
+        }
         if let Ok(hwnd) = win.hwnd() {
             // 图片编辑器不强制置顶，允许用户参考其他窗口内容。
             cancel_topmost(HWND(hwnd.0 as _));
@@ -3936,6 +3834,7 @@ pub fn hide_screenshot_overlay(app: &AppHandle) {
     crate::platform::image_editor::end_session();
     // 0.20.4：清除编辑器活跃标志，恢复 watchdog 正常行为
     set_image_editor_active(false);
+    restore_demoted_pin(app);
 }
 
 /// 隐藏通用图片编辑窗口并释放用户图片载荷；不触碰截图 SESSION。
@@ -4382,9 +4281,11 @@ fn swap_pin_image(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinReplace {
     /// 已在原窗口换图：位置与缩放不变，窗口的图片版本前移。
-    Replaced,
+    Replaced { version: u64 },
     /// 没有可替换的窗口：原贴图已关，或它的标签已被回收给别的贴图。
     Gone,
+    /// 同一窗口已经独立换图。
+    Changed,
 }
 
 /// 0.31.8：把编辑结果应用回原贴图窗口——校验窗口会话与图片版本后原位替换。
@@ -4393,7 +4294,7 @@ pub enum PinReplace {
 /// 去向：
 /// - 窗口已关（条目不在、窗口不可见），或标签已被回收复用给别的贴图（会话不同）
 ///   → `Gone`，由调用方沿用重新钉图；
-/// - 同一窗口已装载别的图（版本不同）→ `Err`，调用方按冲突提示，不覆盖新内容。
+/// - 同一窗口已装载别的图（版本不同）→ `Changed`，调用方按冲突提示，不覆盖新内容。
 pub fn replace_pin_image(
     app: &AppHandle,
     label: &str,
@@ -4419,9 +4320,10 @@ pub fn replace_pin_image(
         return Ok(PinReplace::Gone);
     }
     if pin.version != expected_version {
-        return Err("pin 图片会话已变化".into());
+        return Ok(PinReplace::Changed);
     }
-    swap_pin_image(&win, pin, png_data, false).map(|_| PinReplace::Replaced)
+    swap_pin_image(&win, pin, png_data, false)?;
+    Ok(PinReplace::Replaced { version: pin.version })
 }
 
 /// 多 Pin N+1：处理 pin 窗口关闭（回收或销毁）。

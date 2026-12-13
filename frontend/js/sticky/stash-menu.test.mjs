@@ -34,13 +34,13 @@ function setup() {
     const moreBtn = element();
     const moreMenu = element();
     const context = {
-        stickyId: "note", stickyNote: {color: "yellow"}, panelHideBusy: false, contextMenuEl: null,
+        stickyId: "note", stickyGeneration: 1, stickyNote: {color: "yellow"}, panelHideBusy: false, contextMenuEl: null,
         moreStash, moreBtn, moreMenu, colorPalette: element(), rootEl,
         moreOpenEditor: element(), moreOpenManager: element(),
         document: {createElement: element},
         async quickPanelDesktopNote(id, action) {
             asks.push(action);
-            if (host.statusGate) await host.statusGate.promise;
+            if (host.statusGate) return await host.statusGate.promise;
             if (host.statusError) throw host.statusError;
             return {stashable: host.stashable};
         },
@@ -88,18 +88,18 @@ test("the entry is in both menus only while the host says stashing is on, and ev
     await settle();
     assert.equal(moreStash.hidden, true, "opened with the switch off, the entry is not there");
 
-    // The context menu is drawn with the last answer and corrected when the new one arrives.
+    // The context menu waits for the current answer before showing the entry.
     host.stashable = true;
     await api.refreshStashAvailability().then(api.syncStashEntries);
     api.showContextMenu(10, 10);
+    await settle();
     assert.deepEqual([stashOf(context).hidden, stashOf(context).textContent], [false, "stashNote"],
         "the same words as the More menu's entry");
-    api.showContextMenu(10, 10);
     const menu = context.contextMenuEl;
     host.stashable = false;
     api.showContextMenu(10, 10);
     const reopened = context.contextMenuEl;
-    assert.equal(stashOf(context).hidden, false, "it is drawn at once, on the last answer");
+    assert.equal(stashOf(context).hidden, true, "a previous yes is not shown while waiting");
     await settle();
     assert.deepEqual([stashOf(context), stashOf(context).hidden], [reopened.children.at(-1), true],
         "and the new answer takes the entry away from the menu that is open, not the one before it");
@@ -118,6 +118,7 @@ test("choosing the entry runs it once and leaves whether it may to the host; whi
     host.stashable = true;
     await api.refreshStashAvailability().then(api.syncStashEntries);
     api.showContextMenu(10, 10);
+    await settle();
     const stash = stashOf(context);
     // The switch went off while this menu was open: whether it may is the host's to say when it runs the choice.
     host.stashable = false;
@@ -150,7 +151,23 @@ test("the context menu is kept inside the note when the entry makes it taller", 
     const menu = context.contextMenuEl;
     assert.deepEqual([menu.style.left, menu.style.top], ["58px", "48px"], "a menu at the note's corner is moved back in");
     host.stashable = true;
-    release();
+    release({stashable: true});
     await settle();
     assert.deepEqual([stashOf(context).hidden, menu.style.top], [false, "28px"], "taller now, it is placed again and stays inside");
+});
+
+test("an old answer cannot restore the entry after the window has been reused", async () => {
+    const {api, context, host, moreStash, moreBtn, moreMenu} = setup();
+    let release;
+    host.statusGate = {promise: new Promise(resolve => { release = resolve; })};
+    moreMenu.hidden = true;
+    await choose(moreBtn);
+    context.stickyGeneration++;
+    host.statusGate = null;
+    api.showContextMenu(10, 10);
+    await settle();
+    release({stashable: true});
+    await settle();
+    assert.equal(moreStash.hidden, true);
+    assert.equal(stashOf(context).hidden, true);
 });

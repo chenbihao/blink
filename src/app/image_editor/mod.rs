@@ -125,7 +125,7 @@ impl ImageEditorService {
     /// 会话内的显式输出（复制到剪贴板、另存为、钉图），成功即结束会话。
     pub(crate) async fn output<T, E, F>(
         &self,
-        key: Option<&SessionKey>,
+        key: &SessionKey,
         output: F,
     ) -> Result<T, OutputError<E>>
     where
@@ -135,7 +135,7 @@ impl ImageEditorService {
     }
 
     /// 取消：结束会话，不写入。
-    pub(crate) async fn cancel(&self, key: Option<&SessionKey>) {
+    pub(crate) async fn cancel(&self, key: &SessionKey) {
         self.sessions.cancel(key, &Host(self.app.clone())).await;
     }
 }
@@ -218,15 +218,15 @@ impl session::ImageEditorHost for Host {
             tracing::warn!(error = %error, bytes, "图片编辑载荷建立失败");
             OpenImageEditorError::Begin(error)
         })?;
-        let pin_label = match source {
-            EditorSource::Pin(label) => Some(label),
+        let source_pin = match target {
+            CommitTarget::Pin { label, session, .. } => Some((label.as_str(), *session)),
             _ => None,
         };
         // 载荷校验通过后才开窗；开窗失败回滚载荷，不留半开的会话。
         if let Err(error) = window::show_image_editor_window(
             app,
             meta,
-            pin_label,
+            source_pin,
             window::ImageEditorInit {
                 kind: source.kind(),
                 session_ref: &session.session_ref,
@@ -284,7 +284,7 @@ impl Host {
         })
         .await;
         match replaced {
-            Ok(Ok(window::PinReplace::Replaced)) => {
+            Ok(Ok(window::PinReplace::Replaced { .. })) => {
                 tracing::info!(label = %label, "编辑图片已替换回原贴图窗口");
                 Ok(())
             }
@@ -292,14 +292,14 @@ impl Host {
                 tracing::info!(label = %label, "原贴图窗口已关，编辑图片重新钉到桌面");
                 self.repin(held).await
             }
-            Ok(Err(_)) => {
+            Ok(Ok(window::PinReplace::Changed)) => {
                 tracing::info!(label = %label, "原贴图窗口已换图，编辑结果未应用");
                 Err(ImageEditorError::Conflict {
                     target: "pin",
                     reason: "image_changed",
                 })
             }
-            Err(error) => Err(ImageEditorError::Storage(error)),
+            Ok(Err(error)) | Err(error) => Err(ImageEditorError::Storage(error)),
         }
     }
 

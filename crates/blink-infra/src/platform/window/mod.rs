@@ -69,10 +69,10 @@ pub use windows::{
     preheat_secondary_windows, queue_window_glass, refresh_pin_image, refresh_pin_image_by_label, replace_pin_image, restore_foreground,
     restore_foreground_g2, set_app_exiting, set_context_menu_payload, set_last_external_hwnd,
     cursor_pos_virtual, show_main_window_with_placement,
-    set_chat_prefill, set_main_ai_active, set_overlay_record_active, is_overlay_record_active, restore_recording_overlay, set_sticky_close_fallback, show_chat_window, show_content_editor_window,
+    set_chat_prefill, set_main_ai_active, set_overlay_record_active, is_overlay_record_active, restore_recording_overlay, show_chat_window, show_content_editor_window,
     show_image_editor_window, show_main_window, show_pin_window, show_screenshot_overlay,
     show_sticky_window, show_theme_debug_window, show_voice_overlay,
-    show_welcome_window, signal_sticky_close_ack, start_watchdog, take_chat_prefill,
+    show_welcome_window, start_watchdog, take_chat_prefill,
     take_context_menu_payload, unhide_after_screenshot, update_grace_period, update_sticky_taskbar,
     wait_frame_after_hide,
 };

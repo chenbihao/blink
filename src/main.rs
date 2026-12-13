@@ -2584,7 +2584,6 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         // 0.18.3 便签预热
         app::commands::sticky_spare_ready,
         // P0-2 便签关闭 ack
-        app::commands::sticky_close_ack,
         // 0.21.5: AI Capability Access
         app::commands::get_ai_capability_access,
         app::commands::toggle_ai_capability,

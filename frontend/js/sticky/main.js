@@ -803,7 +803,12 @@ function bindMoreMenu() {
         colorPalette.hidden = true;
         moreMenu.hidden = !moreMenu.hidden;
         // 收纳指令随 Chord 开关变化：每次打开菜单现查，关着就不出现这一项。
-        if (!moreMenu.hidden) void refreshStashAvailability().then(syncStashEntries);
+        if (!moreMenu.hidden) {
+            moreStash.hidden = true;
+            void refreshStashAvailability().then(available => {
+                if (available !== null && !moreMenu.hidden) syncStashEntries();
+            });
+        }
     });
 
     // 在编辑器中打开 / 便签管理 / 收纳进快捷面板：与右键菜单是同三个入口。
@@ -854,22 +859,25 @@ async function openManager() {
 
 /** 「收纳进快捷面板」此刻是否可用：Chord 总开关与快捷面板条目都开着才有。 */
 let stashAllowed = false;
+let stashRequest = 0;
 
 /**
  * 向宿主现查收纳指令是否可用，每次打开菜单都问——开关在菜单关着的时候变了，
  * 下次打开就是新的。窗口已经换给别的便签时，迟到的答案作废。
- * @returns {Promise<boolean>}
+ * @returns {Promise<boolean|null>} null 表示请求已过期
  */
 function refreshStashAvailability() {
     const id = stickyId;
+    const generation = stickyGeneration;
+    const request = ++stashRequest;
+    stashAllowed = false;
     if (!id) return Promise.resolve(false);
     return quickPanelDesktopNote(id, {kind: "status"})
+        .catch(() => null)
         .then(status => {
-            stashAllowed = id === stickyId && status?.stashable === true;
+            if (request !== stashRequest || generation !== stickyGeneration || id !== stickyId) return null;
+            stashAllowed = status?.stashable === true;
             return stashAllowed;
-        }, () => {
-            if (id === stickyId) stashAllowed = false;
-            return false;
         });
 }
 
@@ -958,7 +966,7 @@ let closeInFlight = null;
  * P0-1：close 排在 mutation 队列尾部，等此前发起的 saveContent / saveGeometry
  * 全部完成；revision 与正文到轮到它时才读，用的就是那些写入之后的值。
  *
- * @returns {Promise<"success"|"conflict"|"error"|"stale">} 给窗口关闭请求的 ack 用
+ * @returns {Promise<"success"|"conflict"|"error"|"stale">}
  */
 function closeSticky() {
     if (!closeInFlight) {
@@ -1005,20 +1013,28 @@ async function closeStickyOnce() {
                     console.log("[sticky] 便签已关闭（已保存并收起）");
                     applyRevision(result?.updatedAt);
                     pendingContent = null;
-                    hideWindow();
                 }
                 return "success";
             } catch (e) {
                 if (gen !== stickyGeneration) return "stale";
                 // 失败：窗口与内容都不动，把原因告诉用户。
                 const err = normalizeError(e);
+                const savedRevision = err.detail?.updatedAt;
+                if (err.code === "note_hide_failed" && Number.isSafeInteger(savedRevision)) {
+                    applyRevision(savedRevision);
+                    pendingContent = null;
+                }
                 console.error(`[sticky] 关闭便签失败 [${err.code}]: ${err.message}`);
-                showError(hostErrorText(e) ?? panelText("noteActionFailed"));
+                const text = hostErrorText(e);
+                if (text) showError(text);
                 return err.code === "conflict" ? "conflict" : "error";
             }
         });
     } finally {
         if (surface) surface.inert = false;
+    }
+    if (outcome !== "success" && outcome !== "stale" && pendingContent !== null && saveTimer === null) {
+        scheduleSave();
     }
     // 编辑区被锁过一下，焦点掉了：便签还留在这个窗口里的话把它还回去。
     if (outcome !== "success" && outcome !== "stale" && stickyId === id) focusEditor();
@@ -1288,19 +1304,19 @@ function showContextMenu(x, y) {
         contextItem(t("menu.stickyManager"), () => void openManager()),
     );
 
-    // 收纳进快捷面板：先按上一次的答案显示，宿主的新答案到了再改正。
+    // 本次门禁返回后展示收纳项，避免显示开关切换前或上一张便签的答案。
     const noteId = stickyId;
     const stash = contextItem(panelText("stashNote"), () => void stashFromMenu(noteId));
-    stash.hidden = !stashAllowed;
+    stash.hidden = true;
     stash.disabled = panelHideBusy;
     menu.append(stash);
 
     rootEl.appendChild(menu);
     placeContextMenu(menu);
     contextMenuEl = menu;
-    void refreshStashAvailability().then(() => {
-        if (contextMenuEl !== menu) return;
-        stash.hidden = !stashAllowed;
+    void refreshStashAvailability().then(available => {
+        if (available === null || contextMenuEl !== menu) return;
+        stash.hidden = !available;
         placeContextMenu(menu);
     });
 }
@@ -1341,19 +1357,10 @@ function makeSeparator() {
 
 /**
  * 后端 CloseRequested（Alt+F4 / 任务栏关闭）调用的前端入口，与 `×`、`Esc` 是同一条路径：
- * 保存最后一版正文并收起。带 requestId 的 request/ack 协议：
- * - 后端 eval 传入 requestId，前端 closeSticky() 完成后 invoke sticky_close_ack 回传结果
- * - ack 区分 success/conflict/error，后端收到任何有效 ack 都取消超时降级
- * - conflict / error 时前端保持窗口可见，后端不降级覆盖
+ * 保留请求时的便签 ID，预热窗口复用后的旧请求直接丢弃。
  */
-window.__stickyRequestClose = function (requestId) {
-    const ack = outcome => invoke("sticky_close_ack", {requestId, outcome}).catch(() => {});
-    return closeSticky()
-        .then(outcome => ack(outcome === "conflict" || outcome === "error" ? outcome : "success"))
-        .catch((e) => {
-            console.error("[sticky] 关闭便签时出错:", e);
-            return ack("error");
-        });
+window.__stickyRequestClose = function (id) {
+    if (id === stickyId) return closeSticky();
 };
 
 /**

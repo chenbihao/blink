@@ -75,6 +75,17 @@ export class ImageEditorSession {
         this.ownsScreenshotSession = true;
     }
 
+    /** 图片解码前也能按会话取消。底图就绪前保持 active 为 false。 */
+    bindHostSession(binding) {
+        if (typeof binding?.sessionRef !== 'string' || !binding.sessionRef
+            || !Number.isSafeInteger(binding.generation) || !COMMIT_TARGETS.includes(binding.target)) {
+            throw new TypeError('图片编辑会话缺少宿主下发的会话身份或提交目标');
+        }
+        this.sessionRef = binding.sessionRef;
+        this.generation = binding.generation;
+        this.commitTargetKind = binding.target;
+    }
+
     /**
      * @param {string} source 图片来源（IMAGE_SOURCE）
      * @param {HTMLCanvasElement} baseCanvas 会话底图
@@ -92,10 +103,12 @@ export class ImageEditorSession {
         }
         const binding = options.binding;
         // 长截图仍属于截图会话，走截图输出；其余来源的确认要回到宿主认得的会话里。
-        if (source !== IMAGE_SOURCE.LONG_SCREENSHOT
-            && (typeof binding?.sessionRef !== 'string' || !binding.sessionRef
-                || !Number.isSafeInteger(binding.generation) || !COMMIT_TARGETS.includes(binding.target))) {
-            throw new TypeError('图片编辑会话缺少宿主下发的会话身份或提交目标');
+        if (source !== IMAGE_SOURCE.LONG_SCREENSHOT) {
+            this.bindHostSession(binding);
+        } else {
+            this.sessionRef = null;
+            this.generation = 0;
+            this.commitTargetKind = null;
         }
         this.epoch = (this.epoch || 0) + 1;
         this.source = source;
@@ -103,8 +116,5 @@ export class ImageEditorSession {
         this.screenX = Number.isFinite(options.screenX) ? options.screenX : 0;
         this.screenY = Number.isFinite(options.screenY) ? options.screenY : 0;
         this.ownsScreenshotSession = source === IMAGE_SOURCE.LONG_SCREENSHOT;
-        this.sessionRef = binding?.sessionRef ?? null;
-        this.generation = binding?.generation ?? 0;
-        this.commitTargetKind = binding?.target ?? null;
     }
 }

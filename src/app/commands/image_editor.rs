@@ -5,7 +5,7 @@
 //! 分类展示，不解析中文 message）。
 //!
 //! 图片经 raw IPC 直传（PNG 字节不走 JSON）；会话身份走请求头 `session-ref` /
-//! `generation`——图片没能载入时前端没有会话身份可带，此时只用于取消收尾。
+//! `generation`。前端在图片加载前绑定会话身份，加载失败也可以按身份取消。
 //!
 //! - `commit_image_editor`：确认，按会话内保存的提交目标写入；
 //! - `image_editor_copy` / `image_editor_pin` / `image_editor_save`：显式输出，复用
@@ -50,24 +50,23 @@ fn png_from(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, CommandError> 
         .map_err(|detail| CommandError::new("invalid_args", detail, false))
 }
 
-/// 请求头里的会话身份：`session-ref` 缺失表示请求不来自已绑定的会话。
-fn session_key(headers: &tauri::http::HeaderMap) -> Result<Option<SessionKey>, CommandError> {
+fn session_key(headers: &tauri::http::HeaderMap) -> Result<SessionKey, CommandError> {
     let Some(session_ref) = headers
         .get("session-ref")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
     else {
-        return Ok(None);
+        return Err(ImageEditorError::StaleSession.into_command_error());
     };
     let generation = headers
         .get("generation")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| CommandError::new("invalid_args", "缺少会话代次", false))?;
-    Ok(Some(SessionKey {
+    Ok(SessionKey {
         session_ref: session_ref.to_string(),
         generation,
-    }))
+    })
 }
 
 /// 显式输出的失败投影：会话失效沿用同一码；输出本身失败按各命令的方式说明。
@@ -90,9 +89,7 @@ pub async fn commit_image_editor(
 ) -> Result<(), CommandError> {
     editor_window(&window)?;
     let service = service(window.app_handle())?;
-    let key = session_key(request.headers())?.ok_or_else(|| {
-        CommandError::new("stale_session", "编辑会话已失效", false)
-    })?;
+    let key = session_key(request.headers())?;
     let png = png_from(&request)?;
     tracing::info!(
         session_ref = %key.session_ref,
@@ -118,7 +115,7 @@ pub async fn image_editor_copy(
     let png = png_from(&request)?;
     let bytes = png.len();
     service
-        .output(key.as_ref(), async move {
+        .output(&key, async move {
             // 以用户来源写入：不借用截图来源标记。
             write_png(png, ClipboardWriteSource::User)
                 .await
@@ -146,7 +143,7 @@ pub async fn image_editor_pin(
     let png = png_from(&request)?;
     let show_translating = header_opt_bool(request.headers(), "show-translating").unwrap_or(false);
     service
-        .output(key.as_ref(), async move {
+        .output(&key, async move {
             let env = app
                 .state::<Arc<crate::app::domain_env::TauriDomainEnv>>()
                 .inner()
@@ -181,7 +178,7 @@ pub async fn image_editor_save(
     let png = png_from(&request)?;
     let path = header_opt_string(request.headers(), "path");
     service
-        .output(key.as_ref(), async move {
+        .output(&key, async move {
             // 另存为的原生模态对话框阻塞到用户答复为止：挪到 blocking pool。
             let dialog_app = app.clone();
             tokio::task::spawn_blocking(move || {
@@ -215,15 +212,11 @@ pub async fn image_editor_cancel(
 ) -> Result<(), CommandError> {
     editor_window(&window)?;
     let service = service(window.app_handle())?;
-    let key = match session_ref {
-        Some(session_ref) => Some(SessionKey {
-            session_ref,
-            generation: generation
-                .ok_or_else(|| CommandError::new("invalid_args", "缺少会话代次", false))?,
-        }),
-        None => None,
+    let (Some(session_ref), Some(generation)) = (session_ref, generation) else {
+        return Err(ImageEditorError::StaleSession.into_command_error());
     };
-    tracing::info!(session_ref = ?key.as_ref().map(|key| &key.session_ref), "用户图片编辑已取消");
-    service.cancel(key.as_ref()).await;
+    let key = SessionKey { session_ref, generation };
+    tracing::debug!(%key.session_ref, key.generation, "用户请求取消图片编辑");
+    service.cancel(&key).await;
     Ok(())
 }

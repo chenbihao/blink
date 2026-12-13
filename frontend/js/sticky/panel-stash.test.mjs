@@ -38,6 +38,7 @@ function setup() {
         closeGate: null, readGate: null, outcome: {kind: "collapsed", updatedAt: 8}};
     const answers = [];
     const context = {
+        window: {},
         stickyId: "note", stickyNote: {visible: true}, isLoading: false, editorLeaseActive: false, tiptapEditor: null,
         textareaEl: editor, contextMenuEl: null, geometryTimer: null, SAVE_DEBOUNCE_MS: 500,
         setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
@@ -83,6 +84,7 @@ function setup() {
         section("function scheduleSave()", "// ── 颜色面板"),
         section("/** 正在进行的关闭", "/**\n * 显示错误反馈（便签窗口内）。"),
         section("let panelHideBusy", "function showContextMenu"),
+        section("window.__stickyRequestClose =", "/**\n * 应用退出时"),
         "stickyUpdatedAt = 7; ({scheduleSave, flushSave, stashInQuickPanel, closeSticky, hidePopups});",
     ].join("\n"), context);
     return {api, context, state, editor, timers, writes, closes, hides, errors, answers, focused: () => focused};
@@ -142,7 +144,7 @@ test("what the host refuses is said in so many words; a request that is no longe
     }
 });
 
-test("closing saves the last edits with the revision it has when its turn comes, then hides the window", async () => {
+test("closing saves the last edits with the current revision and leaves window visibility to the host", async () => {
     // A save the host has not answered yet is ahead of the close in the queue.
     const {api, state, timers, writes, closes, hides} = setup();
     state.writeGate = gate();
@@ -155,7 +157,7 @@ test("closing saves the last edits with the revision it has when its turn comes,
     assert.deepEqual(writes, [{id: "note", content: "Draft", revision: 7}]);
     assert.deepEqual(closes, [{id: "note", content: "Draft", revision: 8}], "the revision is the one the earlier save brought back");
     assert.equal(await closing, "success");
-    assert.deepEqual([hides, timers.size], [["note"], 0], "the window is put away and no debounced save is left behind");
+    assert.deepEqual([hides, timers.size], [[], 0], "a late reply must not hide a reopened window");
 
     // The debounced edits of the next round go with the close itself.
     const next = setup();
@@ -191,16 +193,29 @@ test("a close the host refuses keeps the window and its content, says why, and a
     assert.deepEqual(failed.hides, []);
 });
 
+test("after the host saves the body but cannot hide, retry uses the saved revision", async () => {
+    const {api, state, closes, errors} = setup();
+    api.scheduleSave();
+    state.closeError = {code: "note_hide_failed", message: "hide failed", detail: {updatedAt: 12}};
+    assert.equal(await api.closeSticky(), "error");
+    assert.deepEqual(errors, ["noteHideFailed"]);
+    state.closeError = null;
+    assert.equal(await api.closeSticky(), "success");
+    assert.deepEqual(closes.map(close => close.revision), [7, 12]);
+});
+
 test("×, Esc and a window-close request that arrive together are one close", async () => {
-    const {api, state, closes, hides} = setup();
+    const {api, context, state, closes, hides} = setup();
     state.closeGate = gate();
     const first = api.closeSticky();
     const second = api.closeSticky();
+    assert.equal(context.window.__stickyRequestClose("previous"), undefined);
+    assert.equal(context.window.__stickyRequestClose("note"), first);
     assert.equal(second, first, "the same close, not another one queued behind it");
     state.closeGate.resolve();
     assert.equal(await first, "success");
     assert.equal(await api.closeSticky(), "success", "a close asked for after the first is done is a new one");
-    assert.deepEqual([closes.length, hides], [2, ["note", "note"]]);
+    assert.deepEqual([closes.length, hides], [2, []]);
 });
 
 test("a hide the panel asked for is declined without a word when this window no longer shows the note, or another hide is on its way", async () => {

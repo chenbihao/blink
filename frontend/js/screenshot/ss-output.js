@@ -656,8 +656,11 @@ export function doCancel() {
     // body 的编辑器标记兜底——编辑器会话中的拖选中断（abortSelectionInteraction）
     // 曾把 source 翻写成 screenshot，导致取消走截图分支、绕过 restore_demoted_pin。
     if (cancelIsImageEditorSession(source, document.body.classList.contains('image-editor-mode'))) {
+        const binding = ss.editorSession.binding;
+        // 取消可能发生在图片解码或 DPI 稳定前，迟到的回调不能重新打开画布。
+        ss._loadGen++;
         cleanupCanvasVisuals();
-        return imageEditorCancel(ss.editorSession.binding).then(() => true, e => {console.error('[image-editor] cancel 失败', e); return false;});
+        return imageEditorCancel(binding).then(() => true, e => {console.error('[image-editor] cancel 失败', e); return false;});
     } else if (ss.isAnnotating) {
         cleanupCanvasVisuals();
         return screenshotCancel().then(() => true, e => {console.error('[screenshot] screenshotCancel 失败', e); return false;});

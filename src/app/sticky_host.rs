@@ -25,7 +25,8 @@ use tokio::sync::oneshot;
 use crate::app::window_orchestrator::on_ui;
 use crate::domain::event_names::EventNames;
 use crate::domain::sticky::{
-    StickyCloseOutcome, StickyError, StickyNote, StickyService, StickyWorkflowError,
+    StickyChangeSource, StickyCloseOutcome, StickyError, StickyNote, StickyService,
+    StickyWorkflowError,
 };
 use crate::infra::platform::window::{
     get_sticky_window, hide_sticky_window, release_sticky_window, show_sticky_window,
@@ -39,6 +40,8 @@ pub(crate) enum StickyHostError {
     SaveFailed,
     /// 窗口没能收起，持久化状态已回滚：桌面内容不动，可重试。
     HideFailed,
+    /// 正文已落盘，前端重试关闭时须使用这个 revision。
+    CloseHideFailed { updated_at: i64 },
     /// 窗口没能放到桌面：持久化状态已回滚，可重试。
     ShowFailed,
     /// Chord 总开关或快捷面板条目已关闭，收纳指令不可用。
@@ -55,7 +58,7 @@ impl StickyHostError {
             Self::Sticky(StickyError::NotFound { .. }) => "not_found",
             Self::Sticky(StickyError::Conflict { .. }) => "conflict",
             Self::Sticky(StickyError::Db { .. }) | Self::SaveFailed => "note_save_failed",
-            Self::HideFailed => "note_hide_failed",
+            Self::HideFailed | Self::CloseHideFailed { .. } => "note_hide_failed",
             Self::ShowFailed => "note_show_failed",
             Self::StashUnavailable => "note_stash_unavailable",
             Self::Expired => "old_session",
@@ -119,29 +122,42 @@ async fn set_visibility(
 /// 编辑器可能正在写它，保存仍写同一条便签。
 pub(crate) async fn close_sticky(
     app: &AppHandle,
+    caller: &str,
     id: &str,
     final_content: String,
     expected_updated_at: i64,
 ) -> Result<StickyCloseOutcome, StickyHostError> {
+    let state = app.state::<NoteHides>();
+    let _transition = state.transition.lock().await;
+    if !get_sticky_window(app, id).is_some_and(|window| window.label() == caller) {
+        return Err(StickyHostError::Expired);
+    }
     let service = service(app)?;
-    let outcome = if editor_holds_lease(app, id) {
-        service.get_existing_note(id).await?;
-        let updated_at = commit_collapse(app, id, None).await?;
-        StickyCloseOutcome::Collapsed { updated_at }
-    } else {
-        service
-            .close_note(id, &final_content, expected_updated_at)
-            .await?
-    };
+    if editor_holds_lease(app, id) {
+        let updated_at = commit_collapse_locked(app, id, None).await?;
+        return Ok(StickyCloseOutcome::Collapsed { updated_at });
+    }
+    let was_visible = service.get_existing_note(id).await?.visible;
+    let outcome = service.close_note(id, &final_content, expected_updated_at).await?;
 
     match outcome {
         StickyCloseOutcome::Collapsed { updated_at } => {
+            if updated_at != expected_updated_at {
+                let _ = app.emit(
+                    EventNames::STICKY_CONTENT_CHANGED,
+                    serde_json::json!({
+                        "stickyId": id,
+                        "source": StickyChangeSource::UserWindow.as_str(),
+                        "updatedAt": updated_at,
+                    }),
+                );
+            }
             // 保存与收起已在一次提交里完成；窗口收起失败时把可见性放回桌面。
             let note_id = id.to_owned();
             if let Err(error) = hide_on_ui(app, note_id).await {
                 tracing::warn!(sticky_id = %id, %error, "便签已关闭但窗口未能收起，回滚可见性");
-                let _ = set_visibility(app, id, true, None).await;
-                return Err(StickyHostError::HideFailed);
+                rollback_visibility(app, id, was_visible).await;
+                return Err(StickyHostError::CloseHideFailed { updated_at });
             }
             emit_visibility(app, id, false);
             Ok(StickyCloseOutcome::Collapsed { updated_at })
@@ -174,15 +190,18 @@ pub(crate) async fn close_sticky(
 /// 再按那个 revision 提交；窗口不在桌面上时没有未保存的正文，直接提交。
 /// 返回收起后的 revision。
 pub(crate) async fn hide_note(app: &AppHandle, id: &str) -> Result<i64, StickyHostError> {
-    service(app)?.get_existing_note(id).await?;
-    let Some(window) =
-        get_sticky_window(app, id).filter(|window| window.is_visible().unwrap_or(false))
-    else {
-        return commit_collapse(app, id, None).await;
-    };
-
     let hides = app.state::<NoteHides>();
-    let (request, reply) = hides.begin(id, window.label())?;
+    let (window, request, mut reply) = {
+        let _transition = hides.transition.lock().await;
+        service(app)?.get_existing_note(id).await?;
+        let Some(window) =
+            get_sticky_window(app, id).filter(|window| window.is_visible().unwrap_or(true))
+        else {
+            return commit_collapse_locked(app, id, None).await;
+        };
+        let (request, reply) = hides.begin(id, window.label())?;
+        (window, request, reply)
+    };
     let outcome = async {
         app.emit_to(
             window.label(),
@@ -193,13 +212,13 @@ pub(crate) async fn hide_note(app: &AppHandle, id: &str) -> Result<i64, StickyHo
             tracing::warn!(sticky_id = %id, %error, "未能通知桌面便签窗口保存并收起");
             StickyHostError::HideFailed
         })?;
-        // 窗口保存得慢（或干脆没回应）时不替它提交：便签留在桌面上，可以再试。
-        match tokio::time::timeout(Duration::from_secs(8), reply).await {
-            // 窗口回了话：保存成功带着新的 revision，保存失败原样带回来。
-            Ok(Ok(outcome)) => outcome,
-            // 超时，或窗口没回话就被复用给了别的便签：便签留在桌面上。
-            Ok(Err(_)) | Err(_) => Err(StickyHostError::HideFailed),
+        // 已经开始提交时，等待真实结果，避免超时提示之后窗口又突然被收起。
+        match tokio::time::timeout(Duration::from_secs(8), &mut reply).await {
+            Ok(outcome) => outcome,
+            Err(_) if hides.abandon(request) => return Err(StickyHostError::HideFailed),
+            Err(_) => reply.await,
         }
+        .unwrap_or(Err(StickyHostError::HideFailed))
     }
     .await;
     hides.abandon(request);
@@ -213,6 +232,34 @@ pub(crate) async fn hide_note(app: &AppHandle, id: &str) -> Result<i64, StickyHo
 pub(crate) async fn commit_collapse(
     app: &AppHandle,
     id: &str,
+    revision: i64,
+) -> Result<i64, StickyHostError> {
+    let state = app.state::<NoteHides>();
+    let _transition = state.transition.lock().await;
+    commit_collapse_locked(app, id, Some(revision)).await
+}
+
+pub(crate) async fn finish_hide_request(
+    app: &AppHandle,
+    id: &str,
+    caller: &str,
+    request: u64,
+    revision: Option<i64>,
+) -> Result<i64, StickyHostError> {
+    let state = app.state::<NoteHides>();
+    let _transition = state.transition.lock().await;
+    let reply = state.resolve(request, id, caller)?;
+    let result = match revision {
+        Some(revision) => commit_collapse_locked(app, id, Some(revision)).await,
+        None => Err(StickyHostError::SaveFailed),
+    };
+    let _ = reply.send(result.clone());
+    result
+}
+
+async fn commit_collapse_locked(
+    app: &AppHandle,
+    id: &str,
     revision: Option<i64>,
 ) -> Result<i64, StickyHostError> {
     let service = service(app)?;
@@ -221,9 +268,7 @@ pub(crate) async fn commit_collapse(
     let note_id = id.to_owned();
     if let Err(error) = hide_on_ui(app, note_id).await {
         tracing::warn!(sticky_id = %id, %error, "便签窗口未能收起，回滚可见性");
-        if let Err(rollback) = set_visibility(app, id, note.visible, Some(updated_at)).await {
-            tracing::warn!(sticky_id = %id, error = %rollback, "便签可见性回滚失败");
-        }
+        rollback_visibility(app, id, note.visible).await;
         return Err(StickyHostError::HideFailed);
     }
     emit_visibility(app, id, false);
@@ -235,10 +280,21 @@ pub(crate) async fn commit_collapse(
 /// 已在桌面的便签只聚焦原窗口：不重设几何、不重载内容，编辑到一半的不受影响。
 /// 收起的便签按库里的几何放回（它被收起期间位置可能已被改过）。
 pub(crate) async fn show_note(app: &AppHandle, id: &str) -> Result<i64, StickyHostError> {
+    show_note_positioned(app, id, false).await
+}
+
+pub(crate) async fn show_note_positioned(
+    app: &AppHandle,
+    id: &str,
+    at_cursor: bool,
+) -> Result<i64, StickyHostError> {
+    let state = app.state::<NoteHides>();
+    let _transition = state.transition.lock().await;
+    state.supersede(id);
     let service = service(app)?;
     let note = service.get_existing_note(id).await?;
     if note.visible {
-        return bring_to_desktop(app, &note)
+        return bring_to_desktop(app, &note, at_cursor)
             .await
             .map(|_| note.updated_at)
             .map_err(|error| {
@@ -248,15 +304,43 @@ pub(crate) async fn show_note(app: &AppHandle, id: &str) -> Result<i64, StickyHo
     }
 
     let updated_at = set_visibility(app, id, true, None).await?;
-    if let Err(error) = bring_to_desktop(app, &note).await {
+    if let Err(error) = bring_to_desktop(app, &note, at_cursor).await {
         tracing::warn!(sticky_id = %id, %error, "便签窗口未能放到桌面，回滚可见性");
-        if let Err(rollback) = set_visibility(app, id, false, Some(updated_at)).await {
-            tracing::warn!(sticky_id = %id, error = %rollback, "便签可见性回滚失败");
-        }
+        rollback_visibility(app, id, false).await;
         return Err(StickyHostError::ShowFailed);
     }
     emit_visibility(app, id, true);
     Ok(updated_at)
+}
+
+/// 显隐操作由宿主串行，回滚只改可见性，保留期间来自编辑器的新正文版本。
+async fn rollback_visibility(app: &AppHandle, id: &str, visible: bool) {
+    if let Err(error) = set_visibility(app, id, visible, None).await {
+        tracing::warn!(sticky_id = %id, %error, "便签可见性回滚失败");
+    }
+}
+
+/// 启动恢复与手动显隐串行。恢复列表可能已过期，按锁内读到的当前状态决定。
+pub(crate) async fn restore_visible_note(app: &AppHandle, id: &str) -> Result<bool, StickyHostError> {
+    let state = app.state::<NoteHides>();
+    let _transition = state.transition.lock().await;
+    let note = service(app)?.get_existing_note(id).await?;
+    if !note.visible || note.width < 120 || note.height < 80 {
+        return Ok(false);
+    }
+    on_ui(app, move |app| {
+        if !get_sticky_window(app, &note.id)
+            .is_some_and(|window| window.is_visible().unwrap_or(false))
+        {
+            show_at_note_geometry(app, &note, false)?;
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!(sticky_id = %id, %error, "便签启动恢复失败");
+        StickyHostError::ShowFailed
+    })
 }
 
 /// 在 UI 线程上把便签窗口收起；调度失败与窗口操作失败都算失败。
@@ -275,7 +359,7 @@ fn emit_visibility(app: &AppHandle, id: &str, visible: bool) {
 }
 
 /// 把便签窗口带到桌面。`note` 是调用前的状态：还在桌面上的只聚焦原窗口。
-async fn bring_to_desktop(app: &AppHandle, note: &StickyNote) -> Result<(), String> {
+async fn bring_to_desktop(app: &AppHandle, note: &StickyNote, at_cursor: bool) -> Result<(), String> {
     let note = note.clone();
     on_ui(app, move |app| {
         if note.visible
@@ -289,21 +373,25 @@ async fn bring_to_desktop(app: &AppHandle, note: &StickyNote) -> Result<(), Stri
             return focus_window(&window, &note.id);
         }
         // 收起的便签按库里的几何放回：它不在的这段时间里位置可能已被改过。
-        show_sticky_window(
-            app,
-            &note.id,
-            note.x,
-            note.y,
-            note.width,
-            note.height,
-            note.always_on_top,
-            false,
-        )?;
+        show_at_note_geometry(app, &note, at_cursor)?;
         let window =
             get_sticky_window(app, &note.id).ok_or_else(|| "window_missing".to_string())?;
         focus_window(&window, &note.id)
     })
     .await
+}
+
+fn show_at_note_geometry(app: &AppHandle, note: &StickyNote, at_cursor: bool) -> Result<(), String> {
+    let position = (note.x, note.y);
+    let (x, y) = if at_cursor && position == (0, 0) {
+        crate::infra::platform::window::compute_cursor_titlebar_position(note.width)
+            .unwrap_or(position)
+    } else {
+        position
+    };
+    show_sticky_window(
+        app, &note.id, x, y, note.width, note.height, note.always_on_top, false,
+    )
 }
 
 /// 把键盘焦点交给便签窗口。失败只记日志：窗口已经放到桌面，只是没能抢到前台。
@@ -334,6 +422,7 @@ pub(crate) async fn stash_enabled(app: &AppHandle) -> bool {
 /// 发起时的那个窗口。
 #[derive(Default)]
 pub(crate) struct NoteHides {
+    transition: tokio::sync::Mutex<()>,
     serial: AtomicU64,
     pending: Mutex<HashMap<u64, PendingHide>>,
 }
@@ -371,7 +460,7 @@ impl NoteHides {
     /// 取出回复通道。对不上编号、便签或窗口的回复都是过期的：那个请求已经结束，
     /// 或者窗口已经换成了别的便签。这样的回复不算是这次请求的答案——请求原样留着，
     /// 等发起时的那个窗口来回话。
-    pub(crate) fn resolve(
+    fn resolve(
         &self,
         request: u64,
         note: &str,
@@ -389,8 +478,19 @@ impl NoteHides {
     }
 
     /// 请求已结束（无论以哪种方式），不再等它的回复。
-    fn abandon(&self, request: u64) {
-        self.pending.lock().unwrap().remove(&request);
+    fn abandon(&self, request: u64) -> bool {
+        self.pending.lock().unwrap().remove(&request).is_some()
+    }
+
+    /// 一次较新的放出意图使这条便签仍在等回复的收起失效。
+    fn supersede(&self, note: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        let request = pending.iter()
+            .find(|(_, item)| item.note == note)
+            .map(|(&id, _)| id);
+        if let Some(item) = request.and_then(|id| pending.remove(&id)) {
+            let _ = item.reply.send(Err(StickyHostError::Expired));
+        }
     }
 }
 
@@ -476,6 +576,19 @@ mod tests {
         );
         // 同一条便签可以立刻重新发起。
         assert!(hides.begin("sticky_1", "sticky-spare-0").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_new_show_invalidates_only_that_notes_pending_hide() {
+        let hides = NoteHides::default();
+        let (request, reply) = hides.begin("first", "sticky-spare-0").unwrap();
+        let (other, _other_reply) = hides.begin("second", "sticky-spare-1").unwrap();
+
+        hides.supersede("first");
+
+        assert_eq!(settled(reply).await, Settled::Failed("expired"));
+        assert!(hides.resolve(request, "first", "sticky-spare-0").is_err());
+        assert!(hides.resolve(other, "second", "sticky-spare-1").is_ok());
     }
 
     #[test]

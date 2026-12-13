@@ -151,41 +151,10 @@ pub async fn show_sticky_window_cmd(
     sticky_id: String,
     at_cursor: Option<bool>,
 ) -> Result<(), String> {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    let note = svc
-        .get_note(&sticky_id)
+    sticky_host::show_note_positioned(&app, &sticky_id, at_cursor.unwrap_or(false))
         .await
-        .ok_or_else(|| format!("便签不存在: {sticky_id}"))?;
-
-    svc.set_visible(&sticky_id, true)
-        .await
-        .map_err(|e: crate::domain::sticky::StickyError| e.to_string())?;
-    let _ = app.emit(
-        EventNames::STICKY_VISIBILITY_CHANGED,
-        serde_json::json!({ "stickyId": sticky_id, "visible": true }),
-    );
-
-    // 0.18.4：主窗口唤起的新便签（x=0,y=0）定位到鼠标处
-    let (x, y) = if at_cursor.unwrap_or(false) && note.x == 0 && note.y == 0 {
-        crate::infra::platform::window::compute_cursor_titlebar_position(note.width)
-            .unwrap_or((note.x, note.y))
-    } else {
-        (note.x, note.y)
-    };
-
-    // 创建/显示窗口（用户主动操作，需要聚焦）
-    crate::infra::platform::window::show_sticky_window(
-        &app,
-        &sticky_id,
-        x,
-        y,
-        note.width,
-        note.height,
-        note.always_on_top,
-        true, // 0.16.11：用户操作需要聚焦
-    )?;
-
-    Ok(())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// 打开便签管理（0.31.9）：快捷面板的便签栏。
@@ -224,16 +193,18 @@ pub async fn open_sticky_manager(
 /// 失败走结构化 `CommandError`（conflict / not_found / window_error …），窗口内容保留。
 #[tauri::command]
 pub async fn close_sticky_note(
-    app: AppHandle,
+    window: WebviewWindow,
     id: String,
     final_content: String,
     expected_updated_at: Option<i64>,
 ) -> Result<StickyCloseOutcome, CommandError> {
     let expected_updated_at = expected_updated_at
         .ok_or_else(|| CommandError::new("invalid_args", "便签还没加载完，请稍后再试", true))?;
-    sticky_host::close_sticky(&app, &id, final_content, expected_updated_at)
-        .await
-        .map_err(CommandError::from)
+    sticky_host::close_sticky(
+        window.app_handle(), window.label(), &id, final_content, expected_updated_at,
+    )
+    .await
+    .map_err(CommandError::from)
 }
 
 /// 0.18.3 N+1：前端 preheat init 完成后调用，通知后端 spare 已就绪。
@@ -244,33 +215,4 @@ pub async fn close_sticky_note(
 pub async fn sticky_spare_ready(window: tauri::Window) {
     let label = window.label().to_string();
     crate::infra::platform::window::mark_spare_ready(&label);
-}
-
-/// P0-2：前端 closeSticky() 完成后 invoke 此命令通知后端取消超时降级。
-///
-/// `request_id` 与 CloseRequested 时 eval 传入的 id 一致。
-/// `outcome` 为 "success" | "conflict" | "error"。
-#[tauri::command]
-pub async fn sticky_close_ack(
-    _app: AppHandle,
-    request_id: u64,
-    outcome: String,
-    message: Option<String>,
-) -> Result<(), String> {
-    tracing::debug!(
-        request_id,
-        outcome = %outcome,
-        message = ?message,
-        "sticky_close_ack: 收到前端关闭 ack"
-    );
-    // P0-2：通过全局 ack channel 注册表触发信号，取消超时降级。
-    // 不走 Tauri 事件系统（AppHandle 不支持 listen/unlisten）。
-    let signalled = crate::infra::platform::window::signal_sticky_close_ack(request_id);
-    if !signalled {
-        tracing::debug!(
-            request_id,
-            "sticky_close_ack: 无匹配的等待 channel（可能已超时降级或重复 ack）"
-        );
-    }
-    Ok(())
 }

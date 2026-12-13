@@ -1128,6 +1128,7 @@ function loadEditorImage(source, binding = null) {
         throw new TypeError(`不支持的用户图片来源: ${source}`);
     }
     document.body.classList.add('image-editor-mode');
+    ss.editorSession.bindHostSession(binding);
     loadEditorConfig(false);
     ss.errorHint.classList.add('hidden');
     ss.errorHint.classList.remove('ss-toast-error');

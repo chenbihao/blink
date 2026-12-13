@@ -154,14 +154,14 @@ async fn opening_binds_a_session_with_its_commit_target() {
     assert_eq!(bound.0.generation, 1);
 
     // 会话标识随编辑器窗口复用而更新：下一次打开是新身份。
-    sessions.cancel(Some(&bound.0), &*host).await;
+    sessions.cancel(&bound.0, &*host).await;
     bounded(sessions.open(PNG.to_vec(), EditorSource::Clipboard, clipboard(), &*host)).await.unwrap();
     let again = host.shown.lock().unwrap()[1].clone();
     assert_eq!(again.0.generation, 2);
     assert_ne!(again.0.session_ref, bound.0.session_ref);
     assert_eq!((again.2, again.3.clone()), ("clipboard", None));
 
-    sessions.cancel(Some(&again.0), &*host).await;
+    sessions.cancel(&again.0, &*host).await;
     bounded(sessions.open(PNG.to_vec(), EditorSource::Pin("pin-1"), pin(9), &*host)).await.unwrap();
     let from_pin = host.shown.lock().unwrap()[2].clone();
     assert_eq!((from_pin.2, from_pin.3.clone()), ("pin", Some("pin-1".into())));
@@ -347,7 +347,7 @@ async fn requests_from_an_ended_or_replaced_session_are_rejected() {
         .await
         .unwrap();
     let first = host.current().unwrap();
-    bounded(sessions.cancel(Some(&first), &*host)).await;
+    bounded(sessions.cancel(&first, &*host)).await;
 
     // 旧窗口的确认晚到：会话已结束。
     assert_eq!(
@@ -371,7 +371,7 @@ async fn requests_from_an_ended_or_replaced_session_are_rejected() {
         ImageEditorError::StaleSession
     );
     let ran = AtomicBool::new(false);
-    let stale = bounded(sessions.output(Some(&first), &*host, async {
+    let stale = bounded(sessions.output(&first, &*host, async {
         ran.store(true, Ordering::SeqCst);
         Ok::<(), std::convert::Infallible>(())
     }))
@@ -392,7 +392,7 @@ async fn explicit_outputs_end_the_session_only_once_they_complete() {
     let editing = host.current().unwrap();
 
     // 用户在另存为对话框里按了取消：什么都没发生，编辑内容仍在。
-    let cancelled = bounded(sessions.output(Some(&editing), &*host, async {
+    let cancelled = bounded(sessions.output(&editing, &*host, async {
         Err::<(), _>("用户取消了保存")
     }))
     .await;
@@ -401,14 +401,14 @@ async fn explicit_outputs_end_the_session_only_once_they_complete() {
     assert_eq!(host.finish_count(), 0);
 
     // 写盘失败同样保留会话，可以再试或改用复制。
-    let failed = bounded(sessions.output(Some(&editing), &*host, async {
+    let failed = bounded(sessions.output(&editing, &*host, async {
         Err::<String, _>("disk full".to_string())
     }))
     .await;
     assert_eq!(failed, Err(OutputError::Failed("disk full".to_string())));
     assert!(sessions.is_active());
 
-    let saved = bounded(sessions.output(Some(&editing), &*host, async {
+    let saved = bounded(sessions.output(&editing, &*host, async {
         Ok::<_, std::convert::Infallible>(r"D:\pics\a.png".to_string())
     }))
     .await;
@@ -425,24 +425,24 @@ async fn a_late_cancel_does_not_close_a_newer_session() {
         .await
         .unwrap();
     let first = host.current().unwrap();
-    bounded(sessions.cancel(Some(&first), &*host)).await;
+    bounded(sessions.cancel(&first, &*host)).await;
     assert_eq!(host.finish_count(), 1);
 
     bounded(sessions.open(PNG.to_vec(), EditorSource::Stored, panel(2), &*host))
         .await
         .unwrap();
     // 旧会话的取消晚到：窗口里现在是新的编辑，不能被它关掉。
-    bounded(sessions.cancel(Some(&first), &*host)).await;
+    bounded(sessions.cancel(&first, &*host)).await;
     assert!(sessions.is_active());
     assert_eq!(host.finish_count(), 1);
 
-    // 不带身份的取消来自没有绑定会话的窗口（例如图片没能载入）：照常收尾。
-    bounded(sessions.cancel(None, &*host)).await;
+    let current = host.current().unwrap();
+    bounded(sessions.cancel(&current, &*host)).await;
     assert!(!sessions.is_active());
     assert_eq!(host.finish_count(), 2);
     // 已经没有会话时再取消：幂等。
-    bounded(sessions.cancel(None, &*host)).await;
-    assert_eq!(host.finish_count(), 3);
+    bounded(sessions.cancel(&current, &*host)).await;
+    assert_eq!(host.finish_count(), 2);
 }
 
 #[tokio::test]
@@ -453,14 +453,26 @@ async fn a_session_whose_window_was_closed_elsewhere_does_not_block_the_next_ope
         .await
         .unwrap();
     // 看门狗等收尾路径关掉了窗口、释放了载荷，会话槽还留着。
+    let orphan = host.current().unwrap();
     host.payload_alive.store(false, Ordering::SeqCst);
     assert!(sessions.is_active());
+    assert!(matches!(
+        bounded(sessions.commit(&orphan, PNG.to_vec(), &*host)).await,
+        Err(ImageEditorError::StaleSession)
+    ));
+    let output = bounded(sessions.output(&orphan, &*host, async {
+        panic!("遗留会话不能再写出图片");
+        #[allow(unreachable_code)]
+        Ok::<(), ()>(())
+    })).await;
+    assert_eq!(output, Err(OutputError::Stale));
+    bounded(sessions.cancel(&orphan, &*host)).await;
 
     let outcome = bounded(sessions.open(PNG.to_vec(), EditorSource::Stored, clipboard(), &*host))
         .await
         .unwrap();
     assert_eq!(outcome, OpenOutcome::Started, "遗留的会话不把新的打开判成已有会话");
-    assert_eq!(host.finish_count(), 1, "遗留会话按结束收尾");
+    assert_eq!(host.finish_count(), 0, "遗留会话不能隐藏复用窗口");
     assert_eq!(host.shown.lock().unwrap().len(), 2);
 }
 
@@ -480,7 +492,7 @@ async fn commit_and_cancel_are_serialized() {
     });
     let cancelling = tokio::spawn({
         let (sessions, host, editing) = (sessions.clone(), host.clone(), editing.clone());
-        async move { bounded(sessions.cancel(Some(&editing), &*host)).await }
+        async move { bounded(sessions.cancel(&editing, &*host)).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert!(!cancelling.is_finished(), "提交在途时取消不能先清掉会话");
@@ -555,11 +567,12 @@ async fn session_refs_are_opaque_and_unique() {
     let host = RecordingHost::new();
     let mut keys = Vec::new();
     for _ in 0..3 {
-        sessions.cancel(None, &*host).await;
         bounded(sessions.open(PNG.to_vec(), EditorSource::Stored, clipboard(), &*host))
             .await
             .unwrap();
-        keys.push(host.current().unwrap());
+        let key = host.current().unwrap();
+        sessions.cancel(&key, &*host).await;
+        keys.push(key);
     }
     let refs: std::collections::HashSet<String> =
         keys.iter().map(|key| key.session_ref.clone()).collect();

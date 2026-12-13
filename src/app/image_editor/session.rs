@@ -215,7 +215,10 @@ impl ImageEditorSessions {
         host: &dyn ImageEditorHost,
     ) -> Result<OpenOutcome, OpenImageEditorError> {
         let _gate = self.gate.lock().await;
-        self.release_orphaned(host).await;
+        if self.is_active() && !host.payload_alive() {
+            // 共享窗口可能已经进入截图流程，只回收图片编辑槽。
+            self.clear();
+        }
         let decision = {
             let guard = self.lock();
             decide_open(guard.as_ref().map(|live| &live.target), &target)
@@ -256,7 +259,7 @@ impl ImageEditorSessions {
             tracing::debug!(session_ref = %key.session_ref, "image editor commit: 重复确认，已写入过");
             return Ok(());
         }
-        let Some(target) = self.live_target(key) else {
+        let Some(target) = self.live_target(key).filter(|_| host.payload_alive()) else {
             return Err(ImageEditorError::StaleSession);
         };
         host.commit(&target, png).await?;
@@ -269,11 +272,9 @@ impl ImageEditorSessions {
     /// 会话内的显式输出（复制到剪贴板、另存为、钉图）：身份匹配才执行，输出
     /// 完成即结束会话。输出没有完成（含用户取消另存为）时会话保留。
     ///
-    /// `key` 为 `None` 表示请求不来自已绑定的会话（例如图片没能载入、前端没有
-    /// 会话身份）：按取消编辑器的收尾请求处理，作用于当前会话。
     pub(crate) async fn output<T, E, F>(
         &self,
-        key: Option<&SessionKey>,
+        key: &SessionKey,
         host: &dyn ImageEditorHost,
         output: F,
     ) -> Result<T, OutputError<E>>
@@ -281,9 +282,7 @@ impl ImageEditorSessions {
         F: Future<Output = Result<T, E>>,
     {
         let _gate = self.gate.lock().await;
-        if let Some(key) = key
-            && self.live_target(key).is_none()
-        {
+        if self.live_target(key).is_none() || !host.payload_alive() {
             return Err(OutputError::Stale);
         }
         let value = output.await.map_err(OutputError::Failed)?;
@@ -294,26 +293,14 @@ impl ImageEditorSessions {
 
     /// 取消：结束会话，不写入。带身份的迟到取消（会话已结束或已被别的来源
     /// 替换）不动当前会话——窗口里现在是别人的编辑。
-    pub(crate) async fn cancel(&self, key: Option<&SessionKey>, host: &dyn ImageEditorHost) {
+    pub(crate) async fn cancel(&self, key: &SessionKey, host: &dyn ImageEditorHost) {
         let _gate = self.gate.lock().await;
-        if let Some(key) = key
-            && self.live_target(key).is_none()
-        {
+        if self.live_target(key).is_none() || !host.payload_alive() {
             tracing::debug!(session_ref = %key.session_ref, "image editor cancel: 会话已失效，忽略迟到的取消");
             return;
         }
         self.clear();
         host.finish().await;
-    }
-
-    /// 窗口被别的收尾路径关掉（载荷已释放）后留下的会话槽：按结束处理，不让
-    /// 它把之后的每一次打开都判成“已有会话”。
-    async fn release_orphaned(&self, host: &dyn ImageEditorHost) {
-        if self.is_active() && !host.payload_alive() {
-            tracing::debug!("image editor session: 载荷已释放，回收遗留的会话");
-            self.clear();
-            host.finish().await;
-        }
     }
 
     fn last_committed(&self) -> std::sync::MutexGuard<'_, Option<SessionKey>> {

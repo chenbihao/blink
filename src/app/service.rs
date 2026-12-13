@@ -495,19 +495,9 @@ impl Service for StickyRecoveryService {
                     continue;
                 }
 
-                // 逐条恢复窗口，单条失败隔离
-                // focus=false：恢复路径不抢主窗口焦点
-                match crate::infra::platform::window::show_sticky_window(
-                    &app,
-                    &note.id,
-                    note.x,
-                    note.y,
-                    note.width,
-                    note.height,
-                    note.always_on_top,
-                    false,
-                ) {
-                    Ok(()) => restored += 1,
+                match crate::app::sticky_host::restore_visible_note(&app, &note.id).await {
+                    Ok(true) => restored += 1,
+                    Ok(false) => skipped += 1,
                     Err(e) => {
                         tracing::warn!(sticky_id = %note.id, error = %e, "便签窗口恢复失败，跳过");
                         skipped += 1;

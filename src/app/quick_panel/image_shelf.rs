@@ -399,17 +399,14 @@ pub(crate) async fn replace_panel_image(
         published();
         return Ok(());
     };
-    let label = live.label.clone();
     let target = live.label.clone();
     let refreshed = on_ui(app, move |app| {
         window::replace_pin_image(app, &target, live.session, live.pin_version, for_window)
     })
     .await;
     match refreshed {
-        Ok(window::PinReplace::Replaced) => {
-            if let Some(pin) = window::get_pin_snapshot(&label) {
-                advance_live(&state.image_shelf, id, saved.version, pin.version);
-            }
+        Ok(window::PinReplace::Replaced { version }) => {
+            advance_live(&state.image_shelf, id, saved.version, version);
         }
         // 面板里的新版本已经可读。窗口没跟上时关联留在原版本上：下一次钉回在
         // 同一窗口同步，旧版贴图回存则由版本校验拦下。
@@ -602,13 +599,13 @@ fn sync_live_pin(
     version: u64,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
-    match window::replace_pin_image(app, &live.label, live.session, live.pin_version, Arc::new(bytes)) {
-        Ok(window::PinReplace::Replaced) => {}
-        Ok(window::PinReplace::Gone) => return Err("sidebar_conflict".into()),
-        Err(error) => return Err(error),
-    }
-    let pin = window::get_pin_snapshot(&live.label).ok_or("image_restore_failed")?;
-    advance_live(shelf, id, version, pin.version);
+    let pin_version = match window::replace_pin_image(
+        app, &live.label, live.session, live.pin_version, Arc::new(bytes),
+    )? {
+        window::PinReplace::Replaced { version } => version,
+        window::PinReplace::Gone | window::PinReplace::Changed => return Err("sidebar_conflict".into()),
+    };
+    advance_live(shelf, id, version, pin_version);
     if let Some(window) = app.get_webview_window(&live.label)
         && window.is_visible().unwrap_or(false)
     {

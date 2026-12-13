@@ -218,11 +218,14 @@ test('取消只结束带身份的那次会话，不借用截图取消', async ()
     assert.equal(await doCancel(), true);
     assert.deepEqual(sent, [['image_editor_cancel', BINDING]]);
     assert.equal(cleaned, 1);
-    // 图片没能载入时没有身份可带：只报窗口。
+    // 底图尚未载入时，取消也要带上宿主绑定的身份。
     sent.length = 0;
     ss.editorSession.reset();
+    ss.editorSession.bindHostSession({...BINDING, target: COMMIT_TARGET.PIN});
+    const generation = ss._loadGen = 7;
     assert.equal(await doCancel(), true);
-    assert.deepEqual(sent, [['image_editor_cancel', null]]);
+    assert.deepEqual(sent, [['image_editor_cancel', BINDING]]);
+    assert.equal(ss._loadGen, generation + 1);
 });
 
 test('截图与长截图仍是截图会话：走截图输出，不带会话身份', async () => {

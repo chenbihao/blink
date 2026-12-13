@@ -10,7 +10,7 @@ use super::{
     require_panel,
     sidebar_store::{StagedImage, Tab},
 };
-use crate::app::sticky_host::{self, NoteHides, StickyHostError};
+use crate::app::sticky_host::{self, StickyHostError};
 use crate::domain::sticky::{StickyNote, StickyService, derive_sticky_title};
 use crate::infra::platform::window::get_sticky_window;
 use serde::{Deserialize, Serialize};
@@ -196,22 +196,17 @@ pub async fn quick_panel_desktop_note(
                 return Err(StickyHostError::StashUnavailable.to_string());
             }
             result.revision = Some(
-                sticky_host::commit_collapse(&app, &id, Some(revision))
+                sticky_host::commit_collapse(&app, &id, revision)
                     .await
                     .map_err(|error| error.to_string())?,
             );
         }
         DesktopNoteAction::HideReply { request, revision } => {
-            let reply = app
-                .state::<NoteHides>()
-                .resolve(request, &id, window.label())
-                .map_err(|error| error.to_string())?;
-            let outcome = match revision {
-                Some(revision) => sticky_host::commit_collapse(&app, &id, Some(revision)).await,
-                None => Err(StickyHostError::SaveFailed),
-            };
-            let _ = reply.send(outcome.clone());
-            result.revision = Some(outcome.map_err(|error| error.to_string())?);
+            result.revision = Some(
+                sticky_host::finish_hide_request(&app, &id, window.label(), request, revision)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
         }
     }
     Ok(result)

@@ -82,22 +82,6 @@ pub struct TauriDomainEnv {
 
 impl TauriDomainEnv {
     pub fn new(app: AppHandle, db_pools: DbPools) -> Self {
-        // 0.20.7：注册便签兜底关闭回调——窗口收到系统关闭请求（Alt+F4 等）、而前端
-        // 没能完成关闭时调用。降级只能基于 DB 中已持久化的数据：把便签收起（0.31.9
-        // 之前是移入回收站），不声称保存了前端尚未确认的编辑器正文。infra 层通过
-        // 回调槽调用，不反向依赖 app/domain。
-        crate::infra::platform::window::set_sticky_close_fallback(std::sync::Arc::new(
-            |app: &AppHandle, sticky_id: &str| {
-                let app = app.clone();
-                let sticky_id = sticky_id.to_string();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = sticky_host::commit_collapse(&app, &sticky_id, None).await {
-                        tracing::warn!(error = %e, sticky_id = %sticky_id, "便签兜底关闭失败");
-                    }
-                });
-            },
-        ));
-
         Self {
             app,
             db_pools,

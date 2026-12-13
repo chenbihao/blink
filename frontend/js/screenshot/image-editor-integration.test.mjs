@@ -38,7 +38,7 @@ assert.match(outputSource, /if \(ss\.editorSession\.commitTarget\) return commit
 assert.match(outputSource, /imageEditorCommit\(pngBytes, session\.binding\)/,
     '提交只带会话身份与 PNG，目标由宿主按会话保存');
 assert.match(outputSource, /imageEditorCopy\(pngBytes, session\)/, '显式复制带上会话身份');
-assert.match(outputSource, /imageEditorCancel\(ss\.editorSession\.binding\)/,
+assert.match(outputSource, /const binding = ss\.editorSession\.binding;[\s\S]*?imageEditorCancel\(binding\)/,
     '通用编辑取消不得借用 screenshot_cancel，且只结束带身份的那次会话');
 assert.match(toolbarSource, /'copy-clipboard': doCopyToClipboard/,
     '显式「复制到剪贴板」入口接的是编辑器的复制，不是截图复制');
