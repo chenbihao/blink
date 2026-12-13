@@ -33,6 +33,8 @@ pub struct StreamLimits {
     pub stall_timeout: Duration,
     /// 字节上限；超限中断（官方锁定源尺寸锁定在此兜底）。
     pub max_bytes: Option<u64>,
+    /// 单候选绝对截止时间，覆盖请求头及整个响应体。
+    pub deadline: Option<tokio::time::Instant>,
 }
 
 /// 单候选尝试结果。
@@ -116,10 +118,16 @@ where
     H: for<'a> FnMut(&'a [u8]) + Send,
 {
     let started = Instant::now();
+    let deadline_for = |timeout| {
+        let phase_deadline = tokio::time::Instant::now() + timeout;
+        limits
+            .deadline
+            .map_or(phase_deadline, |deadline| deadline.min(phase_deadline))
+    };
 
     // ── 请求（send + 重定向跟随）：请求级超时 + 取消 ──
     let request_future = client.get(url).send();
-    let send = tokio::time::timeout(limits.request_timeout, request_future);
+    let send = tokio::time::timeout_at(deadline_for(limits.request_timeout), request_future);
     let response = if let Some(token) = cancel {
         tokio::select! {
             biased;
@@ -139,7 +147,14 @@ where
             reason: format!("HTTP {status}"),
         });
     }
-    let total: Option<u64> = response.content_length().map(|v| v as u64);
+    let total = response.content_length();
+    if let Some(max) = limits.max_bytes
+        && total.is_some_and(|length| length > max)
+    {
+        return Err(AttemptError::Retryable {
+            reason: format!("响应体声明超过字节上限（{max}）"),
+        });
+    }
     on_progress(0, total);
 
     let mut file = match tokio::fs::File::create(dest).await {
@@ -156,11 +171,12 @@ where
     let mut last_speed_log = Instant::now();
     let mut last_speed_log_bytes: u64 = 0;
     loop {
-        let next = tokio::time::timeout(limits.stall_timeout, stream.next());
+        let next = tokio::time::timeout_at(deadline_for(limits.stall_timeout), stream.next());
         let item = if let Some(token) = cancel {
             tokio::select! {
                 biased;
                 _ = token.cancelled() => {
+                    drop(file);
                     let _ = tokio::fs::remove_file(dest).await;
                     tracing::info!(
                         url = %sanitize_url_for_log(url),
@@ -176,8 +192,19 @@ where
             next.await
         };
         let chunk = match item {
+            _ if limits
+                .deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline) =>
+            {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(AttemptError::Retryable {
+                    reason: "下载达到本次尝试的时限".to_string(),
+                });
+            }
             Ok(Some(Ok(chunk))) => chunk,
             Ok(Some(Err(e))) => {
+                drop(file);
                 let _ = tokio::fs::remove_file(dest).await;
                 tracing::debug!(
                     url = %sanitize_url_for_log(url),
@@ -189,8 +216,9 @@ where
                     reason: format!("响应体中断: {e}"),
                 });
             }
-            Ok(None) => break,  // 流自然结束
+            Ok(None) => break, // 流自然结束
             Err(_) => {
+                drop(file);
                 let _ = tokio::fs::remove_file(dest).await;
                 tracing::debug!(
                     url = %sanitize_url_for_log(url),
@@ -222,6 +250,7 @@ where
         if let Some(max) = limits.max_bytes
             && written > max
         {
+            drop(file);
             let _ = tokio::fs::remove_file(dest).await;
             tracing::debug!(
                 url = %sanitize_url_for_log(url),
@@ -235,12 +264,14 @@ where
         }
         hash_update(&chunk);
         if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
             let _ = tokio::fs::remove_file(dest).await;
             return Err(classify_io_error(&e));
         }
         on_progress(written, total);
     }
     if let Err(e) = file.flush().await {
+        drop(file);
         let _ = tokio::fs::remove_file(dest).await;
         return Err(classify_io_error(&e));
     }
@@ -267,7 +298,7 @@ fn await_send_result(
 }
 
 #[cfg(test)]
-mod behavior_tests;
+pub(crate) mod behavior_tests;
 
 #[cfg(test)]
 mod tests {

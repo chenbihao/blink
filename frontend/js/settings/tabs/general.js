@@ -22,10 +22,10 @@ const wheelModeWriter = createWheelModeWriter({
     },
 });
 
-// ── 0.28.27：优先使用国内镜像下载（network 分片本机偏好，默认关闭）────────
+// ── 优先使用国内镜像下载（network 分片本机偏好）──────────────────────────
 // 只发送自己负责的字段（{preferCnMirror}，后端字段补丁），与网络页代理表单
 // 互不覆盖；失败回滚控件并显示错误；订阅 network 广播保持多端一致。
-let mirrorPreferenceValue = false;
+let mirrorPreferenceValue = true;
 
 async function applyMirrorPreference(checked) {
     const checkbox = document.getElementById("prefer-cn-mirror");
@@ -61,10 +61,10 @@ async function refreshMirrorPreference() {
         // network 分片落库为 snake_case（NetworkConfig 无 camelCase rename，与
         // about.js 读 app.update 的 auto_check_enabled 同约定），读错键名会导致
         // 每次重启后开关显示回退（0.28.27 遗留 bug，实际持久化一直是好的）。
-        mirrorPreferenceValue = network?.prefer_cn_mirror === true;
+        mirrorPreferenceValue = network?.prefer_cn_mirror !== false;
         checkbox.checked = mirrorPreferenceValue;
     } catch (err) {
-        // 读取失败保留现有内容，不打断页面（后端缺失 = 默认关闭）
+        // 读取失败保留现有内容，不打断页面。
         console.warn("load network config failed:", err);
     }
 }

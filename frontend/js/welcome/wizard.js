@@ -5,6 +5,8 @@
  * DOM 渲染与 invoke 调用一律留在 welcome.js 入口模块。
  */
 
+import {pushProgressSample} from "../shared/download-progress.js";
+
 // ── 步骤状态机 ────────────────────────────────────────────────────────────────
 
 export const STEP_COUNT = 4;
@@ -93,6 +95,25 @@ export function classifyInstallStage(stage) {
 /** stage 显示文案的 i18n key（复用引擎页既有 key，缺 key 时 t() 回退 key 本身）。 */
 export function installStageTextKey(stage) {
     return `local_engine.operation.stage.${stage}`;
+}
+
+/** 只接收当前文件及当前下载源的进度，并为新文件或新下载源重新估算剩余时间。 */
+export function updateOcrDownloadProgress(previous, payload, now) {
+    const {downloaded, total, asset} = payload;
+    if (!Number.isFinite(downloaded) || downloaded < 0) return previous;
+    const old = previous?.asset;
+    if (!asset) {
+        if (old) return previous;
+        const samples = pushProgressSample(previous?.samples ?? [], now, downloaded);
+        return {downloaded, total, samples};
+    }
+    const sameFile = old != null && asset.index === old.index;
+    const sameAttempt = sameFile && asset.attempt === old.attempt;
+    if ((old && asset.index < old.index) || (sameFile && asset.attempt < old.attempt)
+        || (sameAttempt && downloaded < previous.downloaded)) return previous;
+
+    const samples = pushProgressSample(sameAttempt ? previous.samples : [], now, downloaded);
+    return {downloaded, total: total > 0 ? total : null, asset, samples};
 }
 
 // 注：下载进度纯函数（样本窗口/ETA/格式化）已提取到 ../shared/download-progress.js，

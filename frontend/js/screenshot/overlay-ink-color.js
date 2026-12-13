@@ -7,6 +7,7 @@
 //!
 //! 坐标均为裁剪区物理像素，与 OcrLine.rect 同坐标系。
 
+import {normalizeTranslateOverlayStyle} from '../shared/translate-overlay-style.js';
 import {
     estimateLineInk, luminance, relativeLuminance, wcagContrastRatio,
     INK_DIST_THRESHOLD, INK_MIN_CONTRAST, PALETTE_NEAR_TIE_RATIO,
@@ -15,6 +16,7 @@ import {
 // 颜色数学(luminance / relativeLuminance / wcagContrastRatio)随估计器迁出(0.29.5,
 // 背景模型与行级字色裁决要用),这里保留同名导出维持本模块的契约。
 export {luminance, relativeLuminance, wcagContrastRatio};
+export {normalizeTranslateOverlayStyle};
 
 // ── 背景采样(0.11.10-h §2.8)─────────────────────────
 
@@ -745,17 +747,12 @@ export function chooseNeutralInk(tone) {
 
 // ── 配色样式：配置值 → 图层样式（0.29.4）──────────────────────────────
 
-/** 「翻译图层颜色渲染」配置值：`blurNeutral`（默认）| `sampled`。 */
-export function normalizeTranslateOverlayStyle(value) {
-    return value === 'sampled' ? 'sampled' : 'blurNeutral';
-}
-
 /**
  * 配置值 → 图层配色样式，是两者换算的唯一入口。
  * 界面上是一个下拉，内部拆成「背景策略 × 字色模式」两个维度：
  * - 模糊背景：高斯模糊底 + 中性字色（按实际合成后的底自动选浅/深）；
  * - 算法增强识别颜色：平均色底 + 采样原色（背景策略可在 OCR 面板临时切换）。
- * 缺省与未识别值一律落安全默认。
+ * 缺省与未识别值走算法增强。
  * @returns {{inkMode: 'neutral'|'sampled', bgStrategy: 'blur'|'average'}}
  */
 export function resolveOverlayStyle(value) {

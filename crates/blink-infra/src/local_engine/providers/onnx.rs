@@ -20,15 +20,20 @@
 //! - **仅 CPU DLL**：只下载和加载 CPU-only ORT DLL，禁止 CUDA/TensorRT provider。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    CompatibilityCheck, InstallPlan, InstallSink, ManifestExtension, PrepareResult,
-    ResolvedProfile, RuntimeError, RuntimeProvider,
+    CompatibilityCheck, DownloadAssetProgress, InstallPlan, InstallSink, ManifestExtension,
+    PrepareResult, ResolvedProfile, RuntimeError, RuntimeProvider,
 };
 use crate::local_engine::asset_lock;
 use crate::local_engine::runtime;
+use crate::utils::download::{self, AttemptError, StreamLimits};
+use crate::utils::mirrors;
 
 /// ONNX Runtime Provider（0.22.8-B 生产实现）。
 ///
@@ -85,202 +90,174 @@ fn validator_exe_path() -> Result<PathBuf, RuntimeError> {
     })
 }
 
-/// 下载文件并校验 SHA-256（可选）——按候选源降级重试（0.23.19）。
-///
-/// 候选源由 `infra::utils::mirrors::download_candidates` 按 URL 形态分派：
-/// - HF 链接（PP-OCR det/rec 模型）：`BLINK_HF_ENDPOINT` → HF 主站 → hf-mirror.com；
-/// - GitHub release 资产（ORT zip）：主站 → ghfast/gh-proxy/ghproxy 加速代理；
-/// - raw.githubusercontent（字典 txt）：主站 → cdn/fastly.jsdelivr.net。
-///
-/// 其余 URL 候选只有自身，行为与单源下载一致。
-///
-/// 换源只发生在网络级失败（连接/HTTP 非 2xx/流中断）或镜像 hash 不匹配：
-/// **锁定主链**的 SHA-256 不匹配属上游供应链变更，直接失败不换源。
-/// 取消立即传播，不换源。
-async fn download_and_verify(
-    url: &str,
-    expected_sha256: Option<&str>,
-    expected_size: Option<u64>,
-    dest: &Path,
-    cancel_token: Option<&tokio_util::sync::CancellationToken>,
-    sink: Option<&dyn InstallSink>,
-) -> Result<u64, RuntimeError> {
-    let candidates = crate::utils::mirrors::download_candidates(url);
-    let mut last_err: Option<RuntimeError> = None;
+const DOWNLOAD_BUDGET: Duration = Duration::from_secs(720);
+const ATTEMPT_BUDGET: Duration = Duration::from_secs(180);
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    for (idx, candidate) in candidates.iter().enumerate() {
-        let has_next = idx + 1 < candidates.len();
-        match download_and_verify_once(
-            candidate,
-            expected_sha256,
-            expected_size,
-            dest,
-            cancel_token,
-            sink,
-        )
-        .await
-        {
-            Ok(n) => return Ok(n),
-            Err(e) => {
-                // 取消是用户意图，立即传播
-                if matches!(e, RuntimeError::OperationCancelled { .. }) {
-                    return Err(e);
+struct LockedDownload<'a> {
+    kind: &'a str,
+    url: &'a str,
+    sha256: &'a str,
+    size_bytes: u64,
+    dest: &'a Path,
+}
+
+struct DownloadContext<'a> {
+    deadline: Instant,
+    prefer_mirror: bool,
+    file_count: usize,
+    cancel: Option<&'a CancellationToken>,
+    sink: Option<&'a dyn InstallSink>,
+}
+
+async fn download_asset(
+    asset: LockedDownload<'_>,
+    index: usize,
+    context: &DownloadContext<'_>,
+) -> Result<(), RuntimeError> {
+    let candidates = mirrors::download_candidates_with_preference(asset.url, context.prefer_mirror);
+    download_from_candidates(&asset, index, context, &candidates).await
+}
+
+async fn download_from_candidates(
+    asset: &LockedDownload<'_>,
+    index: usize,
+    context: &DownloadContext<'_>,
+    candidates: &[mirrors::DownloadCandidate],
+) -> Result<(), RuntimeError> {
+    let mut last_error = None;
+    for (offset, candidate) in candidates.iter().enumerate() {
+        if context.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RuntimeError::OperationCancelled {
+                message: "OCR 下载已取消".to_string(),
+            });
+        }
+        let now = Instant::now();
+        if now >= context.deadline {
+            return Err(RuntimeError::InstallFailed {
+                message: "OCR 下载超过总时限".to_string(),
+            });
+        }
+
+        let progress = DownloadAssetProgress {
+            kind: asset.kind,
+            index,
+            count: context.file_count,
+            attempt: offset + 1,
+        };
+        let limits = StreamLimits {
+            request_timeout: STALL_TIMEOUT,
+            stall_timeout: STALL_TIMEOUT,
+            max_bytes: Some(asset.size_bytes),
+            deadline: Some(context.deadline.min(now + ATTEMPT_BUDGET)),
+        };
+        let url = download::sanitize_url_for_log(&candidate.url);
+        tracing::info!(asset = asset.kind, attempt = progress.attempt, source = ?candidate.kind, %url, "开始下载 OCR 资产");
+        if let Some(sink) = context.sink {
+            sink.on_asset_progress(0, asset.size_bytes, progress);
+            sink.on_log(
+                "info",
+                &format!("正在下载 {}（下载源 {}）", asset.kind, progress.attempt),
+            );
+        }
+
+        match download_candidate(asset, &candidate.url, &limits, context, progress).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // 官方锁定内容变更立即报告。镜像异常可以切换到下一候选。
+                if matches!(
+                    error,
+                    RuntimeError::OperationCancelled { .. } | RuntimeError::Io(_)
+                ) || (candidate.kind == mirrors::CandidateKind::Official
+                    && matches!(error, RuntimeError::ChecksumMismatch { .. }))
+                {
+                    return Err(error);
                 }
-                // 锁定主链（asset-lock 里的原 URL）hash 不匹配 = 供应链变更，换源无意义
-                if matches!(&e, RuntimeError::ChecksumMismatch { .. }) && candidate.as_str() == url {
-                    return Err(e);
-                }
-                tracing::warn!(
-                    url = %crate::utils::download::sanitize_url_for_log(candidate),
-                    error = %e,
-                    has_next,
-                    "下载失败"
-                );
-                if let Some(s) = sink {
-                    s.on_log(
+
+                let has_next = offset + 1 < candidates.len() && Instant::now() < context.deadline;
+                tracing::warn!(asset = asset.kind, attempt = progress.attempt, source = ?candidate.kind, %url, %error, has_next, "OCR 资产下载失败");
+                if let Some(sink) = context.sink {
+                    sink.on_log(
                         "warn",
-                        &if has_next {
-                            // 带候选序号：换源后进度从 0 重新计数，序号让回跳可解释
-                            format!(
-                                "从 {candidate} 下载失败（{e}），切换下载源 {}/{}（进度重新计数）",
-                                idx + 2,
-                                candidates.len()
-                            )
-                        } else {
-                            format!("从 {candidate} 下载失败：{e}")
-                        },
+                        &format!(
+                            "{} 下载失败（下载源 {}）：{error}",
+                            asset.kind, progress.attempt
+                        ),
                     );
                 }
-                last_err = Some(e);
+                last_error = Some(error);
             }
         }
     }
-
-    Err(last_err.unwrap_or_else(|| RuntimeError::InstallFailed {
-        message: format!("下载失败: 无可用下载源 ({url})"),
+    if Instant::now() >= context.deadline {
+        return Err(RuntimeError::InstallFailed {
+            message: "OCR 下载超过总时限".to_string(),
+        });
+    }
+    Err(last_error.unwrap_or_else(|| RuntimeError::InstallFailed {
+        message: format!("OCR 资产 {} 没有可用下载源", asset.kind),
     }))
 }
 
-/// 单候选源下载 + 校验。
-///
-/// 使用 reqwest 下载，stream 到临时文件。若 `expected_sha256` 为 `Some`，
-/// 下载完成后校验 hash；为 `None` 时跳过校验（调用方自行负责后续校验）。
-/// `expected_size` 用于进度总量（Content-Length 缺失时的 fallback），
-/// 不做下载后的大小断言——大小校验由调用方按 asset-lock 执行。
-/// 0.28.27：传输统一走共享下载内核（请求超时 + 响应体停滞判定 + 取消）。
-async fn download_and_verify_once(
+async fn download_candidate(
+    asset: &LockedDownload<'_>,
     url: &str,
-    expected_sha256: Option<&str>,
-    expected_size: Option<u64>,
-    dest: &Path,
-    cancel_token: Option<&tokio_util::sync::CancellationToken>,
-    sink: Option<&dyn InstallSink>,
-) -> Result<u64, RuntimeError> {
-    tracing::info!(
-        url = %crate::utils::download::sanitize_url_for_log(url),
-        dest = %dest.display(),
-        "开始下载"
-    );
-
-    if let Some(s) = sink {
-        s.on_log("info", &format!("正在下载: {url}"));
-    }
-
-    // 检查取消
-    if let Some(ct) = cancel_token
-        && ct.is_cancelled()
-    {
-        return Err(RuntimeError::OperationCancelled {
-            message: "下载开始前被取消".to_string(),
-        });
-    }
-
-    // 0.27.4：经 net 工厂（Download 类别，代理策略生效）
+    limits: &StreamLimits,
+    context: &DownloadContext<'_>,
+    progress: DownloadAssetProgress<'_>,
+) -> Result<(), RuntimeError> {
+    let temp = asset.dest.with_extension("download");
     let client = crate::net::client(crate::net::RequestCategory::Download);
-
-    // 创建临时文件（同目录，下载完成后 rename）
-    let tmp_name = format!(
-        ".tmp_download_{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-    );
-    let tmp_path = dest.parent().unwrap_or(Path::new(".")).join(&tmp_name);
-    if let Some(p) = tmp_path.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-
     let mut hasher = Sha256::new();
-    // 进度总量：Content-Length 优先，缺失时 fallback 到调用方给的已知大小
-    let progress_total = expected_size;
-    let limits = crate::utils::download::StreamLimits {
-        request_timeout: std::time::Duration::from_secs(300),
-        stall_timeout: std::time::Duration::from_secs(30),
-        max_bytes: None,  // 大小校验由调用方按 asset-lock 执行
-    };
-
-    let outcome = crate::utils::download::stream_to_file(
+    let outcome = download::stream_to_file(
         &client,
         url,
-        &tmp_path,
-        &limits,
-        cancel_token,
-        |written, _total| {
-            if let Some(s) = sink {
-                s.on_progress(written, progress_total);
+        &temp,
+        limits,
+        context.cancel,
+        |written, _| {
+            // 清单锁定的是本次传输的精确长度，响应头缺失也能显示总量。
+            if written > 0
+                && let Some(sink) = context.sink
+            {
+                sink.on_asset_progress(written, asset.size_bytes, progress);
             }
         },
         |chunk| hasher.update(chunk),
     )
-    .await;
+    .await
+    .map_err(|error| match error {
+        AttemptError::Cancelled => RuntimeError::OperationCancelled {
+            message: "OCR 下载已取消".to_string(),
+        },
+        AttemptError::Local { reason } => RuntimeError::Io(std::io::Error::other(reason)),
+        AttemptError::Retryable { reason } => RuntimeError::InstallFailed { message: reason },
+    })?;
 
-    let total_written = match outcome {
-        Ok(out) => out.bytes,
-        Err(crate::utils::download::AttemptError::Cancelled) => {
-            return Err(RuntimeError::OperationCancelled {
-                message: format!("下载被取消: {url}"),
-            });
-        }
-        Err(crate::utils::download::AttemptError::Local { reason }) => {
-            return Err(RuntimeError::Io(std::io::Error::other(reason)));
-        }
-        Err(crate::utils::download::AttemptError::Retryable { reason }) => {
-            return Err(RuntimeError::InstallFailed {
-                message: format!("下载失败: {reason}"),
-            });
-        }
-    };
-
-    // 校验 hash（若调用方提供了期望值）
-    if let Some(expected) = expected_sha256 {
-        let actual_hash = format!("{:x}", hasher.finalize());
-        if actual_hash != expected {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(RuntimeError::ChecksumMismatch {
-                expected: expected.to_string(),
-                actual: actual_hash,
-            });
-        }
+    let hash = format!("{:x}", hasher.finalize());
+    if outcome.bytes != asset.size_bytes {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(RuntimeError::InstallFailed {
+            message: format!(
+                "OCR 资产 {} 大小不匹配：预期 {} 字节，实际 {} 字节",
+                asset.kind, asset.size_bytes, outcome.bytes
+            ),
+        });
     }
-
-    // rename 到目标路径
-    tokio::fs::rename(&tmp_path, dest)
-        .await
-        .map_err(RuntimeError::Io)?;
-
+    if hash != asset.sha256 {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(RuntimeError::ChecksumMismatch {
+            expected: asset.sha256.to_string(),
+            actual: hash,
+        });
+    }
+    tokio::fs::rename(&temp, asset.dest).await?;
     tracing::info!(
-        url = %crate::utils::download::sanitize_url_for_log(url),
-        dest = %dest.display(),
-        size = total_written,
-        "下载完成，hash 校验通过"
+        asset = asset.kind,
+        size = outcome.bytes,
+        "OCR 资产下载并校验完成"
     );
-
-    if let Some(s) = sink {
-        s.on_log(
-            "info",
-            &format!("下载完成: {total_written} bytes, hash 校验通过"),
-        );
-    }
-
-    Ok(total_written)
+    Ok(())
 }
 
 /// 解压 ORT archive 到 staging 目录。
@@ -345,40 +322,6 @@ fn extract_ort_archive(
     let _ = std::fs::remove_file(archive_path);
 
     Ok(entries)
-}
-
-/// 下载单个模型文件到 staging 目录。
-async fn download_model(
-    model: &asset_lock::ModelLock,
-    staging_dir: &Path,
-    cancel_token: Option<&tokio_util::sync::CancellationToken>,
-    sink: Option<&dyn InstallSink>,
-) -> Result<(), RuntimeError> {
-    let dest = staging_dir.join(&model.filename);
-    download_and_verify(
-        &model.url,
-        Some(&model.sha256),
-        Some(model.size_bytes),
-        &dest,
-        cancel_token,
-        sink,
-    )
-    .await?;
-
-    // 校验文件大小
-    let metadata = std::fs::metadata(&dest)?;
-    if metadata.len() != model.size_bytes {
-        return Err(RuntimeError::InstallFailed {
-            message: format!(
-                "模型 {} 大小不匹配: expected={}, actual={}",
-                model.filename,
-                model.size_bytes,
-                metadata.len()
-            ),
-        });
-    }
-
-    Ok(())
 }
 
 /// 在隔离验证进程中执行 self-test。
@@ -562,8 +505,14 @@ impl RuntimeProvider for OnnxRuntimeProvider {
 
         std::fs::create_dir_all(staging_dir)?;
 
-        // ── 1. 下载 ORT DLL archive ──
         let lock = asset_lock::parse_asset_lock()?;
+        let context = DownloadContext {
+            deadline: Instant::now() + DOWNLOAD_BUDGET,
+            prefer_mirror: mirrors::prefer_cn_mirror(),
+            file_count: 1 + lock.models.len(),
+            cancel: cancel_token,
+            sink,
+        };
 
         if let Some(s) = sink {
             s.on_stage("downloading");
@@ -571,15 +520,16 @@ impl RuntimeProvider for OnnxRuntimeProvider {
         }
 
         let archive_path = staging_dir.join("ort-archive.zip");
-        // ORT zip 包本身不做 hash 校验——asset-lock.json 锁的是 zip 包内
-        // 各 DLL 的 hash，解压后由 extract_ort_archive + 逐文件比对来保障完整性。
-        download_and_verify(
-            &lock.ort.url,
-            None, // zip-level hash 跳过；解压后逐文件校验
-            None, // zip 总大小未锁——进度总量依赖 Content-Length
-            &archive_path,
-            cancel_token,
-            sink,
+        download_asset(
+            LockedDownload {
+                kind: "ort",
+                url: &lock.ort.url,
+                sha256: &lock.ort.archive_sha256,
+                size_bytes: lock.ort.archive_size_bytes,
+                dest: &archive_path,
+            },
+            1,
+            &context,
         )
         .await?;
 
@@ -627,8 +577,19 @@ impl RuntimeProvider for OnnxRuntimeProvider {
             s.on_log("info", "正在下载 PP-OCRv6 模型...");
         }
 
-        for model in &lock.models {
-            download_model(model, staging_dir, cancel_token, sink).await?;
+        for (offset, model) in lock.models.iter().enumerate() {
+            download_asset(
+                LockedDownload {
+                    kind: &model.kind,
+                    url: &model.url,
+                    sha256: &model.sha256,
+                    size_bytes: model.size_bytes,
+                    dest: &staging_dir.join(&model.filename),
+                },
+                offset + 2,
+                &context,
+            )
+            .await?;
         }
 
         // ── 4. 构建 artifact identity ──
@@ -823,7 +784,56 @@ mod tests {
         // 确保编译期嵌入的 asset-lock.json 可解析
         let lock = asset_lock::parse_asset_lock().expect("asset lock 可解析");
         assert_eq!(lock.ort.version, "1.19.2");
+        assert_eq!(lock.ort.archive_sha256.len(), 64);
+        assert_eq!(lock.download_size_bytes(), 70_811_119);
         assert!(!lock.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_downloads_fall_back_and_only_verified_bytes_are_promoted() {
+        use crate::utils::download::behavior_tests::TestServer;
+
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("asset.zip");
+        let valid = vec![1; 4096];
+        let oversized = TestServer::spawn(vec![1; 8192], false);
+        let corrupt = TestServer::spawn(vec![2; valid.len()], false);
+        let official = TestServer::spawn(valid.clone(), false);
+        let official_url = official.url();
+        let hash = format!("{:x}", Sha256::digest(&valid));
+        let asset = LockedDownload {
+            kind: "ort",
+            url: &official_url,
+            sha256: &hash,
+            size_bytes: valid.len() as u64,
+            dest: &dest,
+        };
+        let context = DownloadContext {
+            deadline: Instant::now() + Duration::from_secs(5),
+            prefer_mirror: true,
+            file_count: 4,
+            cancel: None,
+            sink: None,
+        };
+        let candidates = [
+            mirrors::DownloadCandidate {
+                url: oversized.url(),
+                kind: mirrors::CandidateKind::Mirror,
+            },
+            mirrors::DownloadCandidate {
+                url: corrupt.url(),
+                kind: mirrors::CandidateKind::Proxy,
+            },
+            mirrors::DownloadCandidate {
+                url: official_url.clone(),
+                kind: mirrors::CandidateKind::Official,
+            },
+        ];
+        download_from_candidates(&asset, 1, &context, &candidates)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), valid);
+        assert!(!dest.with_extension("download").exists());
     }
 
     #[test]

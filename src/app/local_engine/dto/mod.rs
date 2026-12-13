@@ -53,6 +53,9 @@ pub struct EngineCatalogItem {
     pub model_revision: String,
     /// 资源预算摘要。
     pub resource_budget: ResourceBudgetDto,
+    /// 全新安装在一次成功传输中下载的字节数，未知时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_size_bytes: Option<u64>,
     /// 允许展示的 compute options 列表（含兼容性判定）。
     pub compute_options: Vec<ComputeOptionDto>,
     /// 当前保存的 compute preference（字符串）。
@@ -284,6 +287,11 @@ pub fn project_catalog_item(
         model_id: descriptor.model_contract.model_id.clone(),
         model_revision: descriptor.model_contract.revision.clone(),
         resource_budget: project_resource_budget(&descriptor.resource_budget),
+        download_size_bytes: (descriptor.engine_id.as_str()
+            == crate::app::local_engine::paddleocr::PADDLEOCR_ENGINE_ID)
+            .then(crate::infra::local_engine::asset_lock::parse_asset_lock)
+            .and_then(Result::ok)
+            .map(|lock| lock.download_size_bytes()),
         compute_options,
         current_compute_preference: preference_to_string(current_preference),
     }

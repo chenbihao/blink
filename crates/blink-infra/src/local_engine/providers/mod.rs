@@ -203,6 +203,19 @@ pub trait InstallSink: Send + Sync {
     /// asset-lock 已知大小——未知为 `None`。下载循环内每 chunk 调用，
     /// 实现方必须自行节流（如 ≥200ms 一条），禁止逐 chunk 透传到事件层。
     fn on_progress(&self, _downloaded: u64, _total: Option<u64>) {}
+
+    /// 当前文件与候选源的字节进度。每次尝试以 0 字节起始。
+    fn on_asset_progress(&self, downloaded: u64, total: u64, _asset: DownloadAssetProgress<'_>) {
+        self.on_progress(downloaded, Some(total));
+    }
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct DownloadAssetProgress<'a> {
+    pub kind: &'a str,
+    pub index: usize,
+    pub count: usize,
+    pub attempt: usize,
 }
 
 /// 空实现（测试用）。

@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::domain::event_names::EventNames;
 use crate::domain::local_engine::EngineStatusSnapshot;
+use crate::infra::local_engine::providers::DownloadAssetProgress;
 use crate::infra::local_engine::runtime::EngineId;
 
 use super::EventPort;
@@ -142,12 +143,14 @@ impl EventPort for TauriEventPort {
         operation_id: &str,
         downloaded: u64,
         total: Option<u64>,
+        asset: Option<DownloadAssetProgress<'_>>,
     ) {
         let payload = serde_json::json!({
             "engine_id": engine_id.as_str(),
             "operation_id": operation_id,
             "downloaded": downloaded,
             "total": total,
+            "asset": asset,
         });
         let _ = self
             .app

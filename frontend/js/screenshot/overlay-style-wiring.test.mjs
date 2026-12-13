@@ -48,9 +48,8 @@ describe('三处消费方经 resolveOverlayStyle 取样式', () => {
     });
 
     test('截图窗口：默认值、加载归一与变更后套用到已有图层', () => {
-        assert.match(ssState, /translateOverlayStyle:\s*'blurNeutral'/, '未加载到配置时默认安全档');
-        assert.match(indexJs, /ss\.screenshotConfig\.translateOverlayStyle = val\.translateOverlayStyle === 'sampled'\s*\?\s*'sampled' : 'blurNeutral';/,
-            '只有 sampled 是算法增强档，其余落安全默认');
+        assert.match(ssState, /translateOverlayStyle:\s*DEFAULT_TRANSLATE_OVERLAY_STYLE/);
+        assert.match(indexJs, /ss\.screenshotConfig\.translateOverlayStyle = normalizeTranslateOverlayStyle\(val\.translateOverlayStyle\);/);
         assert.equal(count(indexJs, 'applyOverlayStyleFromConfig();'), 1, '配置加载/重载后套用到已存在图层');
     });
 });

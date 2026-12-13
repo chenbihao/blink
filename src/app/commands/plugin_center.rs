@@ -624,6 +624,7 @@ async fn download_asset(
         request_timeout: ASSET_DOWNLOAD_BUDGET,
         stall_timeout: std::time::Duration::from_secs(30),
         max_bytes: Some(asset.bytes),
+        deadline: None,
     };
     let mut last_err: Option<String> = None;
     for (idx, candidate) in candidates.iter().enumerate() {

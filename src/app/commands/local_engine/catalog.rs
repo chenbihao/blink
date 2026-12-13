@@ -190,6 +190,7 @@ mod tests {
                 estimated_stable_ram_mb: Some(500),
                 estimated_peak_ram_mb: Some(1500),
             },
+            download_size_bytes: None,
             compute_options: vec![],
             current_compute_preference: "cpu".to_string(),
         };

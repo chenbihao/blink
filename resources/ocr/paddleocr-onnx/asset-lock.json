@@ -8,6 +8,8 @@
     "commit": "ffceed9d44",
     "build_type": "RelWithDebInfo",
     "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-win-x64-1.19.2.zip",
+    "archive_size_bytes": 64540734,
+    "archive_sha256": "dc4f841e511977c0a4f02e5066c3d9a58427644010ab4f89b918614a1cd4c2b0",
     "license": "MIT",
     "files": [
       {

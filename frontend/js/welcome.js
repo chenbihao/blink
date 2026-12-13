@@ -26,7 +26,6 @@ import {
     etaTextKeyAndParams,
     formatBytes,
     progressPercent,
-    pushProgressSample,
 } from "./shared/download-progress.js";
 import {
     activeOperationId,
@@ -42,6 +41,7 @@ import {
     pickEngineStatus,
     prevStep,
     shouldAcceptInstallEvent,
+    updateOcrDownloadProgress,
 } from "./welcome/wizard.js";
 
 // ── 快捷键数据（第 1 步）──────────────────────────────────────────────────────
@@ -118,8 +118,9 @@ const globalRetries = new Set();
 let ocrState = "idle";
 /** 最近一次 install-stage 的 stage wire 值（installing 态展示对应文案；渲染时翻译）。 */
 let ocrStage = "";
-/** 下载进度（installing 态非 null）：{ downloaded, total, samples }。 */
+/** 下载进度（installing 态非 null）：{ downloaded, total, asset, samples }。 */
 let ocrProgress = null;
+let ocrDownloadSize = null;
 /** OCR 竞态防护代际：进入新检查/安装时自增，旧异步回调按代际失效。 */
 let ocrGeneration = 0;
 /** 当前安装操作的 operation_id（从后端状态真源获取，不允许首事件绑定）。
@@ -338,6 +339,7 @@ function goToStep(step) {
 
     // 进入引擎步骤时懒探测 OCR 状态（一次性，失败不阻塞）
     if (currentStep === 2 && ocrState === "idle") {
+        void loadOcrDownloadSize();
         checkOcr();
     }
 }
@@ -553,7 +555,29 @@ async function applyChordGlobalImpl(id, enabled) {
 /** installing 态的主文案：按当前阶段显示（下载中/校验中/…），未知阶段回退「准备中」。 */
 function ocrStageText() {
     const stage = ocrStage || "preparing";
+    const asset = ocrProgress?.asset;
+    if (stage === "downloading" && asset) {
+        const label = t("welcome.step3.ocr.downloading", {
+            index: asset.index,
+            count: asset.count,
+            asset: t(`welcome.step3.ocr.asset.${asset.kind}`),
+        });
+        return asset.attempt > 1
+            ? `${label} · ${t("welcome.step3.ocr.retrying_source", {attempt: asset.attempt})}`
+            : label;
+    }
     return t(installStageTextKey(stage));
+}
+
+async function loadOcrDownloadSize() {
+    try {
+        const catalog = await invoke("get_local_engine_catalog");
+        const item = Array.isArray(catalog) ? catalog.find((entry) => entry.engine_id === OCR_ENGINE_ID) : null;
+        ocrDownloadSize = item?.download_size_bytes ?? null;
+        renderOcrStatus();
+    } catch (error) {
+        console.debug("welcome: OCR 下载大小暂不可用", error);
+    }
 }
 
 /** 渲染下载进度区（仅 installing 且收到过进度事件时可见）。 */
@@ -592,6 +616,13 @@ function renderOcrStatus() {
     const statusEl = document.getElementById("ocr-status");
     const btn = document.getElementById("ocr-install-btn");
     if (!statusEl || !btn) return;
+
+    const badge = document.getElementById("ocr-download-size");
+    if (badge) {
+        const showSize = ocrDownloadSize > 0 && ["not-installed", "failed"].includes(ocrState);
+        badge.classList.toggle("hidden", !showSize);
+        if (showSize) badge.textContent = t("welcome.step3.ocr.size", {size: formatBytes(ocrDownloadSize)});
+    }
 
     statusEl.classList.remove("welcome-engine-status--ok");
     switch (ocrState) {
@@ -783,13 +814,11 @@ function watchInstallEvents() {
         if (!p || p.engine_id !== OCR_ENGINE_ID) return;
         if (ocrState !== "installing") return;
         if (!shouldAcceptInstallEvent(ocrOperationId, p.operation_id).accept) return;
-        const downloaded = Number(p.downloaded);
-        if (!Number.isFinite(downloaded) || downloaded < 0) return;
-        const total = Number.isFinite(Number(p.total)) && p.total > 0 ? Number(p.total) : null;
-        const samples = pushProgressSample(ocrProgress?.samples ?? [], Date.now(), downloaded);
-        ocrProgress = {downloaded, total, samples};
-        // 字节进度本身证明已经开始下载，补偿绑定身份前丢失的 stage 事件。
-        ocrStage = "downloading";
+        const next = updateOcrDownloadProgress(ocrProgress, p, Date.now());
+        if (next === ocrProgress) return;
+        ocrProgress = next;
+        // 补偿建立 operation_id 前丢失的下载阶段事件。
+        if (["pending", "preparing", ""].includes(ocrStage)) ocrStage = "downloading";
         renderOcrStatus();
     }));
     ocrListenersReady = Promise.all(registrations).catch((error) => {

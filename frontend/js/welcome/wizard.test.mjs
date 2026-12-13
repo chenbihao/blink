@@ -30,7 +30,23 @@ import {
     rollbackChordToggles,
     shouldAcceptInstallEvent,
     STEP_COUNT,
+    updateOcrDownloadProgress,
 } from "./wizard.js";
+
+{
+    const first = {kind: "ort", index: 1, count: 4, attempt: 1};
+    const retry = {...first, attempt: 2};
+    const next = {kind: "det", index: 2, count: 4, attempt: 1};
+    let progress = updateOcrDownloadProgress(null, {downloaded: 16, total: 20, asset: first}, 1000);
+    progress = updateOcrDownloadProgress(progress, {downloaded: 0, total: 20, asset: retry}, 1100);
+    assert.deepEqual(progress.samples, [{t: 1100, bytes: 0}]);
+    assert.equal(updateOcrDownloadProgress(progress, {downloaded: 19, total: 20, asset: first}, 1200), progress);
+    progress = updateOcrDownloadProgress(progress, {downloaded: 18, total: 20, asset: retry}, 2000);
+    assert.equal(progress.samples.length, 2);
+    progress = updateOcrDownloadProgress(progress, {downloaded: 0, total: 5, asset: next}, 2100);
+    assert.deepEqual(progress.samples, [{t: 2100, bytes: 0}]);
+    assert.equal(updateOcrDownloadProgress(progress, {downloaded: 20, total: 20, asset: retry}, 2200), progress);
+}
 
 // ── 步骤状态机 ────────────────────────────────────────────────────────────────
 

@@ -265,6 +265,7 @@ impl InstallSink for BroadcastingInstallSink {
             &self.operation_id,
             downloaded,
             total,
+            None,
         );
     }
 }

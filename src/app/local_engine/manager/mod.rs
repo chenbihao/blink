@@ -54,8 +54,7 @@ use crate::infra::local_engine::runtime::{
 };
 use crate::infra::local_engine::state::{ProcessIdentity, ProcessStatus};
 
-use crate::infra::local_engine::providers::InstallSink;
-use crate::infra::local_engine::providers::ProviderDescriptor;
+use crate::infra::local_engine::providers::{DownloadAssetProgress, InstallSink, ProviderDescriptor};
 
 use super::error_bridge::{from_process, from_runtime};
 use super::operation_coordinator::{EngineOperationCoordinator, OperationGuard};
@@ -138,6 +137,35 @@ impl InstallSinkAdapter {
             true
         }
     }
+
+    /// 字节更新节流。新文件或换源的起点立即广播。
+    fn report_progress(
+        &self,
+        downloaded: u64,
+        total: Option<u64>,
+        asset: Option<DownloadAssetProgress<'_>>,
+    ) {
+        const PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+        {
+            let mut last = self.progress_last.lock().unwrap();
+            if !(asset.is_some() && downloaded == 0)
+                && let Some(t) = *last
+                && t.elapsed() < PROGRESS_MIN_INTERVAL
+            {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+
+        self.event_port.emit_install_progress(
+            &self.engine_id,
+            &self.operation_id,
+            downloaded,
+            total,
+            asset,
+        );
+    }
 }
 
 impl InstallSink for InstallSinkAdapter {
@@ -153,28 +181,12 @@ impl InstallSink for InstallSinkAdapter {
             .emit_install_stage(&self.engine_id, &self.operation_id, stage);
     }
 
-    /// 下载字节进度——200ms 最小间隔节流后广播。
-    ///
-    /// 首条进度不节流（下载一有数据前端立即出进度条）。
     fn on_progress(&self, downloaded: u64, total: Option<u64>) {
-        const PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+        self.report_progress(downloaded, total, None);
+    }
 
-        {
-            let mut last = self.progress_last.lock().unwrap();
-            if let Some(t) = *last
-                && t.elapsed() < PROGRESS_MIN_INTERVAL
-            {
-                return;
-            }
-            *last = Some(std::time::Instant::now());
-        }
-
-        self.event_port.emit_install_progress(
-            &self.engine_id,
-            &self.operation_id,
-            downloaded,
-            total,
-        );
+    fn on_asset_progress(&self, downloaded: u64, total: u64, asset: DownloadAssetProgress<'_>) {
+        self.report_progress(downloaded, Some(total), Some(asset));
     }
 
     fn on_log(&self, level: &str, text: &str) {
@@ -438,6 +450,7 @@ pub trait EventPort: Send + Sync {
         _operation_id: &str,
         _downloaded: u64,
         _total: Option<u64>,
+        _asset: Option<DownloadAssetProgress<'_>>,
     ) {
     }
 }

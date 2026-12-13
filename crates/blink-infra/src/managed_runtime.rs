@@ -493,6 +493,7 @@ async fn download_once(
         request_timeout: std::time::Duration::from_secs(600),
         stall_timeout: std::time::Duration::from_secs(30),
         max_bytes: Some(entry.size_bytes),
+        deadline: None,
     };
     let mut on_progress = |written: u64, total: Option<u64>| {
         // 进度节流交给 reporter；这里只在流自然推进时转发

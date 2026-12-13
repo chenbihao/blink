@@ -36,6 +36,7 @@ import {resetQrPanel, closeQrPanel, qrPanelVisible} from './ss-qr.js';
 import {closeLayoutEditor} from '../shared/screenshot-layout-editor.js';
 import {copyToClipboard, hideScreenshotOverlay, invoke, ocrImage, screenshotSetAnnotationMode,} from "../shared/api.js";
 import {normalizeError} from "../shared/tauri.js";
+import {normalizeTranslateOverlayStyle} from '../shared/translate-overlay-style.js';
 import * as annot from "./annotation-engine.js";
 import {createCanvasSizeWheel} from "./ss-brush-controls.js";
 import {bindShortcutHints} from "./ss-shortcut-hints.js";
@@ -1060,9 +1061,7 @@ function loadEditorConfig(includeCaptureHints) {
                 // 0.25.14：预选挖洞遮罩开关——`!== false` 语义（默认开，学 prewarmOcr），
                 // 不能用 controlSnap 的 `=== true`（那是默认关语义，全新安装会失效）
                 ss.screenshotConfig.preselectionCutout = val.preselectionCutout !== false;
-                // 0.29.4：翻译图层配色——只有 'sampled' 是算法增强档，其余（缺省/未知）落安全默认
-                ss.screenshotConfig.translateOverlayStyle = val.translateOverlayStyle === 'sampled'
-                    ? 'sampled' : 'blurNeutral';
+                ss.screenshotConfig.translateOverlayStyle = normalizeTranslateOverlayStyle(val.translateOverlayStyle);
                 // 设置可能在译文图层显示期间变更：把新样式套到已存在的图层（无图层则无操作）
                 applyOverlayStyleFromConfig();
                 refreshDiagnosticsVisibility();

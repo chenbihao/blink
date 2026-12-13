@@ -74,7 +74,7 @@ pub struct AppearanceConfig {
     pub ai_http_body_log: bool,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub window_acrylic: bool,
     /// 0.22.13：已完成/看过的最新引导版本。None = 0.22.13 前的存量记录
     /// （见 `app_config::get_config` 一次性迁移）；Some(n) = 已完成至第 n 版。
@@ -91,7 +91,7 @@ impl Default for AppearanceConfig {
             log_level: default_log_level(),
             ai_http_body_log: false,
             window_opacity: default_window_opacity(),
-            window_acrylic: false,
+            window_acrylic: true,
             onboarding_version: None,
         }
     }
@@ -604,10 +604,10 @@ impl ConfigKey for UpdateConfig {
 /// 等环境变量、不读 Windows 系统代理、不做升级检测提示。loopback 恒直连。
 /// 存量用户的 `engine:_global_proxy` 值在 app 启动时一次性迁移到本分片。
 ///
-/// 0.28.27：`prefer_cn_mirror`——「优先使用国内镜像下载」本机偏好（默认关闭），
+/// `prefer_cn_mirror` 是「优先使用国内镜像下载」本机偏好（默认开启），
 /// 对有可用镜像的受管公开下载优先使用镜像，失败后自动尝试官方源。该分片整体
 /// 不随 WebDAV 同步（config_sync/portable FIXED_SHARDS 不含 `network`）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkConfig {
     /// HTTP 协议出网代理（`http://host:port`）；None = 该协议直连。
     #[serde(default)]
@@ -615,9 +615,19 @@ pub struct NetworkConfig {
     /// HTTPS 协议出网代理；None = 该协议直连。
     #[serde(default)]
     pub https: Option<String>,
-    /// 优先使用国内镜像下载（默认关闭 = 官方源在前，镜像/代理兜底）。
-    #[serde(default)]
+    /// 优先使用国内镜像下载，官方源兜底。
+    #[serde(default = "default_true")]
     pub prefer_cn_mirror: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            http: None,
+            https: None,
+            prefer_cn_mirror: true,
+        }
+    }
 }
 
 impl ConfigKey for NetworkConfig {
@@ -631,7 +641,7 @@ impl NetworkConfig {
         Ok(Self {
             http: policy.http,
             https: policy.https,
-            prefer_cn_mirror: false,
+            ..Self::default()
         })
     }
 
@@ -706,10 +716,10 @@ impl ContextConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum TranslateOverlayStyle {
-    /// 模糊背景（默认，安全档）：观感稳定，任何界面都不会出现偏色的译文。
-    #[default]
+    /// 模糊背景：模糊底配以中性字色。
     BlurNeutral,
     /// 算法增强识别颜色：还原原文字色与背景色，彩色文字更贴近原图。
+    #[default]
     Sampled,
 }
 
@@ -752,7 +762,7 @@ pub struct ScreenshotConfig {
     #[serde(default = "default_true")]
     pub preselection_cutout: bool,
     /// 翻译图层颜色渲染（0.29.4）：译文盖回图片时的底与字色。
-    /// 默认「模糊背景」；旧配置缺此字段时走 serde 默认，零迁移。
+    /// 默认「算法增强识别颜色」，旧配置缺此字段时沿用同一默认值。
     /// 本机配置，不参与跨设备同步（与 `toolbar_layout` 以外的截图字段一致）。
     #[serde(default)]
     pub translate_overlay_style: TranslateOverlayStyle,
@@ -771,7 +781,7 @@ impl Default for ScreenshotConfig {
             control_snap_min_size: default_control_snap_min_size(),
             window_edge_snap: default_window_edge_snap(),
             preselection_cutout: true,
-            translate_overlay_style: TranslateOverlayStyle::BlurNeutral,
+            translate_overlay_style: TranslateOverlayStyle::default(),
         }
     }
 }
@@ -794,8 +804,8 @@ fn default_surface_takeover_enabled() -> bool {
     true
 }
 
-fn default_window_opacity() -> f64 {
-    1.0
+pub(super) fn default_window_opacity() -> f64 {
+    0.75
 }
 
 fn default_theme() -> String {
@@ -1126,21 +1136,42 @@ mod tests {
         assert_eq!(empty.preselection_cutout, default.preselection_cutout);
     }
 
-    /// 0.29.4：翻译图层配色档位——旧配置缺字段默认「模糊背景」（安全默认），显式值保持；
-    /// 线上字段名用 camelCase，与设置页和截图窗口的读取约定一致。
     #[test]
-    fn screenshot_config_translate_overlay_style_defaults_to_blur_neutral() {
-        let legacy = r#"{"prewarm_ocr":true,"windowEdgeSnap":10}"#;
+    fn screenshot_config_defaults_to_sampled_and_preserves_saved_blur() {
+        let legacy = r#"{"prewarmOcr":true,"windowEdgeSnap":10}"#;
         let c: ScreenshotConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(c.translate_overlay_style, TranslateOverlayStyle::Sampled);
+        let c: ScreenshotConfig =
+            serde_json::from_str(r#"{"translateOverlayStyle":"blurNeutral"}"#).unwrap();
         assert_eq!(
             c.translate_overlay_style,
-            TranslateOverlayStyle::BlurNeutral,
-            "旧配置缺字段应默认模糊背景"
+            TranslateOverlayStyle::BlurNeutral
         );
-        let c: ScreenshotConfig = serde_json::from_str(r#"{"translateOverlayStyle":"sampled"}"#).unwrap();
-        assert_eq!(c.translate_overlay_style, TranslateOverlayStyle::Sampled);
         let json = serde_json::to_value(ScreenshotConfig::default()).unwrap();
-        assert_eq!(json["translateOverlayStyle"], "blurNeutral");
-        assert_eq!(json["translateOverlayStyle"], serde_json::to_value(TranslateOverlayStyle::default()).unwrap());
+        assert_eq!(json["translateOverlayStyle"], "sampled");
+        assert_eq!(
+            json["translateOverlayStyle"],
+            serde_json::to_value(TranslateOverlayStyle::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn appearance_and_network_defaults_preserve_explicit_values() {
+        let appearance = AppearanceConfig::default();
+        let omitted: AppearanceConfig = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(appearance.window_acrylic && omitted.window_acrylic);
+        assert_eq!(appearance.window_opacity, 0.75);
+        assert_eq!(omitted.window_opacity, 0.75);
+        let saved: AppearanceConfig =
+            serde_json::from_str(r#"{"window_acrylic":false,"window_opacity":1.0}"#).unwrap();
+        assert!(!saved.window_acrylic);
+        assert_eq!(saved.window_opacity, 1.0);
+
+        let network: NetworkConfig = serde_json::from_str("{}").unwrap();
+        assert!(network.prefer_cn_mirror);
+        assert_eq!(network, NetworkConfig::default());
+        assert!(NetworkConfig::from_raw("", "").unwrap().prefer_cn_mirror);
+        let saved: NetworkConfig = serde_json::from_str(r#"{"prefer_cn_mirror":false}"#).unwrap();
+        assert!(!saved.prefer_cn_mirror);
     }
 }

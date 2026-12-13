@@ -22,7 +22,7 @@ const {sampleOriginalInkColorFromPixels, sampleOriginalInkColorsFromPixels,
     countSolidInkClusters, isCodeLikeInkLayout,
     mergeTranslatedInkFragments, alignInkColorsToWords, buildTranslatedInkSegments,
     chooseNeutralInk, measurePatchTone, patchToneFromColor, relativeLuminance, parseRgb,
-    normalizeTranslateOverlayStyle, resolveOverlayStyle, NEUTRAL_INK_MIN_CONTRAST, isNeutralRgb,
+    resolveOverlayStyle, NEUTRAL_INK_MIN_CONTRAST, isNeutralRgb,
 } = await import('./overlay-ink-color.js');
 
 /** 构造 ImageData 样例。fill(x, y) → [r, g, b]。 */
@@ -886,16 +886,13 @@ describe('chooseNeutralInk — 中性字色与 scrim（0.29.4）', () => {
 });
 
 describe('配色样式换算：配置值 → 图层样式（0.29.4）', () => {
-    test('缺省 / 未知值 → 安全默认：模糊底 + 中性字', () => {
-        for (const v of [undefined, null, '', 'blurNeutral', 'garbage', 0, {}, true]) {
-            assert.deepStrictEqual(resolveOverlayStyle(v), {inkMode: 'neutral', bgStrategy: 'blur'}, `输入 ${String(v)}`);
+    test('缺省和未知值使用算法增强', () => {
+        for (const v of [undefined, null, '', 'garbage', 0, {}, true, 'sampled']) {
+            assert.deepStrictEqual(resolveOverlayStyle(v), {inkMode: 'sampled', bgStrategy: 'average'}, `输入 ${String(v)}`);
         }
-        assert.strictEqual(normalizeTranslateOverlayStyle(undefined), 'blurNeutral');
-        assert.strictEqual(normalizeTranslateOverlayStyle('blurNeutral'), 'blurNeutral');
     });
 
-    test('sampled → 平均色底 + 采样字色', () => {
-        assert.deepStrictEqual(resolveOverlayStyle('sampled'), {inkMode: 'sampled', bgStrategy: 'average'});
-        assert.strictEqual(normalizeTranslateOverlayStyle('sampled'), 'sampled');
+    test('保留显式模糊背景，使用模糊底和中性字色', () => {
+        assert.deepStrictEqual(resolveOverlayStyle('blurNeutral'), {inkMode: 'neutral', bgStrategy: 'blur'});
     });
 });

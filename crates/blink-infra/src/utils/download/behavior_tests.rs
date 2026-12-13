@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::utils::download::{stream_to_file, AttemptError, StreamLimits};
 
 /// 单响应受控 TCP 服务器：返回预置 HTTP/1.1 响应字节，支持写入后挂起（模拟停滞）。
-struct TestServer {
+pub(crate) struct TestServer {
     addr: std::net::SocketAddr,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -16,7 +16,7 @@ struct TestServer {
 impl TestServer {
     /// `body_then_hang=true`：完整响应后保持连接（客户端停滞判定应触发）。
     /// `body_bytes`：响应体内容。
-    fn spawn(body_bytes: Vec<u8>, body_then_hang: bool) -> Self {
+    pub(crate) fn spawn(body_bytes: Vec<u8>, body_then_hang: bool) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -52,7 +52,7 @@ impl TestServer {
         Self { addr, handle }
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("http://{}/file.bin", self.addr)
     }
 }
@@ -68,6 +68,7 @@ fn limits(stall_secs: u64, max_bytes: Option<u64>) -> StreamLimits {
         request_timeout: Duration::from_secs(10),
         stall_timeout: Duration::from_secs(stall_secs),
         max_bytes,
+        deadline: None,
     }
 }
 
@@ -118,6 +119,33 @@ async fn stalled_body_is_retryable_and_cleans_temp_file() {
         "停滞应分类为可换源错误，实际 {err:?}"
     );
     assert!(!dest.exists(), "失败路径清理暂存文件");
+}
+
+#[tokio::test]
+async fn transfer_deadline_includes_body_and_cleans_temp_file() {
+    let server = TestServer::spawn(vec![1u8; 4096], true);
+    let client = crate::net::client(crate::net::RequestCategory::Download);
+    let directory = tempfile::tempdir().unwrap();
+    let dest = directory.path().join("deadline.bin");
+    let limits = StreamLimits {
+        deadline: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+        ..limits(10, None)
+    };
+    let mut received = 0;
+    let err = stream_to_file(
+        &client,
+        &server.url(),
+        &dest,
+        &limits,
+        None,
+        |written, _| received = written,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(received > 0, "响应体已开始传输");
+    assert!(matches!(err, AttemptError::Retryable { reason } if reason.contains("尝试的时限")));
+    assert!(!dest.exists());
 }
 
 #[tokio::test]

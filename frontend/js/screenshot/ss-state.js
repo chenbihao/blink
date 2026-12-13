@@ -5,6 +5,7 @@
 
 import {attachScrollSessionFacade} from './scroll/session.js';
 import {ImageEditorSession} from './image-editor-session.js';
+import {DEFAULT_TRANSLATE_OVERLAY_STYLE} from '../shared/translate-overlay-style.js';
 
 export const ss = {
     // ── DOM 引用（initDOM() 填充）─────────────────────────────
@@ -70,9 +71,7 @@ export const ss = {
         controlSnapMinSize: 50,
         windowEdgeSnap: 10,
         preselectionCutout: true,
-        // 0.29.4：「翻译图层颜色渲染」blurNeutral（模糊背景，默认）| sampled（算法增强识别颜色）。
-        // 默认值即安全默认：配置未加载/读取失败时译文图层走模糊底 + 中性字。
-        translateOverlayStyle: 'blurNeutral'
+        translateOverlayStyle: DEFAULT_TRANSLATE_OVERLAY_STYLE
     },
     selectionRevision: 0,
     translationRevision: 0,

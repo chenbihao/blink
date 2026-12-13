@@ -24,6 +24,7 @@ import {EVENTS} from "../../shared/event-names.js";
 import {recordHotkey} from "../../shared/hotkey-recorder.js";
 import {onLangChange, t} from "../../i18n/index.js";
 import {saveConfig} from "../../shared/config-keys.js";
+import {DEFAULT_TRANSLATE_OVERLAY_STYLE, normalizeTranslateOverlayStyle} from "../../shared/translate-overlay-style.js";
 import {normalizeCombo, renderComboHTML} from "../../shared/kbd.js";
 import {canRetryGlobalHotkey, explainGlobalHotkeyRejection, globalHotkeyStatusTextKey, normalizeRecordedGlobalHotkey} from "../../shared/global-hotkey.js";
 
@@ -131,14 +132,13 @@ async function readChordActions() {
             controlSnap: sc?.controlSnap === true,
             windowEdgeSnap: sc?.windowEdgeSnap ?? 10,
             preselectionCutout: sc?.preselectionCutout !== false,
-            // 0.29.4：只有 'sampled' 是算法增强档，其余（缺省/未知）落安全默认「模糊背景」
-            translateOverlayStyle: sc?.translateOverlayStyle === "sampled" ? "sampled" : "blurNeutral",
+            translateOverlayStyle: normalizeTranslateOverlayStyle(sc?.translateOverlayStyle),
         };
     } catch (e) {
         console.warn("load screenshot config failed:", e);
         screenshotCfg = {
             prewarmOcr: true, scrollDebug: false, ocrDebug: false, controlSnap: true,
-            windowEdgeSnap: 10, preselectionCutout: true, translateOverlayStyle: "blurNeutral",
+            windowEdgeSnap: 10, preselectionCutout: true, translateOverlayStyle: DEFAULT_TRANSLATE_OVERLAY_STYLE,
         };
     }
 
@@ -769,9 +769,9 @@ function renderScreenshotDetail(cfg) {
         controlSnapMinSize: 50,
         windowEdgeSnap: 10,
         preselectionCutout: true,
-        translateOverlayStyle: "blurNeutral",
+        translateOverlayStyle: DEFAULT_TRANSLATE_OVERLAY_STYLE,
     };
-    const sampled = cfg.translateOverlayStyle === "sampled";
+    const sampled = normalizeTranslateOverlayStyle(cfg.translateOverlayStyle) === "sampled";
     return `<div class="chord-screenshot-detail">
 <button class="btn-small screenshot-customize" type="button">${t("ss.customize")}</button>
 <div class="chord-field">
@@ -1232,7 +1232,7 @@ async function saveScreenshotDetail(container) {
         const windowEdgeSnap = parseInt(detail.querySelector('[data-field="window_edge_snap"]')?.value, 10) || 10;
         // 0.29.4：翻译图层配色；下拉缺失或取值异常时回落安全默认
         const overlayStyleEl = detail.querySelector('[data-field="translate_overlay_style"]');
-        const translateOverlayStyle = overlayStyleEl?.value === "sampled" ? "sampled" : "blurNeutral";
+        const translateOverlayStyle = normalizeTranslateOverlayStyle(overlayStyleEl?.value);
         await saveConfig("screenshot_config", {
             prewarmOcr,
             scrollDebug,

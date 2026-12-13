@@ -444,6 +444,7 @@ async fn download_once(
         request_timeout: std::time::Duration::from_secs(600),
         stall_timeout: std::time::Duration::from_secs(30),
         max_bytes: None,  // Python/Node 锁定值按最终大小校验
+        deadline: None,
     };
     let mut on_progress = |written: u64, total: Option<u64>| {
         let _ = total;

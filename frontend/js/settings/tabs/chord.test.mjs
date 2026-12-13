@@ -595,11 +595,11 @@ describe("chord.js 截图详情：翻译图层颜色渲染", () => {
         windowEdgeSnap: 10, preselectionCutout: true, translateOverlayStyle: "blurNeutral",
     };
 
-    test("渲染两档下拉；缺省落模糊背景，配置为算法增强时选中对应项", () => {
+    test("缺省选中算法增强，保留已保存的模糊背景", () => {
         const htmlDefault = __test__.renderScreenshotDetail(null);
         assert.ok(htmlDefault.includes('data-field="translate_overlay_style"'), "应含配色下拉");
-        assert.match(htmlDefault, /<option value="blurNeutral" selected>/, "缺省选中模糊背景");
-        assert.match(htmlDefault, /<option value="sampled" >/);
+        assert.match(htmlDefault, /<option value="sampled" selected>/);
+        assert.match(__test__.renderScreenshotDetail(BASE_CFG), /<option value="blurNeutral" selected>/);
         const htmlSampled = __test__.renderScreenshotDetail({...BASE_CFG, translateOverlayStyle: "sampled"});
         assert.match(htmlSampled, /<option value="blurNeutral" >/);
         assert.match(htmlSampled, /<option value="sampled" selected>/, "算法增强档被选中");
@@ -654,8 +654,8 @@ describe("chord.js 截图详情：翻译图层颜色渲染", () => {
         });
     });
 
-    test("下拉取值异常时回落安全默认 blurNeutral", async () => {
+    test("下拉取值异常时回落默认算法增强", async () => {
         const saved = await captureSave(makeDetail("something-new"));
-        assert.equal(saved.value.translateOverlayStyle, "blurNeutral");
+        assert.equal(saved.value.translateOverlayStyle, "sampled");
     });
 });

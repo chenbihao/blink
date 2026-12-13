@@ -677,6 +677,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<serde_json::Value, 
             request_timeout: std::time::Duration::from_secs(600),
             stall_timeout: std::time::Duration::from_secs(60),
             max_bytes: Some(crate::infra::utils::download::UPDATE_PACKAGE_MAX_BYTES),
+            deadline: None,
         };
         let prog_chunk = progress.clone();
         let app_chunk = app_for_task.clone();

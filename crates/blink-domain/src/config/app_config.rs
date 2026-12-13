@@ -9,6 +9,7 @@ use sqlx::SqlitePool;
 use super::shards::{
     AiPermissionConfig, AppearanceConfig, CalcConfig, ChordConfig, ContextConfig, DisableConfig,
     FileSearchConfig, HotkeyConfig, SearchConfig, StartMenuConfig, SuggestionConfig, WheelMode,
+    default_window_opacity,
 };
 use super::store::ConfigStore;
 
@@ -75,7 +76,7 @@ pub struct AppConfig {
     pub disabled_chord_actions: Vec<String>,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub window_acrylic: bool,
     /// AI HTTP 请求/响应体日志开关（0.21.16，默认关）。
     #[serde(default = "default_false")]
@@ -120,7 +121,7 @@ impl Default for AppConfig {
             chord_bindings: crate::chord::ChordBindings::default(),
             disabled_chord_actions: Vec::new(),
             window_opacity: default_window_opacity(),
-            window_acrylic: false,
+            window_acrylic: true,
             ai_http_body_log: false,
             onboarding_version: 0,
         }
@@ -252,9 +253,6 @@ fn default_autosuggest_min_score() -> f64 {
 }
 fn default_autosuggest_tab_key() -> String {
     "Tab".to_string()
-}
-fn default_window_opacity() -> f64 {
-    1.0
 }
 
 // ── 配置操作函数 ────────────────────────────────────────────────────────────────

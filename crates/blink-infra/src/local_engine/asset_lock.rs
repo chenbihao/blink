@@ -44,10 +44,18 @@ pub struct OrtLock {
     pub build_type: String,
     /// ORT archive 下载 URL。
     pub url: String,
+    pub archive_size_bytes: u64,
+    pub archive_sha256: String,
     /// License。
     pub license: String,
     /// DLL 文件清单。
     pub files: Vec<LockedFile>,
+}
+
+impl AssetLock {
+    pub fn download_size_bytes(&self) -> u64 {
+        self.ort.archive_size_bytes + self.models.iter().map(|model| model.size_bytes).sum::<u64>()
+    }
 }
 
 /// 模型文件锁定信息。

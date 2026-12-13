@@ -224,8 +224,13 @@ pub async fn apply_window_acrylic(
 
 pub async fn reset_app_config(app: &tauri::AppHandle) -> Result<(), String> {
     let _guard = SETTING_UPDATE_LOCK.lock().await;
-    crate::app::autostart::reset(app, &crate::app::config::AppConfig::default()).await?;
-    sync_app_glass(app, 1.0).await;
+    let defaults = crate::app::config::AppConfig::default();
+    crate::app::autostart::reset(app, &defaults).await?;
+    sync_app_glass(
+        app,
+        window_glass_opacity(defaults.window_acrylic, defaults.window_opacity),
+    )
+    .await;
     Ok(())
 }
 
