@@ -60,14 +60,26 @@
                     <circle cx="12" cy="19" r="1"/>
                 </svg>
             </button>
-            <!-- 更多菜单（展开式）。收纳一项要求 Chord 总开关与工作台（quick_panel）条目都开着，由 JS 现查后显示 -->
+            <!-- 更多菜单（展开式）。菜单项与桌面右键共用同一组（0.31.11）：
+                 收起到便签栏要求 Chord 总开关与工作台（quick_panel）条目都开着，由 JS 现查后显示 -->
             <div class="sticky-more-menu" hidden id="more-menu">
+                <button class="more-menu-item" hidden id="more-collapse">收起到便签栏</button>
                 <button class="more-menu-item" id="more-open-editor">在编辑器中打开</button>
-                <button class="more-menu-item" data-i18n="menu.stickyManager" id="more-open-manager">便签管理</button>
-                <button class="more-menu-item" hidden id="more-stash">收纳进工作台</button>
+                <div class="more-menu-separator"></div>
+                <button class="more-menu-item" id="more-locate">在便签栏定位</button>
             </div>
-            <!-- 关闭：保存最后一版正文并收起 -->
-            <button class="sticky-icon-btn sticky-icon-btn-close" data-i18n-title="sticky.close" id="btn-close" title="收起便签">
+            <!-- 收起到便签栏：保存正文与位置后隐藏桌面窗口，便签栏仍显示这条便签。
+                 常驻入口，不随 Chord 开关（0.31.11） -->
+            <button class="sticky-icon-btn" data-i18n-title="sticky.collapse" id="btn-collapse" title="收起到便签栏">
+                <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                     viewBox="0 0 24 24">
+                    <rect width="20" height="5" x="2" y="3" rx="1"/>
+                    <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/>
+                    <path d="M10 12h4"/>
+                </svg>
+            </button>
+            <!-- 关闭：有正文先确认，然后永久移除这条便签（0.31.11）。Esc 与窗口关闭仍是保存并收起 -->
+            <button class="sticky-icon-btn sticky-icon-btn-close" data-i18n-title="sticky.remove" id="btn-close" title="永久移除便签">
                 <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                      viewBox="0 0 24 24">
                     <line x1="18" x2="6" y1="6" y2="18"/>
@@ -138,6 +150,15 @@
     <div class="sticky-lease-banner" hidden id="sticky-lease-banner">
         <span class="sticky-lease-text" data-i18n="sticky.lease.readonly">该便签正在编辑器中编辑</span>
         <button class="sticky-lease-back" data-i18n="sticky.lease.back" id="sticky-lease-back" type="button">返回编辑器</button>
+    </div>
+
+    <!-- 0.31.11：永久移除确认。提示当前摘要与后果；Esc / 取消都不移除 -->
+    <div class="sticky-confirm" hidden id="sticky-confirm">
+        <p class="sticky-confirm-text" id="sticky-confirm-text"></p>
+        <div class="sticky-confirm-actions">
+            <button class="sticky-confirm-btn" id="sticky-confirm-cancel" type="button">取消</button>
+            <button class="sticky-confirm-btn sticky-confirm-danger" id="sticky-confirm-ok" type="button">永久移除</button>
+        </div>
     </div>
 </div>
 

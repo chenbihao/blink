@@ -181,6 +181,80 @@
     background: var(--sticky-btn-hover);
 }
 
+.more-menu-separator {
+    height: 1px;
+    margin: 2px 4px;
+    background: var(--sticky-border, var(--surface-2));
+}
+
+/* ── 0.31.11：永久移除确认（标题栏 × 的确认浮层）── */
+.sticky-confirm {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    background: var(--sticky-shadow, rgba(0, 0, 0, 0.35));
+    z-index: 300;
+}
+
+.sticky-confirm-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    max-width: 240px;
+    padding: 12px;
+    background: var(--sticky-bg, var(--surface));
+    border: 1px solid var(--sticky-border, var(--surface-2));
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-modal);
+}
+
+.sticky-confirm-text {
+    margin: 0;
+    font-size: var(--text-xs);
+    line-height: 1.6;
+    color: var(--sticky-text);
+    /* 中文不斜体铁则 */
+    font-style: normal;
+    word-break: break-word;
+}
+
+.sticky-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.sticky-confirm-btn {
+    padding: 4px 10px;
+    border: 1px solid var(--sticky-border, var(--surface-2));
+    background: transparent;
+    color: var(--sticky-text);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+    transition: background var(--transition-base);
+    /* 中文不斜体铁则 */
+    font-style: normal;
+}
+
+.sticky-confirm-btn:hover {
+    background: var(--sticky-btn-hover);
+}
+
+.sticky-confirm-danger {
+    background: var(--red-bg);
+    border-color: var(--red-border);
+    color: var(--red);
+}
+
+.sticky-confirm-danger:hover {
+    background: var(--red-border);
+}
+
 /* ── 编辑区（Tiptap IR + textarea 降级）── */
 
 /* 0.18.3：MD 工具栏样式已抽至 components/md-toolbar.css（与内容编辑器共用）。

@@ -43,6 +43,9 @@ function setup() {
         textareaEl: editor, contextMenuEl: null, geometryTimer: null, SAVE_DEBOUNCE_MS: 500,
         setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
         clearTimeout(id) { timers.delete(id); },
+        // 0.31.11 移除确认的静态浮层：retireWindow 会经 hideConfirm 摸到它们。
+        confirmEl: {hidden: true}, confirmText: {}, confirmOk: {}, confirmCancel: {},
+        confirmResolve: null, removeInFlight: null,
         getContent: () => "Draft",
         async getStickyNote() {
             if (state.readGate) await state.readGate.promise;

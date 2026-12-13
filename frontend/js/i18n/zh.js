@@ -1804,7 +1804,6 @@ export const zh = {
     "menu.selectAll": "全选",
     "menu.openSettings": "打开设置",
     "menu.exit": "退出 Blink",
-    "menu.stickyManager": "便签管理",
     "menu.openNotes": "打开便签栏",
     "menu.quickPanel": "打开工作台",
     "menu.quickPanelFailed": "工作台未能打开，请重试",
@@ -2122,7 +2121,8 @@ export const zh = {
     "sticky.toolbar": "工具栏",
     "sticky.pin": "置顶",
     "sticky.more": "更多",
-    "sticky.close": "收起便签",
+    "sticky.collapse": "收起到便签栏",
+    "sticky.remove": "永久移除便签",
     "sticky.placeholder": "输入内容...",
 
     // ── Toast / 通用 ──

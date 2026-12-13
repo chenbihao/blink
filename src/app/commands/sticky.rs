@@ -207,6 +207,41 @@ pub async fn close_sticky_note(
     .map_err(CommandError::from)
 }
 
+/// 永久移除便签（0.31.11）：工作台便签栏的「永久移除便签」与桌面便签标题栏的
+/// `×` 共用这一宿主流程。
+///
+/// `expected_updated_at` 是确认移除时的 revision。桌面正文尚未保存或编辑器持有
+/// 租约时，宿主先完成保存与交接，返回 `needs_reconfirm` 携带最新 revision 与摘要，
+/// 调用方按最新状态重新确认后带 `reconfirmed` 再来；版本已变化按冲突报错。
+/// 空白草稿直接丢弃（`discarded`）。删除与移除登记在同一事务提交，已移除的便签
+/// 不再随迁移备份自动恢复。
+///
+/// 只有工作台（quick-panel）和显示这条便签的桌面窗口可以调用。
+#[tauri::command]
+pub async fn remove_sticky_note(
+    window: WebviewWindow,
+    id: String,
+    expected_updated_at: Option<i64>,
+    reconfirmed: Option<bool>,
+) -> Result<sticky_host::StickyRemoveOutcome, CommandError> {
+    let label = window.label();
+    let app = window.app_handle();
+    let owns = crate::infra::platform::window::get_sticky_window(&app, &id)
+        .is_some_and(|owner| owner.label() == label);
+    if label != "quick-panel" && !owns {
+        return Err(CommandError::new(
+            "permission_denied",
+            "只有工作台和便签自己的窗口可以移除便签",
+            false,
+        ));
+    }
+    let expected_updated_at = expected_updated_at
+        .ok_or_else(|| CommandError::new("invalid_args", "便签还没加载完，请稍后再试", true))?;
+    sticky_host::remove_note(&app, &label, &id, expected_updated_at, reconfirmed.unwrap_or(false))
+        .await
+        .map_err(CommandError::from)
+}
+
 /// 0.18.3 N+1：前端 preheat init 完成后调用，通知后端 spare 已就绪。
 ///
 /// 前端 `init()` preheat 路径完成后 invoke 此命令，后端将窗口 label

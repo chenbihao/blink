@@ -210,10 +210,10 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 | New | `Alt+S` (input box text goes into the note; empty input = blank note) / main-window right-click "Create note from search text" / clipboard entry right-click "Pin as note" | You can also choose "New note" in Workbench's Notes column |
 | Edit | Click the body and type | Live Markdown rendering (`#`, `**`, task lists, etc.), autosave, window title follows the first line |
 | Pin / color | Title-bar pin / palette button | 7 note colors |
-| Close semantics | `Esc` or `✕` | Saved first, then put away; the note stays in Workbench's Notes column and can be brought back any time. A blank note created this run that never had text is discarded |
-| Find & manage | Workbench's Notes column; "Sticky Manager" in a note's right-click or "More" menu and "Open Notes column" in the main window's right-click menu go straight there; from the tray's "Open Workbench", press `Alt+2` | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor |
+| Put away | The title bar's "Put away in Workbench" button / `Esc` / `Alt+F4` | Saved (body and position) first, then put away; the note stays in Workbench's Notes column and can be brought back any time. A blank note created this run that never had text is discarded on close |
+| Remove permanently | `✕` | A note with a body is confirmed first (the confirm shows its summary), then removed for good: it leaves the Notes column and never comes back from backups. A blank note is removed without a confirm |
+| Find & manage | Workbench's Notes column; "Locate in Notes" in a note's right-click or "More" menu and "Open Notes column" in the main window's right-click menu go straight there; from the tray's "Open Workbench", press `Alt+2` | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor, with "Remove note permanently" at the end |
 | Read the whole note | Hover a note card; right-click "Preview" | A card has only a summary; rest on it a moment to read the full text in the preview, which scrolls and can be selected to copy; `Esc` closes the preview |
-| Stash in Workbench | Note right-click / "More" menu | Needs both the Chord switch and the Workbench entry on; the same thing as closing, and the note can still be found in the Notes column after Chord is turned off |
 | Font zoom | **`Ctrl+wheel`** | 0.7~2.0× zoom; `Ctrl+middle-click` restores the default |
 
 ### Content editor
@@ -359,7 +359,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 9. **Press `Alt+Q` again in the main window's AI mode** to save the temporary conversation in a separate window.
 10. **Give Chord actions global hotkeys** to take screenshots or open chat while the main window is hidden.
 11. **Where an image edit goes depends on where it came from**: confirming replaces a pin in place (same position and zoom), updates the same Workbench entry, or copies to the clipboard for everything else. If the original changed while you were editing, you get a conflict notice and your edit stays open — copy it to the clipboard or save it as a file.
-12. **Closing a note doesn't delete it**: `✕` or `Esc` only puts it away. The Notes column of Workbench lists every note; click one to put it back where it was. "Open Workbench" in the tray gets you there — press `Alt+2` for the notes.
+12. **Putting a note away isn't deleting it**: `Esc` or the title bar's "Put away in Workbench" only puts it away, and the Notes column of Workbench lists every note — click one to put it back. `✕` is the one that removes it for good (a note with a body asks first). "Open Workbench" in the tray gets you there — press `Alt+2` for the notes.
 
 ---
 

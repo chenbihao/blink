@@ -1,6 +1,6 @@
 import {
     actOnQuickPanelImage, createStickyNote, editQuickPanelSidebar, getContentActions, getQuickPanelSidebar,
-    hideQuickPanel, openContentEditor, showStickyWindow,
+    hideQuickPanel, openContentEditor, removeStickyNote, showStickyWindow,
 } from "../shared/api.js";
 import {commandErrorText, listen, normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
@@ -319,6 +319,15 @@ export function createSidebar({epoch}) {
         if (!focus(noteKey({id}), false)) tabs.notes.focus({preventScroll: true});
     }
 
+    /** The keyboard comes back from a removed note: to the one now standing where it did, or to the Notes tab. */
+    function returnFromNote(id, at) {
+        const items = [...list.querySelectorAll("[data-sidebar-item]")]
+            .filter(node => node.dataset.sidebarItem.startsWith("note:"));
+        const target = items[Math.min(Math.max(at, 0), items.length - 1)];
+        if (target && focus(target.dataset.sidebarItem, false)) return;
+        tabs.notes.focus({preventScroll: true});
+    }
+
     async function refresh(request = epoch()) {
         if (!request) return;
         const sequence = ++loadSequence;
@@ -467,6 +476,44 @@ export function createSidebar({epoch}) {
         openContentEditor({source: {kind: "sticky", stickyId: note.id}}), "openFailed");
     // Off the desktop, a note goes back to where it was; on it, the user is taken to its window.
     const showNote = note => edit({kind: "show_note", id: note.id}, `note:${note.id}`);
+    /** What the first confirm of a removal says: the note as the list has it, and that there is no way back. */
+    const removeNoteDetail = note => tr("removeNoteConfirm", {
+        summary: oneLine([note.title, note.summary].filter(Boolean).join(" · ") || tr("blankNote"), 60),
+    });
+    /**
+     * Remove a note permanently (0.31.11). The host runs on the id and the
+     * revision the confirm showed. If the desktop body was saved on its way, or
+     * the editor still holds the lease, it answers `needs_reconfirm` with the
+     * revision and summary now in the note: the second confirm is asked with
+     * those, and only then does it run. A removal whose revision another entry
+     * has moved is a conflict, said in so many words.
+     */
+    const removeNoteAction = (note, reconfirmed = false, revisionOverride = null) => {
+        // A card taken out leaves a gap the keyboard should not fall through: its
+        // neighbours close ranks, and the one now at its place is where focus goes.
+        const at = data?.notes.indexOf(note) ?? -1;
+        // A retry from the confirm runs on what the list now says, not on the
+        // stale card; the second confirm runs on the revision the host returned.
+        const target = revisionOverride !== null ? {...note, revision: revisionOverride}
+            : data?.notes.find(item => noteKey(item) === noteKey(note)) ?? note;
+        // The second confirm takes the dialog over: the first confirm's wrapper
+        // must not close it, so a handoff answers false to it, whatever the
+        // exchange itself came to.
+        let handoff = false;
+        const result = perform(`note:remove:${target.id}`, async () => {
+            const outcome = await removeStickyNote(target.id, target.revision, reconfirmed);
+            if (outcome?.kind === "needs_reconfirm") {
+                handoff = true;
+                confirmPanelAction(tr("removeNote"), tr("removeNoteReconfirm", {
+                    summary: oneLine(outcome.summary || target.title || tr("blankNote"), 60),
+                }), tr("removeNoteAction"), () =>
+                    removeNoteAction(target, true, outcome.revision));
+                return false;
+            }
+            return outcome != null;
+        }, "noteActionFailed", "", () => returnFromNote(target.id, at));
+        return result.then(ok => (handoff ? false : ok));
+    };
     /** A new note opens on the desktop with the keyboard in it; the list has it when it is read again. */
     const createNote = () => perform("note:new", async () => {
         const note = await createStickyNote("");
@@ -538,6 +585,15 @@ export function createSidebar({epoch}) {
             item(note.visible ? "hideDesktopNote" : "showDesktopNote", () =>
                 edit({kind: note.visible ? "hide_note" : "show_note", id: note.id}, key)),
             item("openNoteEditor", () => openNote(note)),
+            // Removing a note permanently stands alone at the end (0.31.11): the
+            // confirm says what the note holds and that there is no way back.
+            {separator: true},
+            item("removeNote", () => {
+                // A dialog is about to take the panel: the preview's card takes the keyboard first.
+                notePreview.close(true);
+                confirmPanelAction(tr("removeNote"), removeNoteDetail(note), tr("removeNoteAction"),
+                    () => removeNoteAction(note));
+            }, {key: "remove", danger: true}),
         ];
     }
 

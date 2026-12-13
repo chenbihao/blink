@@ -1811,7 +1811,6 @@ export const en = {
     "menu.selectAll": "Select all",
     "menu.openSettings": "Open Settings",
     "menu.exit": "Quit Blink",
-    "menu.stickyManager": "Sticky Manager",
     "menu.openNotes": "Open Notes column",
     "menu.quickPanel": "Open Workbench",
     "menu.quickPanelFailed": "Workbench could not open. Try again.",
@@ -2127,7 +2126,8 @@ export const en = {
     "sticky.toolbar": "Toolbar",
     "sticky.pin": "Keep on top",
     "sticky.more": "More",
-    "sticky.close": "Hide note",
+    "sticky.collapse": "Put away in Workbench",
+    "sticky.remove": "Remove note permanently",
     "sticky.placeholder": "Type a note…",
 
     // ── Toast / common ──

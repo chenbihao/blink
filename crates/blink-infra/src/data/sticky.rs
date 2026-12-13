@@ -210,6 +210,13 @@ const MIGRATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS sticky_migrations (
             applied_at INTEGER NOT NULL
         )";
 
+/// 已被用户永久移除的便签（0.31.11）。删除便签与登记 id 在同一事务提交；
+/// 迁移备份的自动恢复按它跳过——降级再升级后，移除过的便签不再回来。
+const REMOVED_TABLE: &str = "CREATE TABLE IF NOT EXISTS sticky_removed_notes (
+            id TEXT PRIMARY KEY,
+            removed_at INTEGER NOT NULL
+        )";
+
 /// 0.31.9 一次性迁移的标记名：旧回收站便签转为「已收起」。
 const TRASH_TO_COLLAPSED: &str = "trash_to_collapsed_0_31_9";
 
@@ -262,6 +269,12 @@ pub async fn init_db(pool: &SqlitePool, backup_dir: &Path) -> Result<(), String>
         .map_err(|e| e.to_string())?;
 
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_sticky_updated ON sticky_notes(updated_at)")
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 0.31.11：永久移除的便签登记表，随删除在同一事务写入。
+    sqlx::query(REMOVED_TABLE)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -486,15 +499,26 @@ async fn read_backup(path: &Path) -> Result<Vec<LegacyRow>, String> {
 /// 把备份里还在、库里已经没有的便签恢复回来，一律保持收起。
 ///
 /// 旧版启动时会删除已收起的活跃便签，降级一次就会丢掉它们；再升级时由这里找回。
+/// 用户在 0.31.11 之后永久移除的便签不在此列（`sticky_removed_notes` 里有登记）：
+/// 移除是用户明确作出的决定，不随备份恢复回来。
 /// 返回恢复的条数；备份不存在时什么也不做。
 pub async fn restore_missing_notes(pool: &SqlitePool, backup_path: &Path) -> Result<usize, String> {
     if !backup_path.try_exists().map_err(|error| error.to_string())? {
         return Ok(0);
     }
     let rows = read_backup(backup_path).await?;
+    let removed: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM sticky_removed_notes")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let removed: std::collections::HashSet<String> = removed.into_iter().map(|(id,)| id).collect();
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let mut restored = 0;
     for mut row in rows {
+        if removed.contains(&row.note.id) {
+            continue;
+        }
         row.note.visible = false;
         row.trashed = 0;
         row.deleted_at = None;
@@ -881,6 +905,46 @@ pub async fn collapse_note(
     Ok(Ok(outcome))
 }
 
+/// 永久移除便签：删除与登记已移除 id 在同一事务提交（0.31.11）。
+///
+/// `expected_updated_at` 是确认移除时的 revision：过期时整个事务不生效，返回
+/// Conflict——另一个入口已经改过这条便签，移除决定要按最新内容重新确认。
+/// 语义与 [`collapse_note`] 的内层错误一致。
+pub async fn remove(
+    pool: &SqlitePool,
+    id: &str,
+    expected_updated_at: i64,
+) -> Result<StickyWriteOutcome, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let current =
+        sqlx::query_scalar::<_, i64>("SELECT updated_at FROM sticky_notes WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some(actual_updated_at) = current else {
+        return Ok(StickyWriteOutcome::NotFound);
+    };
+    if actual_updated_at != expected_updated_at {
+        return Ok(StickyWriteOutcome::Conflict { actual_updated_at });
+    }
+    sqlx::query("DELETE FROM sticky_notes WHERE id = ?1 AND updated_at = ?2")
+        .bind(id)
+        .bind(expected_updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("INSERT OR IGNORE INTO sticky_removed_notes (id, removed_at) VALUES (?1, ?2)")
+        .bind(id)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    tracing::info!(sticky_id = %id, "便签已永久移除：删除与移除登记同事务提交");
+    Ok(StickyWriteOutcome::Applied { updated_at: expected_updated_at })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,6 +1284,78 @@ mod tests {
             0
         );
         assert_eq!(list(&fixture.pool).await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn removal_is_recorded_in_the_same_transaction_and_checked_against_the_revision() {
+        let fixture = Fixture::fresh().await;
+        let pool = &fixture.pool;
+        let note = insert_note(pool, "doomed").await;
+
+        // 版本过期：整个事务不生效，便签还在，也没有移除登记。
+        assert_eq!(
+            remove(pool, "doomed", note.updated_at - 1).await.unwrap(),
+            StickyWriteOutcome::Conflict { actual_updated_at: note.updated_at }
+        );
+        assert!(get(pool, "doomed").await.is_some());
+        let removed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sticky_removed_notes")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(removed, 0);
+
+        // 不存在的便签报 NotFound。
+        assert_eq!(
+            remove(pool, "missing", 1).await.unwrap(),
+            StickyWriteOutcome::NotFound
+        );
+
+        // 版本对上：便签删除，移除登记同事务落下。
+        assert!(matches!(
+            remove(pool, "doomed", note.updated_at).await.unwrap(),
+            StickyWriteOutcome::Applied { .. }
+        ));
+        assert!(get(pool, "doomed").await.is_none());
+        let removed: Vec<(String,)> = sqlx::query_as("SELECT id FROM sticky_removed_notes")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(removed, [("doomed".to_string(),)]);
+    }
+
+    #[tokio::test]
+    async fn notes_removed_by_the_user_do_not_come_back_from_the_backup() {
+        let fixture = Fixture::legacy().await;
+        init_db(&fixture.pool, fixture.dir.path()).await.unwrap();
+
+        // 用户永久移除两条：一条在桌面上，一条已收起。
+        let desktop = get(&fixture.pool, "desktop").await.unwrap();
+        let hidden = get(&fixture.pool, "hidden").await.unwrap();
+        assert!(matches!(
+            remove(&fixture.pool, "desktop", desktop.updated_at).await.unwrap(),
+            StickyWriteOutcome::Applied { .. }
+        ));
+        assert!(matches!(
+            remove(&fixture.pool, "hidden", hidden.updated_at).await.unwrap(),
+            StickyWriteOutcome::Applied { .. }
+        ));
+
+        // 降级到旧版再升级：旧版删掉剩余的已收起便签，备份里被移除过的两条不再回来，
+        // 其余缺失的照原规则找回（保持收起）。
+        fixture.run_legacy_startup().await;
+        init_db(&fixture.pool, fixture.dir.path()).await.unwrap();
+        let notes = list(&fixture.pool).await;
+        let by_id = |id: &str| notes.iter().find(|note| note.id == id);
+        assert!(by_id("desktop").is_none(), "移除过的便签不从备份恢复");
+        assert!(by_id("hidden").is_none(), "移除过的便签不从备份恢复");
+        assert!(
+            by_id("unpinned").is_some_and(|note| note.visible),
+            "一直在桌面上的便签原样保留"
+        );
+        for id in ["trashed", "expired"] {
+            let note = by_id(id).unwrap_or_else(|| panic!("{id} 照常找回"));
+            assert!(!note.visible, "{id} 保持收起");
+        }
     }
 
     #[tokio::test]

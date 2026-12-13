@@ -393,6 +393,29 @@ impl StickyService {
         }
     }
 
+    /// 永久移除便签（0.31.11）。
+    ///
+    /// `expected_updated_at` 是确认移除时的 revision：过期时返回 Conflict——
+    /// 另一个入口已经改过这条便签，移除决定要按最新内容重新确认。删除与
+    /// 已移除登记在同一事务提交（infra），迁移备份的自动恢复按登记跳过，
+    /// 移除过的便签不会随旧备份回来。
+    pub async fn remove_note(&self, id: &str, expected_updated_at: i64) -> Result<(), StickyError> {
+        use blink_infra::data::sticky::StickyWriteOutcome;
+
+        match blink_infra::data::sticky::remove(&self.history_pool, id, expected_updated_at)
+            .await
+            .map_err(|e| StickyError::Db { detail: e })?
+        {
+            StickyWriteOutcome::Applied { .. } => Ok(()),
+            StickyWriteOutcome::NotFound => Err(StickyError::NotFound { id: id.to_string() }),
+            StickyWriteOutcome::Conflict { actual_updated_at } => Err(StickyError::Conflict {
+                id: id.to_string(),
+                expected_updated_at,
+                actual_updated_at,
+            }),
+        }
+    }
+
     /// 恢复服务：启动时异步加载所有便签。
     ///
     /// 返回 `visible=true` 的便签列表（需恢复窗口）。收起的便签不恢复窗口，
@@ -607,6 +630,33 @@ mod service_tests {
                 .close_note(&gone.id, "", revision)
                 .await
                 .unwrap_err(),
+            StickyError::NotFound { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn removal_requires_the_confirmed_revision_and_is_final() {
+        let (service, _dir) = service().await;
+        let note = service
+            .create_note("要删的便签", StickyColor::default())
+            .await
+            .unwrap();
+        // 别的入口先改了正文：确认时的版本已过期，移除被拦下。
+        let newer = service
+            .update_content(&note.id, "他方写入", Some(note.updated_at))
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.remove_note(&note.id, note.updated_at).await.unwrap_err(),
+            StickyError::Conflict { .. }
+        ));
+        assert!(service.get_note(&note.id).await.is_some(), "过期版本不删除");
+
+        // 版本对上：删除落地，再也读不到。
+        service.remove_note(&note.id, newer).await.unwrap();
+        assert!(service.get_note(&note.id).await.is_none());
+        assert!(matches!(
+            service.remove_note(&note.id, newer).await.unwrap_err(),
             StickyError::NotFound { .. }
         ));
     }

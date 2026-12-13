@@ -855,6 +855,14 @@ export function closeStickyNote(id, finalContent, expectedUpdatedAt) {
     return invoke("close_sticky_note", {id, finalContent, expectedUpdatedAt});
 }
 
+/** 0.31.11：永久移除便签（工作台便签栏与桌面标题栏 × 共用的宿主流程）。
+ *  返回 `{kind: "removed"|"discarded"|"needs_reconfirm", revision?, summary?}`：
+ *  `needs_reconfirm` 表示桌面正文刚保存落库或编辑器仍持有租约，须按返回的
+ *  revision 与摘要重新确认后带 `reconfirmed` 再来。 */
+export function removeStickyNote(id, expectedUpdatedAt, reconfirmed = false) {
+    return invoke("remove_sticky_note", {id, expectedUpdatedAt, reconfirmed});
+}
+
 export const showQuickPanel = () => invoke("quick_panel_show");
 export const quickPanelReady = () => invoke("quick_panel_ready");
 export const quickPanelFocused = epoch => invoke("quick_panel_focused", {epoch});

@@ -36,7 +36,7 @@ const listeners = new Map();
 let epoch = 1;
 // What the host answers, until a test changes it.
 const host = {tab: "images", notes, answer: null, editError: null, createError: null,
-    created: note("new", {visible: true}), bodies, readError: null};
+    created: note("new", {visible: true}), bodies, readError: null, removeError: null, removeAnswers: null};
 globalThis.__TAURI__ = {
     core: {async invoke(command, args) {
         calls.push({command, args});
@@ -57,6 +57,9 @@ globalThis.__TAURI__ = {
             case "create_sticky_note":
                 if (host.createError) throw host.createError;
                 return host.created;
+            case "remove_sticky_note":
+                if (host.removeError) throw host.removeError;
+                return host.removeAnswers?.length ? host.removeAnswers.shift() : {kind: "removed"};
             default: return null;
         }
     }},
@@ -95,6 +98,12 @@ const shown = () => calls.filter(call => call.command === "show_context_menu")
 const labels = rows => rows.map(row => row.separator ? null : row.label);
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const notice = () => ({text: status.textContent, error: feedback.hasAttribute("data-error")});
+/** Confirm the dialog the panel has open, as its confirm button does, and let what it started finish. */
+async function confirm() {
+    panel.byId.get("form").emit("submit");
+    await settle();
+    await settle();
+}
 /** Right-click `target` and wait for the menu: what the menu became. */
 async function rightClick(target) {
     calls.length = 0;
@@ -179,12 +188,12 @@ test("choosing a note asks the host for it: put away, it is shown where it was; 
 test("the menu offers a look first, then by where the note is the way into the list or back out of it, then the editor", async () => {
     await toNotes();
     const onDesktop = await rightClick(card("a"));
-    assert.deepEqual(labels(onDesktop.rows), ["预览", "收起", "在编辑器中打开"]);
+    assert.deepEqual(labels(onDesktop.rows), ["预览", "收起", "在编辑器中打开", null, "永久移除便签"]);
     await choose(onDesktop, "收起");
     assert.deepEqual(edits(), [{kind: "hide_note", id: "a"}]);
 
     const putAway = await rightClick(card("b"));
-    assert.deepEqual(labels(putAway.rows), ["预览", "放到桌面", "在编辑器中打开"]);
+    assert.deepEqual(labels(putAway.rows), ["预览", "放到桌面", "在编辑器中打开", null, "永久移除便签"]);
     await choose(putAway, "放到桌面");
     assert.deepEqual(edits(), [{kind: "show_note", id: "b"}]);
 
@@ -194,8 +203,10 @@ test("the menu offers a look first, then by where the note is the way into the l
 
     setLang("en");
     try {
-        assert.deepEqual(labels((await rightClick(card("a"))).rows), ["Preview", "Hide", "Open in editor"]);
-        assert.deepEqual(labels((await rightClick(card("b"))).rows), ["Preview", "Show on desktop", "Open in editor"]);
+        assert.deepEqual(labels((await rightClick(card("a"))).rows),
+            ["Preview", "Hide", "Open in editor", null, "Remove note permanently"]);
+        assert.deepEqual(labels((await rightClick(card("b"))).rows),
+            ["Preview", "Show on desktop", "Open in editor", null, "Remove note permanently"]);
     } finally {
         setLang("zh");
         await toNotes();
@@ -364,7 +375,7 @@ test("a right-click in the preview is its note's menu, without offering the prev
     await choose(await rightClick(card("b")), "预览");
     await settle();
     const inside = await rightClick(notePane);
-    assert.deepEqual(labels(inside.rows), ["放到桌面", "在编辑器中打开"]);
+    assert.deepEqual(labels(inside.rows), ["放到桌面", "在编辑器中打开", null, "永久移除便签"]);
     // Chosen there, it is the note's card the request is for. The preview stays: the
     // note only moved, its text is the same.
     host.mirrorEdits = true;
@@ -388,7 +399,8 @@ test("the keyboard reaches Preview: the menu a card's context key opens has it",
     document.fire("keydown", {target: card("a"), key: "F10", shiftKey: true});
     await settle();
     const menu = shown().at(-1);
-    assert.deepEqual([labels(menu.rows), menu.anchor], [["预览", "收起", "在编辑器中打开"], [0, 0]],
+    assert.deepEqual([labels(menu.rows), menu.anchor],
+        [["预览", "收起", "在编辑器中打开", null, "永久移除便签"], [0, 0]],
         "the menu opens at the card, for the keyboard");
     await choose(menu, "预览");
     await settle();
@@ -498,4 +510,56 @@ test("a text that is not what the list says is there is not shown: the list is r
     host.notes = notes;
     sidebar.escape();
     await toNotes();
+});
+
+
+test("removing a note permanently is confirmed twice when the host says the body moved, and the keyboard falls to what took its place", async () => {
+    await toNotes();
+    card("b").focus();
+    await rightClick(card("b"));
+    await settle();
+    // The last row is the removal, on its own behind a line.
+    await choose(shown().at(-1), "永久移除便签");
+    assert.equal(panel.byId.get("dialog").open, true, "removal is confirmed first");
+    assert.match(panel.byId.get("dialog-body").querySelector("p").textContent, /周会 · 看板过一遍/,
+        "the confirm says what the note holds");
+
+    // Cancelling asks the host nothing.
+    panel.byId.get("dialog-actions").children[0].emit("click");
+    await settle();
+    assert.equal(panel.byId.get("dialog").open, false);
+    assert.deepEqual(asked("remove_sticky_note"), []);
+
+    await rightClick(card("b"));
+    await choose(shown().at(-1), "永久移除便签");
+    host.removeAnswers = [{kind: "needs_reconfirm", revision: 9, summary: "新版摘要"}];
+    await confirm();
+    assert.deepEqual(asked("remove_sticky_note"),
+        [{id: "b", expectedUpdatedAt: 1, reconfirmed: false}]);
+    assert.equal(panel.byId.get("dialog").open, true, "the host's answer asks for another look");
+    assert.match(panel.byId.get("dialog-body").querySelector("p").textContent, /新版摘要/,
+        "the second confirm says what the note now holds");
+    host.notes = [notes[0], notes[2]];
+    await confirm();
+    assert.deepEqual(asked("remove_sticky_note")[1],
+        {id: "b", expectedUpdatedAt: 9, reconfirmed: true});
+    assert.equal(panel.byId.get("dialog").open, false, "removed at last");
+    assert.deepEqual(cards(), ["note:a", "note:c"]);
+    assert.equal(focused(), "note:c", "the card now at its place has the keyboard");
+});
+
+test("a removal the host refuses is said in the dialog it was confirmed in, and the list stays", async () => {
+    host.notes = notes;
+    await toNotes();
+    host.removeError = {code: "conflict", message: "便签已被修改，请重试", retryable: true};
+    try {
+        await rightClick(card("b"));
+        await choose(shown().at(-1), "永久移除便签");
+        await confirm();
+        assert.equal(panel.byId.get("dialog").open, true);
+        assert.equal(panel.byId.get("dialog-message").textContent, "便签已被其他入口修改，请重试。");
+        assert.deepEqual(cards(), ["note:a", "note:b", "note:c"], "nothing moved");
+    } finally {
+        host.removeError = null;
+    }
 });

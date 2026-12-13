@@ -142,9 +142,15 @@ const labels = {
     // “暂存到工作台”的菜单文案由内容动作目录下发；贴图窗口暂存时的提示在 i18n `pin.stage.*`
     restoreDesktopImage: ["钉回桌面", "Pin back to desktop"],
     restoreImageFailed: ["无法显示钉图，请重试。", "Could not show the image. Try again."],
-    // 0.31.9：桌面便签的收纳指令与便签栏共用这一段。收纳与关闭落到同一份数据，
-    // 只是它要求 Chord 总开关与工作台条目都开着。
-    stashNote: ["收纳进工作台", "Stash in Workbench"],
+    // 0.31.11：桌面便签的收起、定位与永久移除，和便签栏共用这一段。菜单里的收起项
+    // 沿用 Chord 门禁（要求 Chord 总开关与工作台条目都开着）；标题栏收起按钮与
+    // Esc 不受它约束。移除与关闭落到同一份宿主流程，移除过的便签不再随备份回来。
+    collapseNote: ["收起到便签栏", "Put away in Workbench"],
+    locateNote: ["在便签栏定位", "Locate in Notes"],
+    removeNote: ["永久移除便签", "Remove note permanently"],
+    removeNoteAction: ["永久移除", "Remove permanently"],
+    removeNoteConfirm: ["「{summary}」将被永久移除，无法恢复。", "\"{summary}\" will be removed permanently. This cannot be undone."],
+    removeNoteReconfirm: ["便签已有更新：「{summary}」。仍要永久移除吗？无法恢复。", "The note has changed: \"{summary}\". Remove it permanently anyway? This cannot be undone."],
     noteSaveFailed: ["便签保存失败，仍可在桌面编辑。", "The note could not be saved. You can still edit it on the desktop."],
     noteHideFailed: ["便签未能收起，请重试。", "Could not hide the note. Try again."],
     noteShowFailed: ["便签未能放到桌面，请重试。", "Could not show the note. Try again."],

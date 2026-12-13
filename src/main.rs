@@ -2567,6 +2567,8 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::open_sticky_manager,
         // 便签关闭（× / Esc / 窗口关闭共用）
         app::commands::close_sticky_note,
+        // 0.31.11 永久移除便签（工作台便签栏与桌面标题栏共用）
+        app::commands::remove_sticky_note,
         // 0.18.3 便签预热
         app::commands::sticky_spare_ready,
         // P0-2 便签关闭 ack

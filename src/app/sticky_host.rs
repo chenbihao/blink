@@ -26,7 +26,7 @@ use crate::app::window_orchestrator::on_ui;
 use crate::domain::event_names::EventNames;
 use crate::domain::sticky::{
     StickyChangeSource, StickyCloseOutcome, StickyError, StickyNote, StickyService,
-    StickyWorkflowError,
+    StickyWorkflowError, derive_sticky_title,
 };
 use crate::infra::platform::window::{
     get_sticky_window, hide_sticky_window, release_sticky_window, show_sticky_window,
@@ -163,25 +163,28 @@ pub(crate) async fn close_sticky(
             Ok(StickyCloseOutcome::Collapsed { updated_at })
         }
         StickyCloseOutcome::Discarded => {
-            let _ = app.emit(
-                EventNames::STICKY_DELETED,
-                serde_json::json!({ "stickyId": id }),
-            );
-            // 等窗口收到这次调用的结果之后再释放它：它还要给关闭它的那次调用回话。
-            let app = app.clone();
-            let note_id = id.to_string();
-            let sticky_id = id.to_string();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let released = on_ui(&app, move |app| release_sticky_window(app, &note_id)).await;
-                if let Err(error) = released {
-                    // 便签已经不在了，窗口留着也只是个空壳：下次放出不会再用到它。
-                    tracing::warn!(sticky_id = %sticky_id, %error, "空白草稿已丢弃，但窗口未能释放");
-                }
-            });
+            publish_removed(app, id);
             Ok(StickyCloseOutcome::Discarded)
         }
     }
+}
+
+/// 便签已从库里移除（用户永久移除，或空白草稿被丢弃）：广播删除事件——面板据此
+/// 刷新，编辑器据此结束会话（未保存的正文保留为恢复草稿）——再等这次调用的调用方
+/// 拿到结果之后释放窗口。
+fn publish_removed(app: &AppHandle, id: &str) {
+    let _ = app.emit(EventNames::STICKY_DELETED, serde_json::json!({ "stickyId": id }));
+    let app = app.clone();
+    let note_id = id.to_string();
+    let sticky_id = id.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let released = on_ui(&app, move |app| release_sticky_window(app, &note_id)).await;
+        if let Err(error) = released {
+            // 便签已经不在了，窗口留着也只是个空壳：下次放出不会再用到它。
+            tracing::warn!(sticky_id = %sticky_id, %error, "便签已移除，但窗口未能释放");
+        }
+    });
 }
 
 /// 收起便签。
@@ -248,8 +251,10 @@ pub(crate) async fn finish_hide_request(
 ) -> Result<i64, StickyHostError> {
     let state = app.state::<NoteHides>();
     let _transition = state.transition.lock().await;
-    let reply = state.resolve(request, id, caller)?;
+    let (reply, save_only) = state.resolve(request, id, caller)?;
     let result = match revision {
+        // 只保存的请求（移除前的正文交接）：revision 原样交回，不提交可见性。
+        Some(revision) if save_only => Ok(revision),
         Some(revision) => commit_collapse_locked(app, id, Some(revision)).await,
         None => Err(StickyHostError::SaveFailed),
     };
@@ -273,6 +278,130 @@ async fn commit_collapse_locked(
     }
     emit_visibility(app, id, false);
     Ok(updated_at)
+}
+
+/// 永久移除便签的结果（0.31.11）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum StickyRemoveOutcome {
+    /// 已永久移除：删除与移除登记同事务提交，窗口与编辑器由删除事件收尾。
+    Removed,
+    /// 本次新建、从未写过正文的空白草稿已直接丢弃。
+    Discarded,
+    /// 还不能按确认时的内容移除：桌面正文刚刚保存落库，或编辑器仍持有租约。
+    /// 调用方须按返回的 revision 与摘要重新确认后再执行。
+    NeedsReconfirm { revision: i64, summary: String },
+}
+
+/// 摘要用于移除确认：与面板便签卡同一派生——首行为题，随后至多三行。
+fn note_summary(note: &StickyNote) -> String {
+    let mut lines = note.content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let title = lines.next().map(|line| derive_sticky_title(line, "en")).unwrap_or_default();
+    let rest = lines.take(3).map(|line| derive_sticky_title(line, "en")).collect::<Vec<_>>();
+    if rest.is_empty() { title } else { format!("{title} {}", rest.join(" ")) }
+}
+
+/// 永久移除便签：删除与移除登记在同一事务提交，移除过的便签不再随迁移备份恢复。
+///
+/// 流程按调用方带来的 `(id, 确认时的 revision)` 执行：
+/// - **空白草稿**（本次新建、从未写过正文且此刻没有正文）直接丢弃，与关闭的丢弃
+///   同一条路径；它从没进过任何备份，无需登记。
+/// - **编辑器持有租约**时，正文以编辑器保存到库里的版本为准，未保存的草稿随删除
+///   保留为恢复草稿。第一次请求先请调用方按这个事实重新确认（`reconfirmed`）。
+/// - **桌面正文可能未保存**（调用方不是这条便签自己的窗口）时，先请桌面窗口保存
+///   并回报 revision：版本前移说明确认时看到的不是将要删除的内容，同样请调用方
+///   重新确认；版本一致才落到删除。
+/// - 版本过期（另一个入口已改写）按冲突报错，调用方重新确认。
+pub(crate) async fn remove_note(
+    app: &AppHandle,
+    caller: &str,
+    id: &str,
+    expected_updated_at: i64,
+    reconfirmed: bool,
+) -> Result<StickyRemoveOutcome, StickyHostError> {
+    let state = app.state::<NoteHides>();
+    let service = service(app)?;
+    let note = {
+        let _transition = state.transition.lock().await;
+        service.get_existing_note(id).await?
+    };
+
+    if service.is_blank_draft(id) && note.content.trim().is_empty() {
+        service.close_note(id, "", expected_updated_at).await?;
+        publish_removed(app, id);
+        return Ok(StickyRemoveOutcome::Discarded);
+    }
+
+    if editor_holds_lease(app, id) {
+        if !reconfirmed {
+            return Ok(StickyRemoveOutcome::NeedsReconfirm {
+                revision: note.updated_at,
+                summary: note_summary(&note),
+            });
+        }
+    } else {
+        // 这条便签自己的窗口是正文的持有者：它发起移除前已把最后一版落库。
+        // 其余调用方（工作台便签栏）请窗口保存并回报，再按回报的版本决定。
+        let owns_window = get_sticky_window(app, id).is_some_and(|window| window.label() == caller);
+        if !owns_window {
+            let window = {
+                let _transition = state.transition.lock().await;
+                get_sticky_window(app, id).filter(|window| window.is_visible().unwrap_or(true))
+            };
+            if let Some(window) = window {
+                let revision = save_via_window(app, id, &window).await?;
+                if revision != expected_updated_at {
+                    // 确认之后桌面正文又保存进了新内容：按落库后的最新版本重新确认。
+                    let summary = service
+                        .get_note(id)
+                        .await
+                        .map(|note| note_summary(&note))
+                        .unwrap_or_default();
+                    return Ok(StickyRemoveOutcome::NeedsReconfirm { revision, summary });
+                }
+            }
+        }
+    }
+
+    service.remove_note(id, expected_updated_at).await?;
+    publish_removed(app, id);
+    Ok(StickyRemoveOutcome::Removed)
+}
+
+/// 请桌面便签窗口保存最后一版正文并回报 revision（0.31.11，只保存不收起）。
+///
+/// 与 [`hide_note`] 的应答链路相同：窗口保存后经回复命令交回新 revision，这里只
+/// 取回它，不提交任何可见性。窗口没能保存时按保存失败处理——移除不继续。
+async fn save_via_window(
+    app: &AppHandle,
+    id: &str,
+    window: &tauri::WebviewWindow,
+) -> Result<i64, StickyHostError> {
+    let hides = app.state::<NoteHides>();
+    let (request, mut reply) = hides.begin_save(id, window.label())?;
+    let outcome = async {
+        app.emit_to(
+            window.label(),
+            EventNames::QUICK_PANEL_NOTE_HIDE,
+            serde_json::json!({ "id": id, "request": request }),
+        )
+        .map_err(|error| {
+            tracing::warn!(sticky_id = %id, %error, "未能通知桌面便签窗口保存正文");
+            StickyHostError::HideFailed
+        })?;
+        match tokio::time::timeout(Duration::from_secs(8), &mut reply).await {
+            Ok(outcome) => outcome,
+            Err(_) if hides.abandon(request) => return Err(StickyHostError::HideFailed),
+            Err(_) => reply.await,
+        }
+        .unwrap_or(Err(StickyHostError::HideFailed))
+    }
+    .await;
+    hides.abandon(request);
+    outcome.map_err(|error| {
+        tracing::warn!(sticky_id = %id, %error, "桌面正文未能在移除前保存，移除不继续");
+        StickyHostError::SaveFailed
+    })
 }
 
 /// 把便签放到桌面，返回放出后的 revision。
@@ -415,11 +544,11 @@ pub(crate) async fn stash_enabled(app: &AppHandle) -> bool {
     blink_domain::quick_panel::stash_enabled(chord.chord_enabled, &disabled)
 }
 
-/// 桌面便签的收起请求。
+/// 桌面便签的收起与保存请求。
 ///
-/// 一次请求对应「请这个窗口保存并收起」的一条事件；窗口保存完经回复命令交回
-/// 新的 revision，等待方据此提交。一条便签同时只挂一个在途请求，回复必须出自
-/// 发起时的那个窗口。
+/// 一次请求对应「请这个窗口保存」的一条事件；窗口保存完经回复命令交回新的
+/// revision，等待方据此提交收起或继续移除。一条便签同时只挂一个在途请求，
+/// 回复必须出自发起时的那个窗口。
 #[derive(Default)]
 pub(crate) struct NoteHides {
     transition: tokio::sync::Mutex<()>,
@@ -430,6 +559,8 @@ pub(crate) struct NoteHides {
 struct PendingHide {
     note: String,
     label: String,
+    /// 只保存不收起（0.31.11 移除前的正文交接）：回复只带回 revision。
+    save_only: bool,
     reply: oneshot::Sender<Result<i64, StickyHostError>>,
 }
 
@@ -439,6 +570,24 @@ impl NoteHides {
         &self,
         note: &str,
         label: &str,
+    ) -> Result<(u64, oneshot::Receiver<Result<i64, StickyHostError>>), StickyHostError> {
+        self.begin_with(note, label, false)
+    }
+
+    /// 登记一次只保存的请求（移除前的正文交接），窗口不必收起。
+    fn begin_save(
+        &self,
+        note: &str,
+        label: &str,
+    ) -> Result<(u64, oneshot::Receiver<Result<i64, StickyHostError>>), StickyHostError> {
+        self.begin_with(note, label, true)
+    }
+
+    fn begin_with(
+        &self,
+        note: &str,
+        label: &str,
+        save_only: bool,
     ) -> Result<(u64, oneshot::Receiver<Result<i64, StickyHostError>>), StickyHostError> {
         let mut pending = self.pending.lock().unwrap();
         if pending.values().any(|item| item.note == note) {
@@ -451,21 +600,25 @@ impl NoteHides {
             PendingHide {
                 note: note.to_string(),
                 label: label.to_string(),
+                save_only,
                 reply: send,
             },
         );
         Ok((request, receive))
     }
 
-    /// 取出回复通道。对不上编号、便签或窗口的回复都是过期的：那个请求已经结束，
-    /// 或者窗口已经换成了别的便签。这样的回复不算是这次请求的答案——请求原样留着，
-    /// 等发起时的那个窗口来回话。
+    /// 取出回复通道与请求的类别。对不上编号、便签或窗口的回复都是过期的：那个
+    /// 请求已经结束，或者窗口已经换成了别的便签。这样的回复不算是这次请求的
+    /// 答案——请求原样留着，等发起时的那个窗口来回话。
     fn resolve(
         &self,
         request: u64,
         note: &str,
         label: &str,
-    ) -> Result<oneshot::Sender<Result<i64, StickyHostError>>, StickyHostError> {
+    ) -> Result<
+        (oneshot::Sender<Result<i64, StickyHostError>>, bool),
+        StickyHostError,
+    > {
         let mut pending = self.pending.lock().unwrap();
         if !matches!(pending.get(&request), Some(item) if item.note == note && item.label == label)
         {
@@ -473,7 +626,7 @@ impl NoteHides {
         }
         pending
             .remove(&request)
-            .map(|item| item.reply)
+            .map(|item| (item.reply, item.save_only))
             .ok_or(StickyHostError::Expired)
     }
 
@@ -521,9 +674,13 @@ mod tests {
     async fn a_note_has_one_hide_in_flight_and_only_its_own_window_can_answer() {
         let hides = NoteHides::default();
         let (request, reply) = hides.begin("sticky_1", "sticky-spare-0").unwrap();
-        // 重复点击：同一便签的第二个请求被拒绝，第一个照常等待。
+        // 重复点击：同一便签的第二个请求被拒绝，第一个照常等待。保存请求同样受此约束。
         assert_eq!(
             hides.begin("sticky_1", "sticky-spare-0").unwrap_err(),
+            StickyHostError::HideFailed
+        );
+        assert_eq!(
+            hides.begin_save("sticky_1", "sticky-spare-0").unwrap_err(),
             StickyHostError::HideFailed
         );
         // 别的便签不受影响。
@@ -542,10 +699,11 @@ mod tests {
                 .resolve(request + 100, "sticky_1", "sticky-spare-0")
                 .is_err()
         );
-        // 对得上的回复只被接受一次。
-        let answer = hides
+        // 对得上的回复只被接受一次；收起请求不携带只保存的标记。
+        let (answer, save_only) = hides
             .resolve(request, "sticky_1", "sticky-spare-0")
             .unwrap();
+        assert!(!save_only);
         assert_eq!(
             hides
                 .resolve(request, "sticky_1", "sticky-spare-0")
@@ -556,9 +714,21 @@ mod tests {
         assert_eq!(settled(reply).await, Settled::Collapsed(11));
 
         // 保存失败如实交回，等待方据此不改持久化状态。
-        let failed = hides.resolve(other, "sticky_2", "sticky-spare-1").unwrap();
+        let (failed, _) = hides.resolve(other, "sticky_2", "sticky-spare-1").unwrap();
         failed.send(Err(StickyHostError::HideFailed)).unwrap();
         assert_eq!(settled(other_reply).await, Settled::Failed("hide_failed"));
+    }
+
+    #[tokio::test]
+    async fn a_save_request_only_carries_the_revision_back() {
+        let hides = NoteHides::default();
+        let (request, reply) = hides.begin_save("sticky_1", "sticky-spare-0").unwrap();
+        let (answer, save_only) = hides
+            .resolve(request, "sticky_1", "sticky-spare-0")
+            .unwrap();
+        assert!(save_only, "移除前的正文交接只保存，不收起");
+        answer.send(Ok(9)).unwrap();
+        assert_eq!(settled(reply).await, Settled::Collapsed(9));
     }
 
     #[tokio::test]

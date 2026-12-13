@@ -10,9 +10,14 @@
  *
  * 设计见 phases/0.16-clipboard-polish.md §5.9、phases/0.18-enhancement-chord.md §3.2。
  *
- * 0.31.9 便签统一管理：关闭（`×` / `Esc` / 窗口关闭）= 保存最后一版正文并收起，便签留在
- * 快捷面板的便签栏里等下次放出；「收纳进快捷面板」与关闭落到同一份数据，只是它要求
- * Chord 总开关与快捷面板条目都开着。回收站退役。
+ * 0.31.9 便签统一管理：`Esc` 与窗口关闭 = 保存最后一版正文并收起，便签留在
+ * 工作台的便签栏里等下次放出；回收站退役。
+ *
+ * 0.31.11 桌面便签收起与移除：标题栏 `×` 左侧常驻「收起到便签栏」（即旧的关闭
+ * 语义，不随 Chord 开关）；`×` 改为「关闭并移除便签」——有正文先确认，然后经
+ * 宿主 `remove_sticky_note` 永久移除，移除过的便签不再随迁移备份回来。右键与
+ * 顶部「更多」共用同一组菜单：收起到便签栏（沿 Chord 门禁）、在编辑器中打开、
+ * 在便签栏定位；改色用标题栏既有入口。
  */
 
 import {applyThemeFromConfig} from "../shared/theme.js";
@@ -27,12 +32,12 @@ import {
     openContentEditor,
     openStickyManager,
     quickPanelDesktopNote,
+    removeStickyNote,
     setStickyAlwaysOnTop,
     updateStickyAppearance,
     updateStickyContent,
     updateStickyGeometry,
 } from "../shared/api.js";
-import {createSwatchRow} from "./palette.js";
 import {tr as panelText} from "../quick-panel/strings.js";
 
 // ── 状态 ──────────────────────────────────────────────
@@ -131,10 +136,15 @@ const colorPalette = document.getElementById("color-palette");
 const pinBtn = document.getElementById("btn-pin");
 const moreBtn = document.getElementById("btn-more");
 const moreMenu = document.getElementById("more-menu");
+const moreCollapse = document.getElementById("more-collapse");
 const moreOpenEditor = document.getElementById("more-open-editor");
-const moreStash = document.getElementById("more-stash");
-const moreOpenManager = document.getElementById("more-open-manager");
+const moreLocate = document.getElementById("more-locate");
 const closeBtn = document.getElementById("btn-close");
+const collapseBtn = document.getElementById("btn-collapse");
+const confirmEl = document.getElementById("sticky-confirm");
+const confirmText = document.getElementById("sticky-confirm-text");
+const confirmOk = document.getElementById("sticky-confirm-ok");
+const confirmCancel = document.getElementById("sticky-confirm-cancel");
 const toolbarBtn = document.getElementById("btn-toolbar");
 const mdToolbar = document.getElementById("md-toolbar");
 
@@ -353,6 +363,7 @@ function registerStickyReload() {
         // 新便签不继承旧便签的编辑租约状态、开着的菜单与色板
         exitEditorLease();
         hideContextMenu();
+        hideConfirm();
         moreMenu.hidden = true;
         colorPalette.hidden = true;
 
@@ -802,25 +813,29 @@ function bindMoreMenu() {
         e.stopPropagation();
         colorPalette.hidden = true;
         moreMenu.hidden = !moreMenu.hidden;
-        // 收纳指令随 Chord 开关变化：每次打开菜单现查，关着就不出现这一项。
+        // 收起指令随 Chord 开关变化：每次打开菜单现查，关着就不出现这一项。
         if (!moreMenu.hidden) {
-            moreStash.hidden = true;
+            moreCollapse.hidden = true;
             void refreshStashAvailability().then(available => {
                 if (available !== null && !moreMenu.hidden) syncStashEntries();
             });
         }
     });
 
-    // 在编辑器中打开 / 便签管理 / 收纳进快捷面板：与右键菜单是同三个入口。
+    // 顶部「更多」与右键菜单是同一组入口（0.31.11）：收起到便签栏、在编辑器中
+    // 打开、在便签栏定位。
+    moreCollapse.addEventListener("click", () => void stashFromMenu());
     moreOpenEditor.addEventListener("click", () => void openInEditor());
-    moreOpenManager.addEventListener("click", () => void openManager());
-    moreStash.addEventListener("click", () => void stashFromMenu());
+    moreLocate.addEventListener("click", () => void locateInNotes());
 }
 
 /** 语言切换后刷新由 JS 写入的文案（静态 data-i18n 文案由 i18n 模块负责）。 */
 function refreshLocalizedUi() {
+    moreCollapse.textContent = panelText("collapseNote");
     moreOpenEditor.textContent = panelText("openNoteEditor");
-    moreStash.textContent = panelText("stashNote");
+    moreLocate.textContent = panelText("locateNote");
+    confirmOk.textContent = panelText("removeNoteAction");
+    confirmCancel.textContent = panelText("cancel");
     syncWindowTitle(getContent());
 }
 
@@ -842,22 +857,23 @@ async function openInEditor() {
     }
 }
 
-/** 便签管理：直达快捷面板的便签栏，并定位到这条便签（顶部「更多」与右键菜单同一入口）。 */
-async function openManager() {
+/** 在工作台便签栏定位这条便签（0.31.11，原「便签管理」；顶部「更多」与右键菜单同一入口）。 */
+async function locateInNotes() {
     hideContextMenu();
     moreMenu.hidden = true;
     try {
         await openStickyManager(stickyId);
     } catch (e) {
         const err = normalizeError(e);
-        console.error(`[sticky] 打开便签管理失败 [${err.code}]: ${err.message}`);
+        console.error(`[sticky] 在便签栏定位失败 [${err.code}]: ${err.message}`);
         showError(errorMessage(err) || panelText("noteActionFailed"));
     }
 }
 
-// ── 收纳进快捷面板（0.31.9）────────────────────────────
+// ── 收起到便签栏（0.31.9 收纳；0.31.11 沿用同一条宿主提交路径）────────
 
-/** 「收纳进快捷面板」此刻是否可用：Chord 总开关与快捷面板条目都开着才有。 */
+/** 「收起到便签栏」此刻是否可用：Chord 总开关与工作台条目都开着才有。
+ *  菜单里的收起项沿这个门禁；标题栏的收起按钮与 Esc 不受它约束。 */
 let stashAllowed = false;
 let stashRequest = 0;
 
@@ -883,18 +899,19 @@ function refreshStashAvailability() {
 
 /** 把最近一次的答案落到「更多」菜单上；右键菜单在创建时读的是同一个值。 */
 function syncStashEntries() {
-    moreStash.hidden = !stashAllowed;
-    moreStash.disabled = panelHideBusy;
+    moreCollapse.hidden = !stashAllowed;
+    moreCollapse.disabled = panelHideBusy;
 }
 
 /**
- * 菜单里的「收纳进快捷面板」：顶部「更多」与右键菜单共用。可用性在菜单打开时
+ * 菜单里的「收起到便签栏」：顶部「更多」与右键菜单共用。可用性在菜单打开时
  * 问过宿主，这里不再问——宿主执行时会复核 Chord 开关和窗口身份，开关已经关了
  * 就回 `note_stash_unavailable`，照此提示。
  */
 async function stashFromMenu(noteId = stickyId) {
     hideContextMenu();
     moreMenu.hidden = true;
+    hideConfirm();
     if (!noteId || panelHideBusy) return;
     await stashInQuickPanel(noteId);
 }
@@ -902,8 +919,15 @@ async function stashFromMenu(noteId = stickyId) {
 // ── 窗口控制 ──────────────────────────────────────────
 
 function bindWindowControls() {
-    // 关闭 = 保存最后一版正文并收起（与 Esc、窗口关闭是同一条路径）
-    closeBtn.addEventListener("click", () => void closeSticky());
+    // 收起到便签栏（0.31.11）：与 Esc、窗口关闭是同一条「保存并收起」路径。
+    // 常驻入口：Chord 关闭时标题栏仍提供收起。
+    collapseBtn.addEventListener("click", () => void closeSticky());
+
+    // × = 关闭并移除（0.31.11）：有正文先确认，然后经宿主永久移除；
+    // 空白草稿与清空过的便签直接走移除（没有内容可失去）。
+    closeBtn.addEventListener("click", () => void removeSticky());
+
+    bindConfirm();
 
     // 置顶切换
     pinBtn.addEventListener("click", async () => {
@@ -1053,7 +1077,130 @@ function retireWindow() {
     pendingContent = null;
     exitEditorLease();
     hideContextMenu();
+    hideConfirm();
     hideWindow();
+}
+
+// ── 永久移除（0.31.11）────────────────────────────────
+
+/** 正在进行的移除：× 的重复点击共用同一次。 */
+let removeInFlight = null;
+
+/**
+ * 关闭并移除这条便签（×）。
+ *
+ * 有正文先确认——提示当前摘要与后果；空白正文（空白草稿，或清空过的已保存
+ * 便签）没有内容可失去，直接执行。宿主以确认时的便签 ID 和 revision 执行：
+ * 桌面正文刚保存落库、或编辑器仍持有租约时回 `needs_reconfirm`（带最新
+ * revision 与摘要），按最新状态重新确认后再来；版本已被别的入口改写按冲突
+ * 报错。空白草稿由宿主直接丢弃。成功后便签不再存在：窗口退役，释放由宿主
+ * 负责。
+ */
+function removeSticky() {
+    if (!removeInFlight) {
+        removeInFlight = removeStickyOnce().finally(() => {
+            removeInFlight = null;
+        });
+    }
+    return removeInFlight;
+}
+
+async function removeStickyOnce() {
+    const id = stickyId;
+    if (!id) {
+        // 没有便签可移除（预热态，或上一条刚被移除）：只把窗口收起来。
+        hideWindow();
+        return;
+    }
+    hidePopups();
+    if (getContent().trim()) {
+        const summary = deriveTitle(getContent(), document.documentElement?.lang?.startsWith("zh") ? "zh" : "en");
+        if (!await confirmRemoval(summary, "removeNoteConfirm")) return;
+    }
+    // 空白正文没有内容可失去：本地的确认已免，宿主那边的重新确认也一并免了。
+    // 有正文时，上面的确认就是第一次过目，宿主若回 needs_reconfirm 再补一次。
+    let reconfirmed = !getContent().trim();
+    // 移除期间锁住编辑区：这之后的输入没有机会赶在结果之前落盘。
+    const surface = tiptapEditor?.view.dom ?? textareaEl;
+    if (surface) surface.inert = true;
+    let removed = false;
+    try {
+        for (;;) {
+            // 防抖里的正文与位置由这次移除带走：先落库，revision 在落库完成之后
+            // 读——带着落库前的旧版本去移除，会跟自己的保存撞车。
+            clearTimeout(saveTimer);
+            saveTimer = null;
+            clearTimeout(geometryTimer);
+            geometryTimer = null;
+            void saveGeometry();
+            await flushSave();
+            await mutationQueue.catch(() => {
+            });
+            if (id !== stickyId) return;
+            let outcome;
+            try {
+                outcome = await removeStickyNote(id, stickyUpdatedAt, reconfirmed);
+            } catch (e) {
+                if (id !== stickyId) return;
+                const err = normalizeError(e);
+                console.error(`[sticky] 移除便签失败 [${err.code}]: ${err.message}`);
+                const text = hostErrorText(e);
+                if (text) showError(text);
+                return;
+            }
+            if (id !== stickyId) return;
+            if (outcome?.kind === "needs_reconfirm") {
+                applyRevision(outcome.revision);
+                if (!await confirmRemoval(outcome.summary, "removeNoteReconfirm")) return;
+                reconfirmed = true;
+                continue;
+            }
+            console.log("[sticky] 便签已永久移除");
+            removed = true;
+            retireWindow();
+            return;
+        }
+    } finally {
+        if (surface) surface.inert = false;
+        // 没移除成（确认取消、失败、窗口已被复用）：便签还留着的话把键盘还给编辑区。
+        if (!removed && stickyId === id) focusEditor();
+    }
+}
+
+/** 永久移除确认：显示摘要与后果。确认返回 true；取消、Esc 与点背板返回 false。 */
+function confirmRemoval(summary, key) {
+    return new Promise(resolve => {
+        confirmResolve = resolve;
+        confirmText.textContent = panelText(key, {summary: summary || panelText("blankNote")});
+        confirmEl.hidden = false;
+        confirmOk.focus();
+    });
+}
+
+let confirmResolve = null;
+
+function hideConfirm() {
+    if (confirmEl.hidden) return;
+    confirmEl.hidden = true;
+    const resolve = confirmResolve;
+    confirmResolve = null;
+    resolve?.(false);
+}
+
+function bindConfirm() {
+    confirmOk.textContent = panelText("removeNoteAction");
+    confirmCancel.textContent = panelText("cancel");
+    confirmOk.addEventListener("click", () => {
+        confirmEl.hidden = true;
+        const resolve = confirmResolve;
+        confirmResolve = null;
+        resolve?.(true);
+    });
+    confirmCancel.addEventListener("click", hideConfirm);
+    // 点在背板上取消；点在卡片内不动。
+    confirmEl.addEventListener("click", (e) => {
+        if (e.target === confirmEl) hideConfirm();
+    });
 }
 
 /** 便签宿主的稳定错误码 → 面板文案 key。 */
@@ -1255,9 +1402,11 @@ async function stashInQuickPanel(id, request = null) {
     }
 }
 
-/** 关掉开着的菜单与色板；有一个开着就返回 true。 */
+/** 关掉开着的菜单、色板与移除确认；有一个开着就返回 true。确认被关掉即取消。 */
 function hidePopups() {
-    const open = !moreMenu.hidden || !colorPalette.hidden || contextMenuEl !== null;
+    const confirmOpen = !confirmEl.hidden;
+    if (confirmOpen) hideConfirm();
+    const open = confirmOpen || !moreMenu.hidden || !colorPalette.hidden || contextMenuEl !== null;
     moreMenu.hidden = true;
     colorPalette.hidden = true;
     hideContextMenu();
@@ -1274,49 +1423,27 @@ function showContextMenu(x, y) {
     const menu = document.createElement("div");
     menu.className = "sticky-context-menu";
 
+    // 与顶部「更多」共用同一组菜单项、顺序与执行映射（0.31.11）：
+    // 收起到便签栏 → 在编辑器中打开 → 分隔 → 在便签栏定位。改色用标题栏既有入口。
+    const noteId = stickyId;
+    const collapse = contextItem(panelText("collapseNote"), () => void stashFromMenu(noteId));
+    collapse.hidden = true;
+    collapse.disabled = panelHideBusy;
     menu.append(
-        // 在编辑器中打开（与顶部「更多」同一入口）
+        collapse,
         contextItem(panelText("openNoteEditor"), () => void openInEditor()),
         makeSeparator(),
-        // 0.20.0：改颜色——共享色板模块，只消费颜色 id 与 CSS class
-        createSwatchRow({
-            selectedColor: stickyNote?.color,
-            onSelect: async (color) => {
-                hideContextMenu();
-                applyColor(color);
-                // 与顶部色板一样走 mutation 队列并推进 revision：否则之后的保存与关闭
-                // 会带着旧 revision 冲突。
-                await enqueueMutation(async (gen) => {
-                    try {
-                        const newUpdatedAt = await updateStickyAppearance(stickyId, color);
-                        if (gen !== stickyGeneration) return;
-                        applyRevision(newUpdatedAt);
-                    } catch (e) {
-                        if (gen !== stickyGeneration) return;
-                        const err = normalizeError(e);
-                        console.error(`[sticky] 更新颜色失败 [${err.code}]: ${err.message}`);
-                    }
-                });
-            },
-        }),
-        makeSeparator(),
-        // 便签管理：与顶部「更多」是同一个入口
-        contextItem(t("menu.stickyManager"), () => void openManager()),
+        contextItem(panelText("locateNote"), () => void locateInNotes()),
     );
-
-    // 本次门禁返回后展示收纳项，避免显示开关切换前或上一张便签的答案。
-    const noteId = stickyId;
-    const stash = contextItem(panelText("stashNote"), () => void stashFromMenu(noteId));
-    stash.hidden = true;
-    stash.disabled = panelHideBusy;
-    menu.append(stash);
 
     rootEl.appendChild(menu);
     placeContextMenu(menu);
     contextMenuEl = menu;
+    // 收起项沿用现有 Chord 门禁：本次门禁返回后展示，避免显示开关切换前或
+    // 上一张便签的答案。
     void refreshStashAvailability().then(available => {
         if (available === null || contextMenuEl !== menu) return;
-        stash.hidden = !available;
+        collapse.hidden = !available;
         placeContextMenu(menu);
     });
 }
@@ -1417,7 +1544,9 @@ window.__stickyReset = function () {
     stickyId = null;
     stickyNote = null;
     closeInFlight = null;
+    removeInFlight = null;
     hideContextMenu();
+    hideConfirm();
     // 0.20.7：递增 generation 使旧便签的迟到保存结果失效
     stickyGeneration++;
     stickyUpdatedAt = null;
