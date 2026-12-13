@@ -5,9 +5,6 @@ pub(super) fn map_sticky_error(error: StickyError) -> CapabilityError {
     match error {
         StickyError::Db { detail } => CapabilityError::Internal { detail },
         StickyError::NotFound { id } => CapabilityError::NotFound { id },
-        StickyError::Trashed { id } => CapabilityError::InvalidState {
-            detail: format!("便签 {id} 已在回收站"),
-        },
         StickyError::Conflict {
             id,
             expected_updated_at,

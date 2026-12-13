@@ -207,11 +207,12 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 
 | Operation | Trigger | Notes |
 |---|---|---|
-| New | `Alt+S` (input box text goes into the note; empty input = blank note) / main-window right-click "Create note from search text" / clipboard entry right-click "Pin as note" | You can also create from the note manager |
+| New | `Alt+S` (input box text goes into the note; empty input = blank note) / main-window right-click "Create note from search text" / clipboard entry right-click "Pin as note" | You can also choose "New note" in Quick Panel's Notes column |
 | Edit | Click the body and type | Live Markdown rendering (`#`, `**`, task lists, etc.), autosave, window title follows the first line |
 | Pin / color | Title-bar pin / palette button | 7 note colors |
-| Close semantics | `Esc` or `✕` | Empty note = deleted outright; with content = saved and moved to the **recycle bin** (recoverable) |
-| Note manager | Right-click menu / tray | Focus, edit, recolor, hide, delete; the recycle-bin tab restores / deletes permanently / empties |
+| Close semantics | `Esc` or `✕` | Saved first, then put away; the note stays in Quick Panel's Notes column and can be brought back any time. A blank note created this run that never had text is discarded |
+| Find & manage | Quick Panel's Notes column; "Sticky Manager" in a note's right-click or "More" menu, in the tray, and in the main window's right-click menu goes straight there | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor |
+| Stash in Quick Panel | Note right-click / "More" menu | Needs both the Chord switch and the Quick Panel entry on; the same thing as closing, and the note can still be found in the Notes column after Chord is turned off |
 | Font zoom | **`Ctrl+wheel`** | 0.7~2.0× zoom; `Ctrl+middle-click` restores the default |
 
 ### Content editor
@@ -357,6 +358,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 9. **Press `Alt+Q` again in the main window's AI mode** to save the temporary conversation in a separate window.
 10. **Give Chord actions global hotkeys** to take screenshots or open chat while the main window is hidden.
 11. **Where an image edit goes depends on where it came from**: confirming replaces a pin in place (same position and zoom), updates the same Quick Panel entry, or copies to the clipboard for everything else. If the original changed while you were editing, you get a conflict notice and your edit stays open — copy it to the clipboard or save it as a file.
+12. **Closing a note doesn't delete it**: `✕` or `Esc` only puts it away. The Notes column of Quick Panel lists every note; click one to put it back where it was. "Sticky Manager" in the tray goes straight there.
 
 ---
 
@@ -426,7 +428,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 |---|---|
 | Wheel / `Ctrl+wheel` | Pin zoom / big steps; note font zoom |
 | Double-click | Pin mini toggle; chat conversation rename |
-| `Esc` | Pin priority chain; note close (to recycle bin); editor layered exit; chat stop generating / hide |
+| `Esc` | Pin priority chain; note put away (an open menu closes first); editor layered exit; chat stop generating / hide |
 | `Ctrl+S` | Editor saves to the source |
 | `Enter` / `Shift+Enter` | Chat send / newline |
 | `/` / `@` at the start of the input | Chat commands / attachment panel |

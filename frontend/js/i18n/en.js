@@ -2113,6 +2113,21 @@ export const en = {
     // 0.23.1: sticky editing lease
     "sticky.lease.readonly": "This sticky is being edited in the editor",
     "sticky.lease.back": "Back to editor",
+    // 0.31.9: sticky window's static text (titlebar tooltips, swatch names, editor title)
+    "sticky.editorTitle": "Edit note",
+    "sticky.color": "Color",
+    "sticky.color.theme": "Theme",
+    "sticky.color.yellow": "Yellow",
+    "sticky.color.pink": "Pink",
+    "sticky.color.purple": "Purple",
+    "sticky.color.blue": "Blue",
+    "sticky.color.green": "Green",
+    "sticky.color.gray": "Gray",
+    "sticky.toolbar": "Toolbar",
+    "sticky.pin": "Keep on top",
+    "sticky.more": "More",
+    "sticky.close": "Hide note",
+    "sticky.placeholder": "Type a note…",
 
     // ── Toast / common ──
     "toast.file_search_saved": "File search settings saved",

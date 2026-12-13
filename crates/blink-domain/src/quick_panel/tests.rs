@@ -654,3 +654,16 @@ fn workspaces_isolate_duplicates_support_cross_workspace_moves_and_undo() {
     );
 }
 
+#[test]
+fn stashing_into_the_panel_needs_both_the_chord_switch_and_its_entry() {
+    let on: Vec<String> = Vec::new();
+    assert!(stash_enabled(true, &on), "总开关开着、条目启用：可收纳");
+    // 关掉任意一个开关都不行：总开关关的是 Chord，单项关的是快捷面板。
+    assert!(!stash_enabled(false, &on));
+    assert!(!stash_enabled(true, &["quick_panel".to_string()]));
+    // 被停用的是别的条目，与收纳无关。
+    assert!(stash_enabled(
+        true,
+        &["screenshot".to_string(), "quick_panel_ish".to_string()]
+    ));
+}

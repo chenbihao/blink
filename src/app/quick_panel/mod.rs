@@ -82,7 +82,6 @@ pub(crate) struct Panel {
     sync: sync::Controller,
     sidebar: sidebar_store::SidebarStore,
     image_shelf: image_shelf::ImageShelf,
-    note_hides: sidebar::NoteHides,
     positions: Positions,
 }
 
@@ -120,7 +119,10 @@ enum ShowIntent {
     Focus {
         id: u32,
     },
-    SidebarNote { id: String },
+    /// 打开面板并定位到便签栏；`id` 给出时定位到那条便签。
+    SidebarNote {
+        id: Option<String>,
+    },
     Place {
         target: Target,
         title: String,
@@ -136,7 +138,9 @@ enum ShowPayload {
     Focus {
         id: u32,
     },
-    SidebarNote { id: String },
+    SidebarNote {
+        id: Option<String>,
+    },
     Place {
         selection: Selection,
         duplicate: bool,
@@ -167,7 +171,6 @@ impl Panel {
             sync: sync::Controller::default(),
             sidebar: sidebar_store::SidebarStore::new(directory.clone()),
             image_shelf: image_shelf::ImageShelf::default(),
-            note_hides: sidebar::NoteHides::default(),
             positions: Positions::new(directory.join("windows.json")),
         })
     }
@@ -248,6 +251,14 @@ pub(crate) fn loading(app: &AppHandle) {
 /// All host entries queue here. The hotkey receiver stays available while the page initializes.
 pub(crate) fn request(app: &AppHandle) {
     request_with(app, None);
+}
+
+/// 打开面板的便签栏（便签管理的唯一入口）。`sticky_id` 给出时定位到那条便签，
+/// 用于从桌面便签的菜单进来；托盘与主窗不带。
+///
+/// 便签栏不随 Chord 开关：关掉 Chord 之后收起的便签仍要找得回来。
+pub(crate) fn open_notes(app: &AppHandle, sticky_id: Option<String>) {
+    request_with(app, Some(ShowIntent::SidebarNote { id: sticky_id }));
 }
 
 fn request_with(app: &AppHandle, intent: Option<ShowIntent>) {
@@ -593,11 +604,15 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
-pub(crate) async fn invoke_local(
+/// 以本地窗口的身份调用一个能力，保留结构化的能力错误。
+///
+/// 面板的打开入口与便签管理入口共用：后者就是 `sticky_manager` 能力，只是从别的窗口
+/// 发起（spec-architecture §A3.5：各入口保留协议，执行解析到同一个 Capability）。
+pub(crate) async fn invoke_capability(
     app: &AppHandle,
     capability: &str,
     args: serde_json::Value,
-) -> Result<(), String> {
+) -> Result<(), crate::domain::capability::CapabilityError> {
     let env = app.state::<Arc<TauriDomainEnv>>();
     let registry = app.state::<Arc<CapabilityRegistry>>();
     let context = InvokeContext {
@@ -614,6 +629,15 @@ pub(crate) async fn invoke_local(
         .invoke(capability, args, &context)
         .await
         .map(|_| ())
+}
+
+pub(crate) async fn invoke_local(
+    app: &AppHandle,
+    capability: &str,
+    args: serde_json::Value,
+) -> Result<(), String> {
+    invoke_capability(app, capability, args)
+        .await
         .map_err(|e| e.to_string())
 }
 

@@ -187,6 +187,8 @@ cargo test --workspace --exclude blink-plugin-ip --exclude blink-plugin-translat
 2. `optimize_storage`（`compact` = VACUUM + WAL checkpoint）可对 config.db 执行（只回收空闲页，不删数据），与"不得清理 config.db"不冲突
 3. `cleanup_all_data`（删整个 `%APPDATA%\blink`）**运行时禁用**——该操作删配置 + 全部用户数据，运行中执行会进入不可恢复状态，仅卸载前手动启用
 
+**便签表（0.31.9）**：`sticky_notes` 的 `visible` 表达「桌面上 / 已收起」，启动时不再按 `visible=false` 删除便签，也没有 30 天回收清理。`trashed` / `deleted_at` 是回收站退役前的遗留列，保留只为旧版二进制仍能打开库，除一次性迁移与备份外不再读写。一次性迁移的完成标记存于同库的 `sticky_migrations`，与迁移同事务提交。迁移前把整张便签表备份到 `%APPDATA%\blink\backup\sticky-notes-before-0.31.9.db`（临时文件加原子改名，仅首次）；备份是用户数据的副本，只随整个数据目录卸载清理，不被"清理缓存"入口触及。旧版启动会清理隐藏便签，所以每次启动都把「备份里有、库里没有」的便签恢复为已收起。
+
 ### 7.2 SQLite VACUUM 策略
 
 不用 `PRAGMA auto_vacuum`（需建表时设置且不还给 OS），用定期压缩：
@@ -210,7 +212,7 @@ cargo test --workspace --exclude blink-plugin-ip --exclude blink-plugin-translat
 
 ### 7.5 持久化对象的并发修改（强制）
 
-可能被 UI、Capability、MCP 等多个入口同时修改的持久化对象，必须携带 revision、`updated_at` 或等价版本并执行乐观并发校验；版本冲突应返回可识别错误，禁止静默覆盖较新的状态。显示/隐藏、删除/回收站等正交状态应分字段表达，不得压缩成一个含混状态。
+可能被 UI、Capability、MCP 等多个入口同时修改的持久化对象，必须携带 revision、`updated_at` 或等价版本并执行乐观并发校验；版本冲突应返回可识别错误，禁止静默覆盖较新的状态。显示/隐藏等正交状态应分字段表达，不得压缩成一个含混状态。可见性不是正文（0.31.9）：便签收起与放出不推进 `updated_at`，关闭时正文没变也只收起——推进它会让手持旧 revision 的窗口或编辑器因一次收起被误报冲突；版本校验只约束会改写正文、外观或几何的写入。
 
 ### 7.6 插件配置与密钥提交（强制）
 

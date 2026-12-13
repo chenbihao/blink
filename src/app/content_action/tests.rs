@@ -574,7 +574,7 @@ impl SurfacePort for RecordingSurface {
     fn open_settings(&self) -> Result<(), SurfaceError> {
         Ok(())
     }
-    fn open_sticky_manager(&self) -> Result<(), SurfaceError> {
+    fn open_sticky_manager(&self, _: Option<&str>) -> Result<(), SurfaceError> {
         Ok(())
     }
     fn open_chat(

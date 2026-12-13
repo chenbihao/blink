@@ -982,23 +982,6 @@ mod tests {
         ) -> Result<i64, crate::sticky::StickyWorkflowError> {
             unimplemented!("test mock: set_sticky_visibility_and_notify not needed")
         }
-        async fn trash_sticky_and_notify(
-            &self,
-            _sticky_id: &str,
-        ) -> Result<(), crate::sticky::StickyWorkflowError> {
-            unimplemented!("test mock: trash_sticky_and_notify not needed")
-        }
-        async fn close_sticky_and_notify(
-            &self,
-            _sticky_id: &str,
-            _final_content: &str,
-            _expected_updated_at: Option<i64>,
-        ) -> Result<
-            crate::sticky::StickyCloseOutcome,
-            crate::sticky::StickyWorkflowError,
-        > {
-            unimplemented!("test mock: close_sticky_and_notify not needed")
-        }
         fn show_pin_image(
             &self,
             _png_bytes: Vec<u8>,

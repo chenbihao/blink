@@ -799,7 +799,7 @@ export function pinClipboardImage(imageId) {
     return invoke("pin_clipboard_image", {imageId});
 }
 
-// ── 0.16.7-0.16.8 桌面便签 ──
+// ── 0.16.7-0.16.8 桌面便签（0.31.9 便签统一管理：关闭 = 保存并收起，回收站退役）──
 
 /** 0.16.7：创建便签。返回 StickyNote（含 id）。前端拿到 id 后调 showStickyWindow 打开窗口。 */
 export function createStickyNote(content, color) {
@@ -809,11 +809,6 @@ export function createStickyNote(content, color) {
 /** 0.16.7：获取单条便签。 */
 export function getStickyNote(id) {
     return invoke("get_sticky_note", {id});
-}
-
-/** 0.16.7：列出全部便签（按 updated_at 倒序）。 */
-export function listStickyNotes() {
-    return invoke("list_sticky_notes");
 }
 
 /** 0.16.7：更新便签内容（前端防抖 500ms 后调用）。
@@ -834,75 +829,30 @@ export function updateStickyGeometry(id, x, y, width, height) {
     return invoke("update_sticky_geometry", {id, x, y, width, height});
 }
 
-/** 0.16.7：设置便签可见性（关闭 = 隐藏）。
- *  P0-1：返回新的 `updated_at`。 */
-export function setStickyVisible(id, visible) {
-    return invoke("set_sticky_visible", {id, visible});
-}
-
 /** 0.16.7：设置便签置顶。
  *  P0-1：返回新的 `updated_at`。 */
 export function setStickyAlwaysOnTop(id, alwaysOnTop) {
     return invoke("set_sticky_always_on_top", {id, alwaysOnTop});
 }
 
-/** 0.16.7：删除便签（永久）。 */
-export function deleteStickyNote(id) {
-    return invoke("delete_sticky_note", {id});
-}
-
-/** 0.16.7：获取便签统计 { count, visible }。 */
-export function getStickyStats() {
-    return invoke("get_sticky_stats");
-}
-
 /** 0.16.8：显示便签窗口（后端创建/复用 Tauri 窗口）。
- *  0.18.4：可选 atCursor=true 时，新便签定位到鼠标处（标题栏中心对准光标）。
- */
+ *  0.18.4：可选 atCursor=true 时，新便签定位到鼠标处（标题栏中心对准光标）。 */
 export function showStickyWindow(stickyId, atCursor = false) {
     return invoke("show_sticky_window_cmd", {stickyId, atCursor});
 }
 
-/** 0.16.8：销毁便签窗口（删除数据后调用）。 */
-export function destroyStickyWindow(stickyId) {
-    return invoke("destroy_sticky_window_cmd", {stickyId});
+/** 0.31.9：打开便签管理——快捷面板的便签栏。托盘、主窗与桌面便签是同一个入口；
+ *  桌面便签带上自己的 id，面板定位到那条便签。 */
+export function openStickyManager(stickyId = null) {
+    return invoke("open_sticky_manager", {stickyId});
 }
 
-/** 0.16.10：显示便签管理窗口。 */
-export function showStickyManager() {
-    return invoke("show_sticky_manager_cmd");
-}
-
-// ── 0.17.7 便签回收站 ──────────────────────────────────
-
-/** 0.17.7：将便签移入回收站（软删除）。 */
-export function trashStickyNote(id) {
-    return invoke("trash_sticky_note", {id});
-}
-
-/** 0.20.0：原子关闭便签。空内容→物理删除，非空→保存最终内容并移入回收站。
- * 返回 { kind: "deleted_empty" | "trashed" }。失败时窗口不关闭。 */
+/** 关闭桌面便签（`×` / `Esc` / 窗口关闭共用）：保存最后一版正文并收起。
+ *  编辑器持有这条便签的编辑租约时窗口只读，后端只收起、不采用传来的正文。
+ *  返回 { kind: "collapsed", updatedAt } 或 { kind: "discarded" }（空白草稿被丢弃）。
+ *  失败时窗口不关闭，内容保留。 */
 export function closeStickyNote(id, finalContent, expectedUpdatedAt) {
-    return invoke("close_sticky_note", {
-        id,
-        finalContent: finalContent ?? "",
-        expectedUpdatedAt: expectedUpdatedAt ?? null,
-    });
-}
-
-/** 0.17.7：从回收站恢复便签。 */
-export function restoreStickyNote(id) {
-    return invoke("restore_sticky_note", {id});
-}
-
-/** 0.17.7：列出回收站中的便签。 */
-export function listTrashedStickyNotes() {
-    return invoke("list_trashed_sticky_notes");
-}
-
-/** 0.17.7：清空回收站。返回删除的行数。 */
-export function clearTrashedStickyNotes() {
-    return invoke("clear_trashed_sticky_notes");
+    return invoke("close_sticky_note", {id, finalContent, expectedUpdatedAt});
 }
 
 export const showQuickPanel = () => invoke("quick_panel_show");
@@ -961,5 +911,5 @@ export const actOnQuickPanelImage = (epoch, {id, version}, action) =>
     invoke("quick_panel_image_action", {epoch, id, version, action});
 export const getQuickPanelSidebar = epoch => invoke("quick_panel_sidebar", {epoch});
 export const editQuickPanelSidebar = (epoch, edit) => invoke("quick_panel_sidebar_edit", {epoch, edit});
-export const getQuickPanelNoteCandidates = epoch => invoke("quick_panel_note_candidates", {epoch});
+/** 桌面便签窗口替它显示的那条便签提出的请求：`status`（收纳是否可用）/ `stash` / `hide_reply`。 */
 export const quickPanelDesktopNote = (id, action) => invoke("quick_panel_desktop_note", {id, action});

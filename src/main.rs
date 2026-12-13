@@ -888,8 +888,21 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
                 });
             }
             "settings" => open_settings(app),
+            // 便签管理就是快捷面板的便签栏（0.31.9）：经 Registry 调 `sticky_manager` 能力，
+            // 与主窗、桌面便签的入口同一个，不带便签 id。
             "sticky_manager" => {
-                let _ = crate::infra::platform::window::show_sticky_manager_window(app);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = app::quick_panel::invoke_capability(
+                        &app,
+                        "sticky_manager",
+                        serde_json::json!({}),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "sticky manager tray activation failed");
+                    }
+                });
             }
             // 0.18.4：托盘新增"AI 对话窗口"项，复用 chord Alt+Q 的 show_chat_window 链路
             "chat_window" => {
@@ -2017,6 +2030,8 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
     let sticky_service =
         std::sync::Arc::new(domain::sticky::StickyService::new(pools.history.clone()));
     app.manage(sticky_service.clone());
+    // 0.31.9：桌面便签的收起请求（面板收起 / 收纳 → 桌面窗口保存并回复）
+    app.manage(app::sticky_host::NoteHides::default());
 
     // 0.21.14：窗口事件回调注册——infra 层通过 Tauri state 消费，
     // 不反向依赖 domain/app。
@@ -2044,27 +2059,6 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
                     "welcome window: CloseRequested -> onboarding_version"
                 );
             });
-        },
-    )));
-    // sticky spare close → trash_note + emit STICKY_TRASHED
-    app.manage(app::StickySpareCloseCallback(std::sync::Arc::new(
-        |app: &tauri::AppHandle, sticky_id: &str| {
-            use tauri::{Emitter, Manager};
-            let sticky_id = sticky_id.to_string();
-            let app = app.clone();
-            Box::pin(async move {
-                if let Some(svc) = app.try_state::<std::sync::Arc<domain::sticky::StickyService>>()
-                {
-                    if let Err(e) = svc.trash_note(&sticky_id).await {
-                        tracing::warn!(error = %e, "预热便签关闭时移入回收站失败");
-                    } else {
-                        let _ = app.emit(
-                            domain::event_names::EventNames::STICKY_TRASHED,
-                            serde_json::json!({ "stickyId": sticky_id }),
-                        );
-                    }
-                }
-            })
         },
     )));
 
@@ -2136,7 +2130,6 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::quick_panel::image_shelf::quick_panel_image_action,
         app::quick_panel::sidebar::quick_panel_sidebar,
         app::quick_panel::sidebar::quick_panel_sidebar_edit,
-        app::quick_panel::sidebar::quick_panel_note_candidates,
         app::quick_panel::sidebar::quick_panel_desktop_note,
         app::commands::hide_window,
         app::commands::hide_settings_window,
@@ -2576,26 +2569,17 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::save_skill_md,
         app::commands::get_skill_content,
         app::commands::delete_skill,
-        // 0.16.7 便签
+        // 0.16.7 便签（0.31.9：删除与回收命令随回收站退役；关闭 = 保存并收起）
         app::commands::create_sticky_note,
         app::commands::get_sticky_note,
-        app::commands::list_sticky_notes,
         app::commands::update_sticky_content,
         app::commands::update_sticky_appearance,
         app::commands::update_sticky_geometry,
-        app::commands::set_sticky_visible,
         app::commands::set_sticky_always_on_top,
-        app::commands::delete_sticky_note,
-        app::commands::get_sticky_stats,
         app::commands::show_sticky_window_cmd,
-        app::commands::destroy_sticky_window_cmd,
-        app::commands::show_sticky_manager_cmd,
-        // 0.17.7 便签回收站
-        app::commands::trash_sticky_note,
-        app::commands::restore_sticky_note,
-        app::commands::list_trashed_sticky_notes,
-        app::commands::clear_trashed_sticky_notes,
-        // 0.20.0 便签原子关闭
+        // 便签管理：打开快捷面板的便签栏
+        app::commands::open_sticky_manager,
+        // 便签关闭（× / Esc / 窗口关闭共用）
         app::commands::close_sticky_note,
         // 0.18.3 便签预热
         app::commands::sticky_spare_ready,

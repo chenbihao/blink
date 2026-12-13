@@ -1,10 +1,11 @@
 //! `list_sticky` Capability（0.19.3）。
 //!
-//! 列出所有活跃便签 → `Items`。
+//! 列出全部便签（在桌面上的与已收起的）→ `Items`。
 //!
-//! **背景**：AI 需要知道当前桌面上有哪些便签（id/内容/位置/颜色）才能操作。
-//! `list_sticky` 返回 `trashed=false` 的全部便签（按 updated_at 倒序），
-//! 是 `set_sticky_geometry`（需 id）和 AI 上下文感知的前置依赖。
+//! **背景**：AI 需要知道有哪些便签（id/内容/位置/颜色）才能操作。
+//! `list_sticky` 返回全部便签（按 updated_at 倒序），`visible=false` 的是已收起、
+//! 收在快捷面板便签栏里的便签（0.31.9），是 `set_sticky_geometry`（需 id）和
+//! AI 上下文感知的前置依赖。
 //!
 //! **sensitive=true**（§3.4）：便签内容属用户隐私数据，AI 调用前需用户确认。
 //!
@@ -20,10 +21,10 @@ use crate::capability::{
     RuntimeRequirement,
 };
 
-/// `list_sticky` — 列出所有活跃便签。
+/// `list_sticky` — 列出全部便签。
 ///
 /// 入参：`{}`（无参）。
-/// 出参：`Items`，每项 data 含 `{id, content, x, y, w, h, color, always_on_top}`，
+/// 出参：`Items`，每项 data 含 `{id, content, visible, x, y, w, h, color, always_on_top}`，
 /// desc 为 content 前 30 字符（空内容时为 id）。
 pub struct ListSticky;
 
@@ -36,7 +37,7 @@ impl Capability for ListSticky {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: "list_sticky".into(),
-            description: "列出所有未回收便签（包含桌面显示和已隐藏），返回每个便签的id、内容、可见性、位置(x/y)、尺寸(w/h)、颜色和置顶状态。按更新时间倒序排列。".into(),
+            description: "列出所有便签（包含桌面显示和已收起的），返回每个便签的id、内容、可见性、位置(x/y)、尺寸(w/h)、颜色和置顶状态。visible 为 false 表示已收起，收在快捷面板的便签栏里，可用 set_sticky_visibility 重新放到桌面。按更新时间倒序排列。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {}

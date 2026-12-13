@@ -160,7 +160,7 @@ impl From<crate::domain::capability::builtins::ocr_engine::OcrError> for Command
     }
 }
 
-// ── StickyError / StickyWorkflowError 映射（close_sticky_note command，0.20.7）──
+// ── StickyError / StickyWorkflowError / StickyHostError 映射（便签命令，0.20.7）──
 
 impl From<crate::domain::sticky::StickyError> for CommandError {
     fn from(e: crate::domain::sticky::StickyError) -> Self {
@@ -173,12 +173,6 @@ impl From<crate::domain::sticky::StickyError> for CommandError {
             StickyError::NotFound { id } => Self::with_detail(
                 "not_found",
                 format!("便签不存在: {id}"),
-                false,
-                serde_json::json!({ "id": id }),
-            ),
-            StickyError::Trashed { id } => Self::with_detail(
-                "invalid_state",
-                format!("便签已在回收站: {id}"),
                 false,
                 serde_json::json!({ "id": id }),
             ),
@@ -211,6 +205,26 @@ impl From<crate::domain::sticky::StickyWorkflowError> for CommandError {
                 format!("便签界面同步失败: {detail}"),
                 false,
             ),
+        }
+    }
+}
+
+impl From<crate::app::sticky_host::StickyHostError> for CommandError {
+    fn from(e: crate::app::sticky_host::StickyHostError) -> Self {
+        use crate::app::sticky_host::StickyHostError as Host;
+        match e {
+            Host::Sticky(err) => err.into(),
+            // 这三种都发生在桌面内容还在的时候：窗口不动，用户可以再试。
+            Host::SaveFailed => Self::new("io_error", "便签保存失败，内容仍在桌面上，请重试", true),
+            Host::HideFailed => Self::new("window_error", "便签未能收起，内容已保存，请重试", true),
+            Host::ShowFailed => Self::new("window_error", "便签未能放到桌面，请重试", true),
+            Host::StashUnavailable => Self::new(
+                "invalid_state",
+                "收纳进快捷面板当前不可用：Chord 或快捷面板已关闭",
+                false,
+            ),
+            Host::Expired => Self::new("old_session", "这次操作已经结束，请重试", true),
+            Host::Unavailable => Self::new("internal_error", "便签服务不可用", true),
         }
     }
 }

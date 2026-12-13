@@ -79,10 +79,20 @@ export function normalizeError(err) {
  * @returns {string} `${fallback}：${message}` 或 fallback
  */
 export function commandErrorText(err, fallback = '操作失败') {
-    const raw = typeof err === "string" ? err : (typeof err?.message === "string" ? err.message : "");
-    const actionable = raw.replace(/^(状态错误|数据无效|参数错误|内部错误|权限不足): /, "").trim();
+    const actionable = errorMessage(err);
     if (!actionable || actionable === String(fallback)) return String(fallback);
     return `${fallback}：${actionable}`;
+}
+
+/**
+ * 只取错误里可行动的说明（IPC 投影的类别前缀已剥掉），没有说明时为空串。
+ * 提示空间有限、要自带兜底文案的调用方用：`errorMessage(err) || 自带文案`。
+ * @param {*} err - invoke rejection 原值或 normalizeError 结果（均可）
+ * @returns {string}
+ */
+export function errorMessage(err) {
+    const raw = typeof err === "string" ? err : (typeof err?.message === "string" ? err.message : "");
+    return raw.replace(/^(状态错误|数据无效|参数错误|内部错误|权限不足): /, "").trim();
 }
 
 /** 监听后端事件（返回 unlisten promise）。事件系统不可用时返回 no-op。 */

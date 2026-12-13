@@ -42,8 +42,8 @@
 
 > **铁则**：静态系统窗口在启动后异步预创建并隐藏（`visible:false`），首次 show 复用预创建的 webview；动态窗口遵循下述例外，不按数量全量预热。
 
-- **预热范围**：`chord-screenshot` / `context-menu` / `voice-overlay` / `chord-pin` / `chat` / `settings` / `content-editor` / `sticky-manager` / `quick-panel` — 9 个静态 label 窗口全部预热
-- **例外**：动态便签窗口（`sticky-{id}`）和独立插件窗口按需创建、重复唤起复用，关闭先隐藏；不随安装数量全量预热，不默认每插件独立 WebView2 环境。插件窗口须有数量/缓存预算，优先回收隐藏空闲窗，不抢关可见的未交付会话；唤起重置与草稿策略见 [0.28 §3.2](../phases/0.28-plugin-platform-and-tools.md)。single-flight、ready 交接和焦点要求仍适用
+- **预热范围**：`chord-screenshot` / `context-menu` / `voice-overlay` / `chord-pin` / `chat` / `settings` / `content-editor` / `quick-panel` — 8 个静态 label 窗口全部预热（0.31.9 起便签管理是快捷面板的便签栏，独立的 `sticky-manager` 窗口退役）
+- **例外**：动态便签窗口（`sticky-{id}`）和独立插件窗口按需创建、重复唤起复用，关闭先保存再收起（见 §5.4）；不随安装数量全量预热，不默认每插件独立 WebView2 环境。插件窗口须有数量/缓存预算，优先回收隐藏空闲窗，不抢关可见的未交付会话；唤起重置与草稿策略见 [0.28 §3.2](../phases/0.28-plugin-platform-and-tools.md)。single-flight、ready 交接和焦点要求仍适用
 - **时序**：预热由 `preheat_secondary_windows` 在启动后延迟异步执行，不阻塞 Alt+Space 主链路
 - **创建 single-flight**：同一 label 的预热与用户唤起必须共用统一的 `get_or_create` 入口，并按 label 串行化“二次检查 + build”；禁止各路径独立执行 `get_webview_window().is_none() → build()`。并发调用只能有一个创建者，其余调用等待后复用同一窗口；创建失败必须释放创建态，允许后续重试
 - **锁粒度**：创建锁只覆盖同一 label 的“检查 + build”，不得跨 label 串行化全部窗口，也不得覆盖后续 `show` / `focus` / `emit`；预热不得持有 Alt+Space 主链路需要的全局锁
@@ -52,7 +52,7 @@
 - **容错**：预热失败打 `warn!` 日志但不阻断，用户唤起仍通过同一 `get_or_create` 入口重试；等待创建、复用、失败与重试需有适量结构化日志
 - **窗口级初始化只执行一次**：`on_window_event`、系统菜单拦截、圆角等初始化必须收敛到统一创建成功钩子，或使用幂等 `ensure_*`；不得依赖“必定由预热创建”或“必定由用户路径创建”的分支假设
 - **settings 特殊初始化**：`strip_window_border` + `enable_rounded_corners` 必须纳入统一创建成功钩子或幂等 `ensure_*`，预热创建与用户 fallback 创建不得产生不同外观
-- **内存预算**：9 个预热窗口 + 动态便签，常驻内存 < 300MB（WebView2 每窗口 ~10-20MB）
+- **内存预算**：8 个预热窗口 + 动态便签，常驻内存 < 300MB（WebView2 每窗口 ~10-20MB）
 
 **插件主题注入**：宿主提供完整 tokens → 有效主题 → 公共页面基础样式；`auto` 须解析为实际主题，资产缺失须有明确失败/主题回退，禁止输出不存在的 auto.css。开发与发布模式分别验证资产可达性；页面与桥接权限边界见 spec-architecture §A7.5。
 
@@ -262,7 +262,8 @@
 - **启动恢复不阻塞主链路**：异步 spawn 读取持久化窗口，不抢 Alt+Space 的焦点；恢复循环加节流/验证
 - **显示器变化钳制到可见工作区**：`clamp_*_geometry` 把离屏窗口拉回最近可见工作区
 - **单条恢复失败只记日志跳过**：不阻断其他窗口和主窗口 P0 唤起
-- **窗口外壳复用**：关闭=hide（`prevent_close` + hide），物理销毁只在删除/退出时；动态数量窗口（如 `sticky-{id}`）按需创建但复用同一套 hide 机制
+- **窗口外壳复用**：关闭=保存并收起（0.31.9，此前是单纯的 `prevent_close` + hide），物理销毁只在草稿被丢弃/退出时；动态数量窗口（如 `sticky-{id}`）按需创建但复用同一套机制
+- **关闭前先保存再提交**（0.31.9）：`×`、`Esc` 与系统关闭请求是同一条路径——窗口先把此刻的几何落库，再把最后一版正文和手里的 revision 交给后端，一次提交完成校验、保存和收起，成功后才 hide；失败时窗口与内容都不动并提示原因。专属窗口与借出的预热窗口共用关闭请求-应答，前端超时没回应才按已落盘的数据收起。被别的入口收起时，窗口先保存并回报新的 revision，宿主再提交
 
 ### 5.5 输入状态：后端单一真源，前端只消费（强制）
 

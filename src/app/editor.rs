@@ -257,6 +257,20 @@ impl EditorSessionService {
         }
     }
 
+    /// 这条便签是否正被编辑器持有编辑租约（0.31.9）。
+    ///
+    /// 租约期间便签窗口只读，正文以编辑器保存到库里的为准：关闭或收起便签时
+    /// 不取窗口里的内容，空白草稿也不丢弃——编辑器可能正在写它。
+    /// 状态不可读时保守视为持有，宁可只收起。
+    pub fn is_editing_sticky(&self, sticky_id: &str) -> bool {
+        match self.lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .is_some_and(|live| live.source.sticky_id() == Some(sticky_id)),
+            Err(_) => true,
+        }
+    }
+
     // ── commit ──────────────────────────────────────────────────────────────
 
     /// 按保存目标提交正文（§3.5）。
@@ -873,11 +887,7 @@ impl EditorSessionService {
             .ok_or_else(|| EditorError::TargetUnavailable {
                 detail: format!("便签不存在或已删除: {sticky_id}"),
             })?;
-        if note.trashed {
-            return Err(EditorError::TargetUnavailable {
-                detail: format!("便签已在回收站: {sticky_id}"),
-            });
-        }
+        // 已收起的便签照常可编辑：编辑器保存仍写同一条便签（0.31.9）。
         Ok((note.content, Some(note.updated_at)))
     }
 
@@ -1001,11 +1011,9 @@ fn map_sticky_workflow_error(
                 expected_updated_at,
                 actual_updated_at,
             },
-            StickyError::NotFound { .. } | StickyError::Trashed { .. } => {
-                EditorError::TargetUnavailable {
-                    detail: format!("便签不可写: {sticky_id}"),
-                }
-            }
+            StickyError::NotFound { .. } => EditorError::TargetUnavailable {
+                detail: format!("便签不可写: {sticky_id}"),
+            },
             StickyError::Db { detail } => EditorError::Io { detail },
         },
         other @ crate::domain::sticky::StickyWorkflowError::SideEffect { .. } => EditorError::Io {

@@ -1024,7 +1024,10 @@ mod tests {
         fn open_settings(&self) -> Result<(), crate::capability::SurfaceError> {
             unreachable!()
         }
-        fn open_sticky_manager(&self) -> Result<(), crate::capability::SurfaceError> {
+        fn open_sticky_manager(
+            &self,
+            _: Option<&str>,
+        ) -> Result<(), crate::capability::SurfaceError> {
             unreachable!()
         }
         fn open_chat(

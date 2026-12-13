@@ -97,14 +97,7 @@ impl DbPools {
             });
         }
         // 缓存库（performance_metrics / icon_cache）的清理已在各自 init_db 时 spawn，此处不重复。
-
-        // ── 0.17.7: 回收站过期便签清理（30 天） ──
-        {
-            let pool = self.history.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::data::sticky::cleanup_trashed(&pool, 30).await;
-            });
-        }
+        // 便签不再有过期清理（0.31.9）：回收站退役，收起的便签一直留在便签栏。
 
         // ── 0.17.8: 过期权限记忆清理（启动时批量删除过期行） ──
         {
@@ -248,8 +241,9 @@ async fn init_history_schema(pool: &SqlitePool) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    // sticky_notes 表（0.16.7：桌面便签持久化）
-    crate::data::sticky::init_db(pool)
+    // sticky_notes 表（0.16.7：桌面便签持久化）。0.31.9 起初始化带一次性迁移：
+    // 迁移前先把便签表备份到数据目录的 backup\ 下。
+    crate::data::sticky::init_db(pool, &paths::backup_dir())
         .await
         .map_err(|e| e.to_string())?;
 

@@ -331,6 +331,4 @@ pub fn hide_chat_window(app: &AppHandle) {
 // 与 `StickyCloseFallback` 同模式：infra 定义容器类型 + try_state 消费，
 // app 层注入闭包实现。这里仅重导出，供 main.rs wiring 使用。
 
-pub use crate::infra::platform::window::{
-    ChatCloseCallback, StickySpareCloseCallback, WelcomeCloseCallback,
-};
+pub use crate::infra::platform::window::{ChatCloseCallback, WelcomeCloseCallback};

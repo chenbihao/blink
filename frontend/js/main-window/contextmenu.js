@@ -16,10 +16,10 @@ import {
     openContainingFolder,
     openContentEditor,
     openLnkTarget,
+    openStickyManager,
     recordClipboardHit,
     resetItemHistory,
     runBuiltinAction,
-    showStickyManager,
     showQuickPanel,
     pinQuickPanelResult,
     showQuickPanelPin,
@@ -752,12 +752,13 @@ function unifiedMenu() {
         });
     }
 
-    // 0.18.4：新增便签管理入口（独立分组，在打开设置上方）
+    // 快捷面板与便签管理（0.31.9 起是快捷面板的便签栏）在打开设置上方
     items.push({separator: true});
     items.push({label: t("menu.quickPanel"), run: () => {
         showQuickPanel().catch(error => showActionError("quick_panel", error));
     }});
-    items.push({label: t("menu.stickyManager"), run: () => showStickyManager()});
+    items.push({label: t("menu.stickyManager"),
+        run: () => openStickyManager().catch(error => showActionError("sticky_manager", error))});
     items.push({separator: true});
     items.push({label: t("menu.openSettings"), run: () => runBuiltinAction("open_settings")});
     items.push({label: t("menu.exit"), run: () => runBuiltinAction("exit_blink"), danger: true});

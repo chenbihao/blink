@@ -181,14 +181,6 @@
     background: var(--sticky-btn-hover);
 }
 
-.more-menu-danger {
-    color: var(--red);
-}
-
-.more-menu-danger:hover {
-    background: var(--danger-hover-bg);
-}
-
 /* ── 编辑区（Tiptap IR + textarea 降级）── */
 
 /* 0.18.3：MD 工具栏样式已抽至 components/md-toolbar.css（与内容编辑器共用）。
@@ -481,14 +473,6 @@
     height: 1px;
     margin: 2px 0;
     background: var(--sticky-border, var(--surface-2));
-}
-
-.sticky-context-menu .ctx-danger {
-    color: var(--red);
-}
-
-.sticky-context-menu .ctx-danger:hover {
-    background: var(--danger-hover-bg);
 }
 
 /*.sticky-context-menu .ctx-submenu-label {*/

@@ -304,12 +304,13 @@ impl<'a> RuntimeCapabilities<'a> {
 /// 完整 `DomainEnv` 或 Tauri handle。插件 Capability 永远拿不到 SurfacePort。
 ///
 /// **0.21.0**：trait 定义落地，具体注入由 app 层桥接 `TauriDomainEnv`。
-/// 当前 `DomainEnv` 已有的 `open_settings` / `show_sticky_manager` 等方法
-/// 在 0.21.1+ 迁移 Capability 时逐项接入此端口。
+/// `DomainEnv` 已有的 `open_settings` / `open_sticky_manager` 等方法在 0.21.1+
+/// 迁移 Capability 时逐项接入此端口。
 #[async_trait::async_trait]
 pub trait SurfacePort: Send + Sync {
     fn open_settings(&self) -> Result<(), SurfaceError>;
-    fn open_sticky_manager(&self) -> Result<(), SurfaceError>;
+    /// 打开便签管理（快捷面板的便签栏）。`sticky_id` 给出时定位到那条便签。
+    fn open_sticky_manager(&self, sticky_id: Option<&str>) -> Result<(), SurfaceError>;
     fn open_quick_panel(&self) -> Result<(), SurfaceError> {
         Err(SurfaceError::Unavailable { detail: "Quick Panel requires the desktop host".into() })
     }
@@ -828,7 +829,7 @@ mod tests {
             fn open_settings(&self) -> Result<(), SurfaceError> {
                 Ok(())
             }
-            fn open_sticky_manager(&self) -> Result<(), SurfaceError> {
+            fn open_sticky_manager(&self, _: Option<&str>) -> Result<(), SurfaceError> {
                 Ok(())
             }
             fn open_chat(&self, _: &crate::ai::attachment::OpenChatDraft) -> Result<(), SurfaceError> {

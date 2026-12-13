@@ -2108,6 +2108,21 @@ export const zh = {
     // 0.23.1：便签编辑租约
     "sticky.lease.readonly": "该便签正在编辑器中编辑",
     "sticky.lease.back": "返回编辑器",
+    // 0.31.9：便签窗口的静态文案（标题栏提示、色板名称、编辑器标题）
+    "sticky.editorTitle": "编辑便签内容",
+    "sticky.color": "颜色",
+    "sticky.color.theme": "主题色",
+    "sticky.color.yellow": "黄色",
+    "sticky.color.pink": "粉色",
+    "sticky.color.purple": "紫色",
+    "sticky.color.blue": "蓝色",
+    "sticky.color.green": "绿色",
+    "sticky.color.gray": "灰色",
+    "sticky.toolbar": "工具栏",
+    "sticky.pin": "置顶",
+    "sticky.more": "更多",
+    "sticky.close": "收起便签",
+    "sticky.placeholder": "输入内容...",
 
     // ── Toast / 通用 ──
     "toast.file_search_saved": "文件搜索配置已保存",

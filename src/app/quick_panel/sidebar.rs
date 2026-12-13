@@ -1,40 +1,31 @@
+//! 快捷面板的便签栏（0.30.2 固定与收起；0.31.9 改为全部便签的统一管理）。
+//!
+//! 便签栏按 SQLite 投影全部便签：在桌面上的和已收起的在同一份列表里，收起的按原几何
+//! 放回桌面，在桌面的聚焦原窗口。显隐与正文保存的编排在 [`crate::app::sticky_host`]，
+//! 桌面便签的收纳指令与收起请求的回复在这里落命令。
+
 use super::{
-    ShowIntent, blocking,
+    blocking,
     image_shelf::{sidebar_changed, store_error},
-    panel, request_with, require_panel,
+    require_panel,
     sidebar_store::{StagedImage, Tab},
 };
-use crate::{
-    app::{commands, window_orchestrator::on_ui},
-    domain::{
-        event_names::EventNames,
-        sticky::{StickyNote, StickyService, derive_sticky_title},
-    },
-    infra::platform::window::{
-        eval_when_window_ready, get_sticky_window, hide_sticky_window, show_sticky_manager_window,
-    },
-};
+use crate::app::sticky_host::{self, NoteHides, StickyHostError};
+use crate::domain::sticky::{StickyNote, StickyService, derive_sticky_title};
+use crate::infra::platform::window::get_sticky_window;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
-use tokio::sync::oneshot;
+use std::sync::Arc;
+use tauri::{Manager, WebviewWindow};
 
+/// 便签栏里的一条便签。正文留在库里，这里只给标题与摘要。
 #[derive(Serialize)]
 pub(crate) struct NoteCard {
     id: String,
     title: String,
     summary: String,
     color: &'static str,
+    /// 在桌面上（true）还是已收起（false）。
     visible: bool,
-    trashed: bool,
-    missing: bool,
 }
 
 impl NoteCard {
@@ -58,21 +49,7 @@ impl NoteCard {
             title,
             summary,
             color: note.color.as_str(),
-            visible: note.visible && !note.trashed,
-            trashed: note.trashed,
-            missing: false,
-        }
-    }
-
-    fn missing(id: String) -> Self {
-        Self {
-            id,
-            title: String::new(),
-            summary: String::new(),
-            color: "theme",
-            visible: false,
-            trashed: false,
-            missing: true,
+            visible: note.visible,
         }
     }
 }
@@ -88,6 +65,9 @@ pub(crate) struct SidebarView {
     has_backup: bool,
 }
 
+/// 侧栏的一次读取：钉图与布局来自本机侧栏存储，便签来自 SQLite。
+///
+/// 侧栏文件读不了时钉图按备份或空列表给出；便签不依赖那个文件，照常列出。
 #[tauri::command]
 pub async fn quick_panel_sidebar(window: WebviewWindow, epoch: u64) -> Result<SidebarView, String> {
     let state = require_panel(&window)?;
@@ -103,15 +83,12 @@ pub async fn quick_panel_sidebar(window: WebviewWindow, epoch: u64) -> Result<Si
     let sidebar = sidebar.unwrap_or_default();
     let app = window.app_handle();
     let svc = app.state::<Arc<StickyService>>();
-    let mut notes = Vec::with_capacity(sidebar.notes.len());
-    for id in sidebar.notes {
-        notes.push(
-            svc.get_note(&id)
-                .await
-                .map(NoteCard::from_note)
-                .unwrap_or_else(|| NoteCard::missing(id)),
-        );
-    }
+    let notes = svc
+        .list_notes()
+        .await
+        .into_iter()
+        .map(NoteCard::from_note)
+        .collect();
     Ok(SidebarView {
         revision: sidebar.revision,
         tab: sidebar.tab,
@@ -123,34 +100,14 @@ pub async fn quick_panel_sidebar(window: WebviewWindow, epoch: u64) -> Result<Si
     })
 }
 
-#[tauri::command]
-pub async fn quick_panel_note_candidates(
-    window: WebviewWindow,
-    epoch: u64,
-) -> Result<Vec<NoteCard>, String> {
-    let state = require_panel(&window)?;
-    if !state.shown(epoch) {
-        return Err("old_session".into());
-    }
-    let svc = window.state::<Arc<StickyService>>();
-    Ok(svc
-        .list_notes()
-        .await
-        .into_iter()
-        .map(NoteCard::from_note)
-        .collect())
-}
-
+/// 便签栏的编辑。收起与放出都经便签宿主：收起先让桌面窗口保存，放出按原几何。
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SidebarEdit {
     Tab { tab: Tab },
     Recover,
-    FixNote { id: String },
-    UnfixNote { id: String, revision: u64 },
     ShowNote { id: String },
     HideNote { id: String },
-    ManageTrash { id: String },
 }
 
 #[tauri::command]
@@ -160,171 +117,65 @@ pub async fn quick_panel_sidebar_edit(
     edit: SidebarEdit,
 ) -> Result<(), String> {
     let state = require_panel(&window)?;
-    if !state.shown(epoch) {
-        return Err("old_session".into());
-    }
     let app = window.app_handle();
     match edit {
         SidebarEdit::Tab { tab } => {
+            if !state.shown(epoch) {
+                return Err("old_session".into());
+            }
             blocking(move || state.sidebar.set_tab(tab).map_err(store_error)).await?;
         }
         SidebarEdit::Recover => {
+            if !state.shown(epoch) {
+                return Err("old_session".into());
+            }
             blocking(move || state.sidebar.recover().map_err(store_error)).await?;
         }
-        SidebarEdit::FixNote { id } => {
-            require_active_note(app, &id).await?;
+        SidebarEdit::ShowNote { id } => {
+            // 收起与放出可能要等桌面窗口保存：结束后面板也许已经换了一次会话。
+            sticky_host::show_note(&app, &id)
+                .await
+                .map_err(|error| error.to_string())?;
             if !state.shown(epoch) {
                 return Err("old_session".into());
             }
-            fix_note(app, id).await?;
         }
-        SidebarEdit::UnfixNote { id, revision } => {
-            blocking(move || state.sidebar.unfix_note(&id, revision).map_err(store_error)).await?;
-        }
-        SidebarEdit::ManageTrash { id } => {
-            let svc = app.state::<Arc<StickyService>>();
-            if !svc.get_note(&id).await.is_some_and(|note| note.trashed) {
-                return Err("sidebar_missing".into());
-            }
-            let id = serde_json::to_string(&id).map_err(|error| error.to_string())?;
-            on_ui(app, move |app| {
-                if !panel(app).shown(epoch) { return Err("old_session".into()); }
-                show_sticky_manager_window(app)?;
-                eval_when_window_ready(app, "sticky-manager", format!(
-                    "if (window.__showStickyTrashNote) window.__showStickyTrashNote({id}); else window.__pendingStickyTrashNote = {id};"
-                ))
-            }).await?;
-        }
-        visibility @ (SidebarEdit::ShowNote { .. } | SidebarEdit::HideNote { .. }) => {
-            let (show, id) = match visibility {
-                SidebarEdit::ShowNote { id } => (true, id),
-                SidebarEdit::HideNote { id } => (false, id),
-                _ => unreachable!(),
-            };
-            let owner = state.clone();
-            let pinned = id.clone();
-            blocking(move || {
-                let (snapshot, _) = owner.sidebar.snapshot();
-                if snapshot.is_some_and(|sidebar| sidebar.notes.contains(&pinned)) {
-                    Ok(())
-                } else {
-                    Err("sidebar_missing".into())
-                }
-            })
-            .await?;
-            require_active_note(app, &id).await?;
+        SidebarEdit::HideNote { id } => {
+            sticky_host::hide_note(&app, &id)
+                .await
+                .map_err(|error| error.to_string())?;
             if !state.shown(epoch) {
                 return Err("old_session".into());
             }
-            if show {
-                commands::set_sticky_visible(app.clone(), id.clone(), true).await?;
-                on_ui(app, move |app| {
-                    get_sticky_window(app, &id)
-                        .ok_or("window_missing")?
-                        .set_focus()
-                        .map_err(|error| error.to_string())
-                })
-                .await?;
-            } else {
-                request_note_hide(app, id).await?;
-            }
         }
     }
-    sidebar_changed(app);
+    sidebar_changed(&app);
     Ok(())
 }
 
-async fn require_active_note(app: &AppHandle, id: &str) -> Result<(), String> {
-    app.state::<Arc<StickyService>>()
-        .get_active_note(id)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-async fn fix_note(app: &AppHandle, id: String) -> Result<(), String> {
-    let state = panel(app);
-    blocking(move || state.sidebar.fix_note(id).map(|_| ()).map_err(store_error)).await?;
-    sidebar_changed(app);
-    Ok(())
-}
-
-#[derive(Default)]
-pub(super) struct NoteHides {
-    serial: AtomicU64,
-    pending: Mutex<HashMap<u64, HideRequest>>,
-}
-
-struct HideRequest {
-    note: String,
-    label: String,
-    reply: oneshot::Sender<Result<(), String>>,
-}
-
-#[derive(Clone, Serialize)]
-struct HideEvent {
-    id: String,
-    request: u64,
-}
-
-async fn request_note_hide(app: &AppHandle, id: String) -> Result<(), String> {
-    let Some(window) =
-        get_sticky_window(app, &id).filter(|window| window.is_visible().unwrap_or(false))
-    else {
-        return commands::set_sticky_visible(app.clone(), id, false)
-            .await
-            .map(|_| ());
-    };
-    let state = panel(app);
-    let request = state.note_hides.serial.fetch_add(1, Ordering::Relaxed) + 1;
-    let (reply, result) = oneshot::channel();
-    {
-        let mut pending = state.note_hides.pending.lock().unwrap();
-        if pending.values().any(|item| item.note == id) {
-            return Err("note_hide_pending".into());
-        }
-        pending.insert(
-            request,
-            HideRequest {
-                note: id.clone(),
-                label: window.label().into(),
-                reply,
-            },
-        );
-    }
-    let outcome = async {
-        app.emit_to(
-            window.label(),
-            EventNames::QUICK_PANEL_NOTE_HIDE,
-            HideEvent { id, request },
-        )
-        .map_err(|error| error.to_string())?;
-        tokio::time::timeout(Duration::from_secs(8), result)
-            .await
-            .map_err(|_| "note_hide_failed".to_string())?
-            .map_err(|_| "note_hide_failed".to_string())?
-    }
-    .await;
-    state.note_hides.pending.lock().unwrap().remove(&request);
-    outcome
-}
-
+/// 桌面便签窗口替它显示的那条便签提出的请求。
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum DesktopNoteAction {
+    /// 收纳指令此刻是否可用。每次打开菜单都现查，开关变了菜单跟着变。
     Status,
-    Fix,
-    Locate,
+    /// 收纳进快捷面板：窗口已保存最后一版正文，带着新的 revision 请求收起。
     Stash { revision: i64 },
+    /// 对面板收起请求的回复。`revision` 为 `None` 表示窗口没能保存，宿主不要提交。
     HideReply { request: u64, revision: Option<i64> },
 }
 
 #[derive(Default, Serialize)]
 pub(crate) struct DesktopNoteResult {
-    fixed: bool,
+    stashable: bool,
     revision: Option<i64>,
 }
 
+/// 桌面便签的收纳指令与收起请求的回复。
+///
+/// 调用窗口必须是显示这条便签的那个：预热窗口换给别的便签之后，旧菜单迟到的请求
+/// 会被拒（`wrong_window`）。收纳在执行时再核一次 Chord 开关——菜单打开后开关可能
+/// 已经关了，迟到的点击按最新的状态执行或提示不可用（`note_stash_unavailable`）。
 #[tauri::command]
 pub async fn quick_panel_desktop_note(
     window: WebviewWindow,
@@ -332,88 +183,36 @@ pub async fn quick_panel_desktop_note(
     action: DesktopNoteAction,
 ) -> Result<DesktopNoteResult, String> {
     let app = window.app_handle();
-    if !get_sticky_window(app, &id).is_some_and(|owner| owner.label() == window.label()) {
+    if !get_sticky_window(&app, &id).is_some_and(|owner| owner.label() == window.label()) {
         return Err("wrong_window".into());
     }
-    let state = panel(app);
     let mut result = DesktopNoteResult::default();
     match action {
-        DesktopNoteAction::Status | DesktopNoteAction::Locate => {
-            let owner = state.clone();
-            let lookup = id.clone();
-            result.fixed = blocking(move || {
-                Ok(owner
-                    .sidebar
-                    .snapshot()
-                    .0
-                    .is_some_and(|state| state.notes.contains(&lookup)))
-            })
-            .await?;
-            if result.fixed && matches!(action, DesktopNoteAction::Locate) {
-                request_with(app, Some(ShowIntent::SidebarNote { id }));
-            }
-        }
-        DesktopNoteAction::Fix => {
-            require_active_note(app, &id).await?;
-            fix_note(app, id.clone()).await?;
-            result.fixed = true;
-            request_with(app, Some(ShowIntent::SidebarNote { id }));
+        DesktopNoteAction::Status => {
+            result.stashable = sticky_host::stash_enabled(&app).await;
         }
         DesktopNoteAction::Stash { revision } => {
-            require_active_note(app, &id).await?;
-            fix_note(app, id.clone()).await?;
-            result.fixed = true;
-            result.revision = Some(hide_saved_note(app, &id, revision).await?);
+            if !sticky_host::stash_enabled(&app).await {
+                return Err(StickyHostError::StashUnavailable.to_string());
+            }
+            result.revision = Some(
+                sticky_host::commit_collapse(&app, &id, Some(revision))
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
         }
         DesktopNoteAction::HideReply { request, revision } => {
-            let reply = {
-                let mut pending = state.note_hides.pending.lock().unwrap();
-                if !pending
-                    .get(&request)
-                    .is_some_and(|item| item.note == id && item.label == window.label())
-                {
-                    return Err("old_session".into());
-                }
-                pending.remove(&request).unwrap().reply
+            let reply = app
+                .state::<NoteHides>()
+                .resolve(request, &id, window.label())
+                .map_err(|error| error.to_string())?;
+            let outcome = match revision {
+                Some(revision) => sticky_host::commit_collapse(&app, &id, Some(revision)).await,
+                None => Err(StickyHostError::SaveFailed),
             };
-            let outcome = if let Some(revision) = revision {
-                hide_saved_note(app, &id, revision).await
-            } else {
-                Err("note_save_failed".into())
-            };
-            let _ = reply.send(outcome.clone().map(|_| ()));
-            if revision.is_some() {
-                result.revision = Some(outcome?);
-            }
+            let _ = reply.send(outcome.clone());
+            result.revision = Some(outcome.map_err(|error| error.to_string())?);
         }
     }
     Ok(result)
-}
-
-async fn hide_saved_note(app: &AppHandle, id: &str, revision: i64) -> Result<i64, String> {
-    let svc = app.state::<Arc<StickyService>>();
-    let note = svc
-        .get_active_note(id)
-        .await
-        .map_err(|_| "note_save_failed".to_string())?;
-    let updated = svc
-        .set_visible_if_current(id, false, revision)
-        .await
-        .map_err(|error| {
-            tracing::warn!(id, %error, "quick panel could not persist sticky visibility");
-            "note_save_failed".to_string()
-        })?;
-    let note_id = id.to_owned();
-    if let Err(error) = on_ui(app, move |app| hide_sticky_window(app, &note_id)).await {
-        tracing::warn!(id, %error, "quick panel sticky hide failed");
-        if let Err(error) = svc.set_visible_if_current(id, note.visible, updated).await {
-            tracing::warn!(id, %error, "quick panel sticky visibility rollback failed");
-        }
-        return Err("note_hide_failed".into());
-    }
-    let _ = app.emit(
-        EventNames::STICKY_VISIBILITY_CHANGED,
-        serde_json::json!({ "stickyId": id, "visible": false }),
-    );
-    Ok(updated)
 }

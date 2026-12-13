@@ -1,6 +1,6 @@
 import {
-    actOnQuickPanelImage, editQuickPanelSidebar, getContentActions, getQuickPanelNoteCandidates,
-    getQuickPanelSidebar, hideQuickPanel, openContentEditor,
+    actOnQuickPanelImage, createStickyNote, editQuickPanelSidebar, getContentActions, getQuickPanelSidebar,
+    hideQuickPanel, openContentEditor, showStickyWindow,
 } from "../shared/api.js";
 import {commandErrorText, listen, normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
@@ -11,13 +11,20 @@ import {
     runContentActionOn,
 } from "../shared/content-menu.js";
 import {button, byId, feedback, narrow as windowIsNarrow} from "./view.js";
-import {chooseSidebarNote, confirmPanelAction, error as dialogError, isOpen} from "./dialogs.js";
+import {confirmPanelAction, error as dialogError, isOpen} from "./dialogs.js";
 import {createImagePreview, imageTitle} from "./image-preview.js";
 import {tr} from "./strings.js";
 
 /** Recognized text shown in the one-line summary; the rest is on the clipboard and in the editor. */
 const RECOGNIZED_PREVIEW = 40;
 const imageKey = ({id, version}) => `${id}:${version}`;
+
+/** What a failure from the host is called in the panel, by the code it answers with. */
+const SAID = {
+    sidebar_conflict: "sidebarChanged", sidebar_missing: "sidebarChanged",
+    note_hide_failed: "noteHideFailed", note_save_failed: "noteSaveFailed", note_show_failed: "noteShowFailed",
+    conflict: "noteChangedConflict", not_found: "noteNotFound", editor_busy: "noteEditorBusy",
+};
 
 const aside = byId("sidebar");
 const list = byId("sidebar-scroll");
@@ -26,7 +33,7 @@ const tabs = {images: byId("sidebar-images"), notes: byId("sidebar-notes")};
 const sidebarEvents = [
     EVENTS.QUICK_PANEL_SIDEBAR_CHANGED, EVENTS.PIN_WINDOW_CLOSED,
     EVENTS.STICKY_CREATED, EVENTS.STICKY_CONTENT_CHANGED, EVENTS.STICKY_VISIBILITY_CHANGED,
-    EVENTS.STICKY_APPEARANCE_CHANGED, EVENTS.STICKY_TRASHED, EVENTS.STICKY_RESTORED, EVENTS.STICKY_DELETED,
+    EVENTS.STICKY_APPEARANCE_CHANGED, EVENTS.STICKY_DELETED,
 ];
 
 function paragraph(text) {
@@ -75,7 +82,7 @@ export function createSidebar({epoch}) {
     let recognized, recognizedSerial = 0, recognitionRequest = 0;
     // The images as the list last drew them, for finding what took a card's place.
     let shownImages = [];
-    let displayed, observer, reloadTimer, picker = 0;
+    let displayed, observer, reloadTimer;
     const thumbnailUrls = new Set();
     const pendingActions = new Map();
     const preview = createImagePreview({
@@ -143,7 +150,8 @@ export function createSidebar({epoch}) {
                 list.append(recover);
             }
         }
-        if (data && (!data.blocked || data.has_backup)) {
+        // Notes do not depend on the sidebar file: they are listed whatever became of it.
+        if (data && (tab === "notes" || !data.blocked || data.has_backup)) {
             if (tab === "images") renderImages();
             else renderNotes();
         }
@@ -238,25 +246,23 @@ export function createSidebar({epoch}) {
     }
 
     function renderNotes() {
-        if (!data.blocked) {
-            const add = button(tr("addExistingNote"), "plus");
-            add.className = "qp-add-note";
-            add.addEventListener("click", () => void pickNote());
-            list.append(add);
-        }
+        const add = button(tr("newNote"), "plus");
+        add.className = "qp-add-note";
+        add.addEventListener("click", () => void createNote());
+        list.append(add);
+        if (!data.notes.length) list.append(paragraph(tr("emptyNotes")));
         for (const note of data.notes) {
-            const title = note.title || tr(note.missing ? "noteMissing" : "notes");
-            const detail = note.trashed ? tr("noteTrashed") : (note.summary || (note.visible ? tr("desktopVisible") : ""));
+            const title = note.title || tr("blankNote");
+            // Where the note is comes first: every note is on the list, on the desktop or put away.
+            const detail = [note.visible ? tr("desktopVisible") : tr("collapsedNote"), note.summary]
+                .filter(Boolean).join(" · ");
             const card = button(title, null, false);
             const color = STICKY_COLORS.includes(note.color) ? note.color : "theme";
             card.className = `qp-sidebar-card qp-note-card color-${color}`;
             card.dataset.sidebarItem = `note:${note.id}`;
-            card.dataset.sidebarRevision = JSON.stringify([data.revision, note.missing, note.trashed, note.visible]);
+            card.dataset.sidebarRevision = JSON.stringify([note.title, note.summary, note.color, note.visible]);
             cardText(card, title, detail);
-            card.addEventListener("click", () => {
-                if (note.trashed) void manageTrash(note);
-                else if (!note.missing) void openNote(note);
-            });
+            card.addEventListener("click", () => void showNote(note));
             list.append(card);
         }
     }
@@ -309,15 +315,7 @@ export function createSidebar({epoch}) {
     function report(error, fallback) {
         const code = normalizeError(error);
         if (code.message === "old_session") return;
-        const key = {
-            sidebar_conflict: "sidebarChanged", sidebar_missing: "sidebarChanged",
-            note_hide_failed: "noteHideFailed", note_save_failed: "noteSaveFailed",
-            note_hide_pending: "noteHideFailed", editor_busy: "noteEditorBusy",
-        }[code.code] ?? {
-            sidebar_conflict: "sidebarChanged", sidebar_missing: "sidebarChanged",
-            note_hide_failed: "noteHideFailed", note_save_failed: "noteSaveFailed", note_hide_pending: "noteHideFailed",
-        }[code.message] ?? fallback;
-        complain(tr(key));
+        complain(tr(SAID[code.code] ?? SAID[code.message] ?? fallback));
     }
 
     /**
@@ -431,28 +429,17 @@ export function createSidebar({epoch}) {
         const after = action === "remove" ? () => returnFocus(image.id, at) : null;
         return perform(`image:${image.id}`, request => actOnQuickPanelImage(request, image, action), fallback, success, after);
     }
-    const manageTrash = note => edit({kind: "manage_trash", id: note.id});
     const openNote = note => perform(`note:${note.id}`, () =>
         openContentEditor({source: {kind: "sticky", stickyId: note.id}}), "openFailed");
-
-    async function pickNote() {
-        if (!data || isOpen()) return;
-        const token = ++picker;
-        const request = epoch();
-        try {
-            const notes = await getQuickPanelNoteCandidates(request);
-            if (token !== picker || epoch() !== request || tab !== "notes" || aside.hidden || isOpen()) return;
-            chooseSidebarNote(notes, async note => {
-                const ok = await edit({kind: "fix_note", id: note.id});
-                if (ok) requestAnimationFrame(() => {
-                    if (epoch() === request) focus(`note:${note.id}`);
-                });
-                return ok;
-            });
-        } catch (error) {
-            if (token === picker && epoch() === request) report(error, "noteFixFailed");
-        }
-    }
+    // Off the desktop, a note goes back to where it was; on it, the user is taken to its window.
+    const showNote = note => edit({kind: "show_note", id: note.id}, `note:${note.id}`);
+    /** A new note opens on the desktop with the keyboard in it; the list has it when it is read again. */
+    const createNote = () => perform("note:new", async () => {
+        const note = await createStickyNote("");
+        // Shown whatever became of the panel session in the meantime: the note exists now, and a
+        // note that is on no desktop and in no list is not what New note means.
+        await showStickyWindow(note.id);
+    }, "noteCreateFailed");
 
     function switchTab(next, write = true) {
         if (tab === next) return;
@@ -507,18 +494,12 @@ export function createSidebar({epoch}) {
         }
         const note = data.notes.find(note => `note:${note.id}` === key);
         if (!note) return [];
-        const items = [];
-        if (note.trashed) items.push(item("showTrash", () => manageTrash(note)));
-        else if (!note.missing) {
-            items.push(item("openNoteEditor", () => openNote(note)));
-            items.push(item(note.visible ? "hideDesktopNote" : "showDesktopNote", () =>
-                edit({kind: note.visible ? "hide_note" : "show_note", id: note.id}, key)));
-        }
-        if (!data.blocked) {
-            const revision = data.revision;
-            items.push(item("unfixNote", () => edit({kind: "unfix_note", id: note.id, revision}, key), {danger: true}));
-        }
-        return items;
+        return [
+            // Off the desktop the note is shown where it was; on it, it is put away into this list.
+            item(note.visible ? "hideDesktopNote" : "showDesktopNote", () =>
+                edit({kind: note.visible ? "hide_note" : "show_note", id: note.id}, key)),
+            item("openNoteEditor", () => openNote(note)),
+        ];
     }
 
     for (const [key, control] of Object.entries(tabs)) {
@@ -548,17 +529,19 @@ export function createSidebar({epoch}) {
         unlockPreview: () => preview.unlock(),
         measure,
         async start(request, intent) {
+            // Asked for by Sticky Manager: the notes are where the user is going, also when the
+            // window is too narrow for the column beside the grid.
             if (intent?.kind === "sidebar_note") setDrawer(true);
             await refresh(request);
             if (epoch() !== request) return;
             if (intent?.kind === "sidebar_note") {
-                switchTab("notes");
-                focus(`note:${intent.id}`);
+                // Which tab the panel opens on stays the user's own choice: this visit does not change it.
+                switchTab("notes", false);
+                if (!intent.id || !focus(`note:${intent.id}`)) tabs.notes.focus();
             }
         },
         hide() {
             ++loadSequence;
-            ++picker;
             preview.reset();
             clearList();
             clearTimeout(reloadTimer);

@@ -24,6 +24,15 @@ const MAX_COLUMNS: u32 = 128;
 const MAX_ROWS: u32 = 512;
 const MAX_REVISION: u64 = (1 << 53) - 1;
 
+/// 依赖快捷面板的入口（桌面便签的「收纳进快捷面板」）此刻是否可用：Chord 总开关
+/// 开着，且快捷面板条目没有被停用。
+///
+/// 快捷面板只经 Chord 进入，收纳的去处正是面板本身，所以两个开关都看。菜单显示
+/// 与点击执行各问一次：菜单打开后开关变了，迟到的点击按这次的结果执行或拒绝。
+pub fn stash_enabled(chord_enabled: bool, disabled_chord_actions: &[String]) -> bool {
+    chord_enabled && !disabled_chord_actions.iter().any(|id| id == CHORD_ID)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rect {
     pub x: u32,

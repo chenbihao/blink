@@ -70,7 +70,6 @@ impl FeatureGroup {
             | "read_sticky"
             | "create_sticky"
             | "update_sticky"
-            | "trash_sticky"
             | "set_sticky_geometry"
             | "set_sticky_visibility"
             | "sticky_manager" => Self::StickyContent,

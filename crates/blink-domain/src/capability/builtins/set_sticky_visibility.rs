@@ -1,4 +1,4 @@
-//! `set_sticky_visibility` Capability——显示或隐藏未回收便签的桌面窗口。
+//! `set_sticky_visibility` Capability——把便签放到桌面，或收起它的桌面窗口。
 
 use std::sync::Arc;
 
@@ -23,13 +23,13 @@ impl Capability for SetStickyVisibility {
         CapabilitySchema {
             name: self.id().into(),
             description:
-                "显示或隐藏一个未回收便签的桌面窗口。隐藏不会把便签移入回收站，之后可重新显示。"
+                "把一条便签放到桌面，或收起它的桌面窗口。收起不会删除便签：正文、颜色和位置都保留，之后可重新放到桌面。"
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "便签 id" },
-                    "visible": { "type": "boolean", "description": "true 显示到桌面，false 仅隐藏桌面窗口" }
+                    "visible": { "type": "boolean", "description": "true 放到桌面，false 收起桌面窗口" }
                 },
                 "required": ["id", "visible"]
             }),
@@ -73,9 +73,9 @@ impl Capability for SetStickyVisibility {
         tracing::info!(sticky_id = %id, visible, "set_sticky_visibility: 便签可见性已更新");
         Ok(CapabilityResult::Done {
             summary: if visible {
-                format!("便签 {id} 已显示到桌面")
+                format!("便签 {id} 已放到桌面")
             } else {
-                format!("便签 {id} 的桌面窗口已隐藏；便签仍保留且未进入回收站")
+                format!("便签 {id} 已收起；便签仍保留，可重新放到桌面")
             },
         })
     }
@@ -90,9 +90,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_distinguishes_hiding_from_trashing() {
+    fn schema_says_hiding_keeps_the_note() {
         let schema = SetStickyVisibility.schema();
-        assert!(schema.description.contains("不会把便签移入回收站"));
+        assert!(schema.description.contains("收起不会删除便签"));
         assert_eq!(schema.parameters["required"], json!(["id", "visible"]));
     }
 }

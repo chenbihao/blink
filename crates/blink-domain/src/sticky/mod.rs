@@ -1,35 +1,33 @@
-//! 桌面便签域（0.16.7）。
+//! 桌面便签域（0.16.7；0.31.9 便签统一管理）。
 //!
-//! 架构定位：domain 层负责业务规则（防抖保存、恢复策略、日志隐私），
+//! 架构定位：domain 层负责业务规则（关闭与收起、空白草稿判定、恢复策略、日志隐私），
 //! infra/data/sticky.rs 负责纯 DB 读写。
 //!
 //! **不 use tauri**——domain 保持框架无关（0.15 收敛铁则）。
 //! IPC 桥接在 app/commands/sticky.rs。
 //!
-//! 设计见 phases/0.16-clipboard-polish.md §3.8-§3.10。
+//! 设计见 phases/0.16-clipboard-polish.md §3.8-§3.10 与 phases/0.31 §5.10。
 
 pub use blink_infra::data::sticky::{StickyColor, StickyFormat, StickyNote};
 
 use sqlx::SqlitePool;
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 /// 便签错误——可序列化，IPC 边界保留 `kind` 字段供前端分类展示（spec §4.1）。
 ///
 /// domain 层用此类型替代 `Result<_, String>`；command 层经
 /// `CommandError::from(StickyError)` 投影为稳定 `{code, message, detail, retryable}`
 /// wire schema（app/command_error.rs）。
-#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[allow(dead_code)]
 pub enum StickyError {
     /// 数据库错误（连接失败 / 约束冲突 / 序列化失败等）。
     #[error("数据库错误: {detail}")]
     Db { detail: String },
-    /// 便签不存在（id 无效或已被删除）。
+    /// 便签不存在（id 无效或已被丢弃）。
     #[error("便签不存在: {id}")]
     NotFound { id: String },
-    /// 便签已在回收站，活跃便签操作不能继续。
-    #[error("便签已在回收站: {id}")]
-    Trashed { id: String },
     /// 乐观并发冲突，调用方应重新读取后再决定是否更新。
     #[error("便签已被修改: {id}（期望版本 {expected_updated_at}，当前版本 {actual_updated_at}）")]
     Conflict {
@@ -66,17 +64,26 @@ pub enum StickyWorkflowError {
     SideEffect { detail: String },
 }
 
-/// 便签原子关闭工作流结果（0.20.0）。
+/// 关闭便签的结果（0.20.0 引入原子关闭；0.31.9 改为保存并收起）。
 ///
-/// `close_note` 在单条 SQL 内原子完成 revision 校验、最终保存和 delete/trash 决策。
-/// 空内容 → 物理删除（带 revision 守卫）；非空 → 保存最终内容并移入回收站。
+/// `close_note` 在一次提交内完成 revision 校验、最终保存和收起或丢弃的决策。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StickyCloseOutcome {
-    /// 空便签已物理删除（数据库与回收站均不存在）
-    DeletedEmpty,
-    /// 非空便签已保存最终内容并移入回收站（可恢复）
-    Trashed,
+    /// 便签已收起；`updated_at` 是便签此时的 revision（正文有变时是新的）。
+    Collapsed { updated_at: i64 },
+    /// 本次新建、从未写过正文的空白草稿已丢弃。
+    Discarded,
+}
+
+impl From<blink_infra::data::sticky::StickyCloseDbOutcome> for StickyCloseOutcome {
+    fn from(outcome: blink_infra::data::sticky::StickyCloseDbOutcome) -> Self {
+        use blink_infra::data::sticky::StickyCloseDbOutcome;
+        match outcome {
+            StickyCloseDbOutcome::Collapsed { updated_at } => Self::Collapsed { updated_at },
+            StickyCloseDbOutcome::Discarded => Self::Discarded,
+        }
+    }
 }
 
 impl From<String> for StickyError {
@@ -85,31 +92,38 @@ impl From<String> for StickyError {
     }
 }
 
-/// 便签服务：封装保存和恢复策略。
+/// 便签服务：封装保存、关闭和恢复策略。
 ///
 /// **防抖**（§3.9）：前端做输入防抖，500ms 停顿后调后端写库。
 /// 后端提供即时写库能力，不额外做防抖——防抖在调用方（前端 JS）做更合适，
 /// 避免后端持有未保存状态。
 ///
-/// **恢复**（§3.9）：启动时异步读取所有便签，`visible=true` 的恢复窗口，
-/// `visible=false` 只进入管理界面。恢复在主窗口服务 ready 后走旁路，
-/// 不阻塞 Alt+Space。单条恢复失败只记录并跳过。
+/// **关闭**（0.31.9）：`×`、`Esc` 与窗口关闭都是保存最后一版正文后收起。只有本次
+/// 运行新建、且从未写过正文的空白草稿会在关闭时直接丢弃；它们登记在
+/// `blank_drafts` 里，进程重启后不再有「本次新建」的便签。
+///
+/// **恢复**（§3.9）：启动时异步读取所有便签，`visible=true` 的恢复窗口。
+/// 恢复在主窗口服务 ready 后走旁路，不阻塞 Alt+Space。单条恢复失败只记录并跳过。
 pub struct StickyService {
     history_pool: SqlitePool,
+    /// 本次运行新建、且还没写过正文的便签 id。
+    blank_drafts: Mutex<HashSet<String>>,
 }
 
 impl StickyService {
     pub fn new(history_pool: SqlitePool) -> Self {
-        Self { history_pool }
+        Self {
+            history_pool,
+            blank_drafts: Mutex::new(HashSet::new()),
+        }
     }
 
-    /// 创建新便签。
+    /// 创建新便签。空白便签登记为空白草稿，关闭时可以直接丢弃。
     pub async fn create_note(
         &self,
         content: &str,
         color: StickyColor,
     ) -> Result<StickyNote, StickyError> {
-        let color_str = color.as_str().to_string();
         let note = StickyNote {
             id: blink_infra::data::sticky::generate_id(),
             content: content.to_string(),
@@ -123,14 +137,23 @@ impl StickyService {
             always_on_top: true,
             created_at: 0,
             updated_at: 0,
-            trashed: false,
-            deleted_at: None,
         };
         blink_infra::data::sticky::create(&self.history_pool, &note)
             .await
             .map_err(|e| StickyError::Db { detail: e })?;
-        tracing::info!(sticky_id = %note.id, color = %color_str, "便签已创建");
-        Ok(note)
+        // 回读：created_at / updated_at 由数据库生成，返回的实体要能直接当 revision 用。
+        let created = blink_infra::data::sticky::get(&self.history_pool, &note.id)
+            .await
+            .unwrap_or(note);
+        if is_blank(&created.content) {
+            self.blank_drafts.lock().unwrap().insert(created.id.clone());
+        }
+        tracing::info!(
+            sticky_id = %created.id,
+            color = %created.color.as_str(),
+            "便签已创建"
+        );
+        Ok(created)
     }
 
     /// 获取便签。
@@ -138,29 +161,22 @@ impl StickyService {
         blink_infra::data::sticky::get(&self.history_pool, id).await
     }
 
-    /// 获取一条活跃便签，区分不存在与已回收。
-    pub async fn get_active_note(&self, id: &str) -> Result<StickyNote, StickyError> {
-        let note = blink_infra::data::sticky::get_result(&self.history_pool, id)
+    /// 获取一条便签；不存在与读库失败分别报错。
+    pub async fn get_existing_note(&self, id: &str) -> Result<StickyNote, StickyError> {
+        blink_infra::data::sticky::get_result(&self.history_pool, id)
             .await
             .map_err(|detail| StickyError::Db { detail })?
-            .ok_or_else(|| StickyError::NotFound { id: id.to_string() })?;
-        if note.trashed {
-            return Err(StickyError::Trashed { id: id.to_string() });
-        }
-        Ok(note)
+            .ok_or_else(|| StickyError::NotFound { id: id.to_string() })
     }
 
-    /// 列出全部便签。
+    /// 列出全部便签（在桌面上的与已收起的）。
     pub async fn list_notes(&self) -> Vec<StickyNote> {
         blink_infra::data::sticky::list(&self.history_pool).await
     }
 
-    /// 列出回收站中的便签（0.17.7）。
-    pub async fn list_trashed_notes(&self) -> Vec<StickyNote> {
-        blink_infra::data::sticky::list_trashed(&self.history_pool).await
-    }
-
     /// 更新正文；传入 revision 时执行乐观并发校验，返回新的 revision。
+    ///
+    /// 写入过非空正文之后，便签就不再是空白草稿。
     pub async fn update_content(
         &self,
         id: &str,
@@ -177,17 +193,23 @@ impl StickyService {
         )
         .await
         .map_err(|e| StickyError::Db { detail: e })?;
-
-        match outcome {
-            StickyWriteOutcome::Applied { updated_at } => Ok(updated_at),
-            StickyWriteOutcome::NotFound => Err(StickyError::NotFound { id: id.to_string() }),
-            StickyWriteOutcome::Trashed => Err(StickyError::Trashed { id: id.to_string() }),
-            StickyWriteOutcome::Conflict { actual_updated_at } => Err(StickyError::Conflict {
-                id: id.to_string(),
-                expected_updated_at: expected_updated_at.unwrap_or_default(),
-                actual_updated_at,
-            }),
+        let updated_at = match outcome {
+            StickyWriteOutcome::Applied { updated_at } => updated_at,
+            StickyWriteOutcome::NotFound => {
+                return Err(StickyError::NotFound { id: id.to_string() });
+            }
+            StickyWriteOutcome::Conflict { actual_updated_at } => {
+                return Err(StickyError::Conflict {
+                    id: id.to_string(),
+                    expected_updated_at: expected_updated_at.unwrap_or_default(),
+                    actual_updated_at,
+                });
+            }
+        };
+        if !is_blank(content) {
+            self.blank_drafts.lock().unwrap().remove(id);
         }
+        Ok(updated_at)
     }
 
     /// 更新便签外观（颜色 + 可选格式）。返回新的 `updated_at`。
@@ -236,7 +258,6 @@ impl StickyService {
         match outcome {
             StickyWriteOutcome::Applied { updated_at } => Ok(updated_at),
             StickyWriteOutcome::NotFound => Err(StickyError::NotFound { id: id.to_string() }),
-            StickyWriteOutcome::Trashed => Err(StickyError::Trashed { id: id.to_string() }),
             StickyWriteOutcome::Conflict { .. } => Err(StickyError::Db {
                 detail: format!("便签几何更新状态冲突: {id}"),
             }),
@@ -245,92 +266,56 @@ impl StickyService {
 
     /// 设置便签可见性。
     ///
-    /// 返回新的 `updated_at`（P0-1：前端 mutation queue 需要 revision 跟踪）。
+    /// 返回便签当前的 `updated_at`。可见性不是正文：收起与放出都不推进 revision，
+    /// 拿着这个 revision 的窗口和编辑器下一次写入照常通过校验（0.31.9）。
     pub async fn set_visible(&self, id: &str, visible: bool) -> Result<i64, StickyError> {
-        let updated_at = blink_infra::data::sticky::set_visible(&self.history_pool, id, visible)
-            .await
-            .map_err(|e| StickyError::Db { detail: e })?;
-        tracing::info!(sticky_id = %id, visible, "便签可见性已变更");
-        Ok(updated_at)
+        self.write_visibility(id, visible, None).await
     }
 
+    /// 设置便签可见性，只在便签仍是调用方读到的版本时生效。
+    ///
+    /// 面板收起桌面便签时用：桌面窗口先保存最后一版正文并回报新的 revision，
+    /// 这里按它提交收起，迟到的收起不会盖住别处刚写入的正文。
     pub async fn set_visible_if_current(
         &self,
         id: &str,
         visible: bool,
         revision: i64,
     ) -> Result<i64, StickyError> {
+        self.write_visibility(id, visible, Some(revision)).await
+    }
+
+    async fn write_visibility(
+        &self,
+        id: &str,
+        visible: bool,
+        expected_updated_at: Option<i64>,
+    ) -> Result<i64, StickyError> {
         use blink_infra::data::sticky::StickyWriteOutcome;
 
         let outcome = blink_infra::data::sticky::set_visible_checked(
-            &self.history_pool, id, visible, Some(revision),
-        ).await.map_err(|detail| StickyError::Db { detail })?;
-        match outcome {
-            StickyWriteOutcome::Applied { updated_at } => Ok(updated_at),
-            StickyWriteOutcome::NotFound => Err(StickyError::NotFound { id: id.to_owned() }),
-            StickyWriteOutcome::Trashed => Err(StickyError::Trashed { id: id.to_owned() }),
-            StickyWriteOutcome::Conflict { actual_updated_at } => Err(StickyError::Conflict {
-                id: id.to_owned(),
-                expected_updated_at: revision,
-                actual_updated_at,
-            }),
-        }
-    }
-
-    /// 将便签移入回收站（软删除，0.17.7）。
-    ///
-    /// `trashed=true` + `deleted_at=now`，保留数据。调用后窗口应 hide。
-    pub async fn trash_note(&self, id: &str) -> Result<(), StickyError> {
-        let outcome = blink_infra::data::sticky::set_trashed(&self.history_pool, id, true)
-            .await
-            .map_err(|e| StickyError::Db { detail: e })?;
-        match outcome {
-            blink_infra::data::sticky::StickyWriteOutcome::Applied { .. } => {}
-            blink_infra::data::sticky::StickyWriteOutcome::NotFound => {
-                return Err(StickyError::NotFound { id: id.to_string() });
+            &self.history_pool,
+            id,
+            visible,
+            expected_updated_at,
+        )
+        .await
+        .map_err(|detail| StickyError::Db { detail })?;
+        let updated_at = match outcome {
+            StickyWriteOutcome::Applied { updated_at } => updated_at,
+            StickyWriteOutcome::NotFound => {
+                return Err(StickyError::NotFound { id: id.to_owned() });
             }
-            blink_infra::data::sticky::StickyWriteOutcome::Trashed => {
-                return Err(StickyError::Trashed { id: id.to_string() });
+            StickyWriteOutcome::Conflict { actual_updated_at } => {
+                return Err(StickyError::Conflict {
+                    id: id.to_owned(),
+                    expected_updated_at: expected_updated_at.unwrap_or_default(),
+                    actual_updated_at,
+                });
             }
-            blink_infra::data::sticky::StickyWriteOutcome::Conflict { .. } => unreachable!(),
-        }
-        tracing::info!(sticky_id = %id, "便签已移入回收站");
-        Ok(())
-    }
-
-    /// 从回收站恢复便签（0.17.7）。
-    ///
-    /// `trashed=false` + `deleted_at=null`，恢复到桌面。
-    pub async fn restore_note(&self, id: &str) -> Result<(), StickyError> {
-        let outcome = blink_infra::data::sticky::set_trashed(&self.history_pool, id, false)
-            .await
-            .map_err(|e| StickyError::Db { detail: e })?;
-        match outcome {
-            blink_infra::data::sticky::StickyWriteOutcome::Applied { .. } => {}
-            blink_infra::data::sticky::StickyWriteOutcome::NotFound => {
-                return Err(StickyError::NotFound { id: id.to_string() });
-            }
-            // 已是活跃状态时恢复是幂等成功。
-            blink_infra::data::sticky::StickyWriteOutcome::Conflict { .. } => {}
-            blink_infra::data::sticky::StickyWriteOutcome::Trashed => unreachable!(),
-        }
-        tracing::info!(sticky_id = %id, "便签已从回收站恢复");
-        Ok(())
-    }
-
-    /// 清空回收站（0.17.7）。返回删除的行数。
-    pub async fn clear_trashed(&self) -> Result<u64, StickyError> {
-        let count = blink_infra::data::sticky::clear_all_trashed(&self.history_pool)
-            .await
-            .map_err(|e| StickyError::Db { detail: e })?;
-        tracing::info!(deleted = count, "回收站已清空");
-        Ok(count)
-    }
-
-    /// 清理过期回收站便签（0.17.7）。启动时调用。
-    #[allow(dead_code)] // 启动清理在 pools.rs 直接调 data 层
-    pub async fn cleanup_trashed(&self, retention_days: i64) -> u64 {
-        blink_infra::data::sticky::cleanup_trashed(&self.history_pool, retention_days).await
+        };
+        tracing::info!(sticky_id = %id, visible, updated_at, "便签可见性已变更");
+        Ok(updated_at)
     }
 
     /// 设置便签置顶。
@@ -348,79 +333,70 @@ impl StickyService {
         Ok(updated_at)
     }
 
-    /// 原子关闭便签（0.20.0，0.20.7 修订）。
+    /// 这条便签是否为本次新建、从未写过正文的空白草稿。
+    pub fn is_blank_draft(&self, id: &str) -> bool {
+        self.blank_drafts.lock().unwrap().contains(id)
+    }
+
+    /// 关闭便签（0.20.0 原子关闭；0.31.9 改为保存并收起）。
     ///
-    /// 在单条 SQL 内原子完成：revision 校验 → 最终内容保存 → delete/trash 决策。
-    /// - final content 经 Unicode whitespace trim 后为空 → 物理删除（带 revision 守卫，
-    ///   过期版本返回 `Conflict` 而非删除，防止误删他方刚写入的非空内容）
-    /// - 非空 → 保存最终内容并移入回收站（无"已保存但未进回收站"中间态）
+    /// 在一次提交内完成：revision 校验 → 保存最后一版正文（有变才写）→ 收起。空白草稿
+    /// （见 [`Self::is_blank_draft`]）且正文为空时直接丢弃，不留一条空便签；
+    /// 写过正文的便签即使被清空也只是收起。
     ///
-    /// `expected_updated_at` 用于乐观并发校验（与 `update_content` 同语义）。
-    /// 返回 `StickyCloseOutcome` 表示最终状态；冲突/存储失败走 `StickyError`。
+    /// `final_content` 是窗口里的最后一版正文。便签正被独立编辑器持有编辑租约时
+    /// 不走这里：那便签窗口只读，没有要保存的正文，由宿主只改可见性。
+    /// 返回 `StickyCloseOutcome` 表示最终状态；冲突与存储失败走 `StickyError`，
+    /// 此时窗口内容与数据库都不变。
     pub async fn close_note(
         &self,
         id: &str,
         final_content: &str,
-        expected_updated_at: Option<i64>,
+        expected_updated_at: i64,
     ) -> Result<StickyCloseOutcome, StickyError> {
         use blink_infra::data::sticky::{StickyCloseDbOutcome, StickyWriteOutcome};
 
-        let outcome = blink_infra::data::sticky::close_note(
+        let outcome = blink_infra::data::sticky::collapse_note(
             &self.history_pool,
             id,
             final_content,
             expected_updated_at,
+            self.is_blank_draft(id),
         )
         .await
         .map_err(|e| StickyError::Db { detail: e })?;
 
         match outcome {
-            Ok(StickyCloseDbOutcome::DeletedEmpty) => {
-                tracing::info!(sticky_id = %id, "便签已原子关闭（空→删除）");
-                Ok(StickyCloseOutcome::DeletedEmpty)
-            }
-            Ok(StickyCloseDbOutcome::Trashed) => {
-                tracing::info!(
-                    sticky_id = %id,
-                    content_len = final_content.len(),
-                    "便签已原子关闭（非空→回收站）"
-                );
-                Ok(StickyCloseOutcome::Trashed)
+            Ok(outcome) => {
+                self.blank_drafts.lock().unwrap().remove(id);
+                match outcome {
+                    StickyCloseDbOutcome::Collapsed { .. } => tracing::info!(
+                        sticky_id = %id,
+                        content_len = final_content.len(),
+                        "便签已关闭：正文已保存并收起"
+                    ),
+                    StickyCloseDbOutcome::Discarded => {
+                        tracing::info!(sticky_id = %id, "便签已关闭：空白草稿已丢弃");
+                    }
+                }
+                Ok(outcome.into())
             }
             Err(StickyWriteOutcome::NotFound) => Err(StickyError::NotFound { id: id.to_string() }),
-            Err(StickyWriteOutcome::Trashed) => Err(StickyError::Trashed { id: id.to_string() }),
-            // classify_failed_write 只产 NotFound/Trashed/Conflict
+            Err(StickyWriteOutcome::Conflict { actual_updated_at }) => Err(StickyError::Conflict {
+                id: id.to_string(),
+                expected_updated_at,
+                actual_updated_at,
+            }),
             Err(StickyWriteOutcome::Applied { .. }) => {
                 unreachable!("close_note 失败分类不含 Applied")
             }
-            Err(StickyWriteOutcome::Conflict { actual_updated_at }) => Err(StickyError::Conflict {
-                id: id.to_string(),
-                expected_updated_at: expected_updated_at.unwrap_or_default(),
-                actual_updated_at,
-            }),
         }
-    }
-
-    /// 删除便签（永久）。
-    pub async fn delete_note(&self, id: &str) -> Result<(), StickyError> {
-        blink_infra::data::sticky::delete(&self.history_pool, id)
-            .await
-            .map_err(|e| StickyError::Db { detail: e })?;
-        tracing::info!(sticky_id = %id, "便签已删除");
-        Ok(())
-    }
-
-    /// 获取便签统计。
-    pub async fn get_stats(&self) -> serde_json::Value {
-        blink_infra::data::sticky::get_stats(&self.history_pool).await
     }
 
     /// 恢复服务：启动时异步加载所有便签。
     ///
-    /// 返回 `trashed=false && visible=true` 的便签列表（需恢复窗口）。
-    /// 回收站中的便签（`trashed=true`）不恢复窗口，只在管理界面显示。
-    ///
-    /// **单条失败隔离**：某条便签读取失败只记录 warn，不阻断其他便签。
+    /// 返回 `visible=true` 的便签列表（需恢复窗口）。收起的便签不恢复窗口，
+    /// 留在快捷面板的便签栏里等用户放出。
     pub async fn load_for_recovery(&self) -> Vec<StickyNote> {
         let all = blink_infra::data::sticky::list(&self.history_pool).await;
         let total = all.len();
@@ -428,6 +404,235 @@ impl StickyService {
         let visible_count = visible.len();
         tracing::info!(total, visible_count, "便签恢复：加载完成");
         visible
+    }
+}
+
+/// 正文是否为空（按 Unicode 空白判断，与 `collapse_note` 的判定一致）。
+fn is_blank(content: &str) -> bool {
+    content.trim_matches(char::is_whitespace).is_empty()
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use blink_infra::data::sticky::init_db;
+
+    async fn service() -> (StickyService, tempfile::TempDir) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_db(&pool, dir.path()).await.unwrap();
+        (StickyService::new(pool), dir)
+    }
+
+    /// 读回便签；已被丢弃时为 None。
+    async fn stored(service: &StickyService, id: &str) -> Option<StickyNote> {
+        service.get_note(id).await
+    }
+
+    #[tokio::test]
+    async fn a_blank_note_created_this_run_is_discarded_when_closed() {
+        let (service, _dir) = service().await;
+        let draft = service
+            .create_note("", StickyColor::default())
+            .await
+            .unwrap();
+        assert!(service.is_blank_draft(&draft.id));
+        assert_eq!(
+            service
+                .close_note(&draft.id, "", draft.updated_at)
+                .await
+                .unwrap(),
+            StickyCloseOutcome::Discarded
+        );
+        assert!(
+            stored(&service, &draft.id).await.is_none(),
+            "不留一条空便签"
+        );
+        assert!(!service.is_blank_draft(&draft.id));
+    }
+
+    #[tokio::test]
+    async fn once_text_was_written_the_note_is_only_ever_collapsed() {
+        let (service, _dir) = service().await;
+        let note = service
+            .create_note("", StickyColor::default())
+            .await
+            .unwrap();
+        let revision = service
+            .update_content(&note.id, "写过", Some(note.updated_at))
+            .await
+            .unwrap();
+        assert!(!service.is_blank_draft(&note.id));
+        // 写过之后又清空：仍然只是收起。
+        let cleared = service
+            .update_content(&note.id, "", Some(revision))
+            .await
+            .unwrap();
+        let closed = service.close_note(&note.id, "", cleared).await.unwrap();
+        let StickyCloseOutcome::Collapsed { updated_at } = closed else {
+            panic!("a note that once had text is collapsed, got {closed:?}")
+        };
+        assert_eq!(updated_at, cleared, "正文没变：只收起，不产生新版本");
+        let kept = stored(&service, &note.id).await.unwrap();
+        assert!(!kept.visible);
+        assert_eq!(kept.content, "");
+    }
+
+    #[tokio::test]
+    async fn a_note_created_with_text_is_never_a_blank_draft() {
+        let (service, _dir) = service().await;
+        let note = service
+            .create_note("正文", StickyColor::default())
+            .await
+            .unwrap();
+        assert!(!service.is_blank_draft(&note.id));
+        assert!(matches!(
+            service
+                .close_note(&note.id, "正文", note.updated_at)
+                .await
+                .unwrap(),
+            StickyCloseOutcome::Collapsed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn moving_or_recoloring_a_blank_draft_does_not_save_it() {
+        let (service, _dir) = service().await;
+        let draft = service
+            .create_note("", StickyColor::default())
+            .await
+            .unwrap();
+        let moved = service
+            .update_geometry(&draft.id, 40, 50, 300, 400)
+            .await
+            .unwrap();
+        let recolored = service
+            .update_appearance(&draft.id, StickyColor::Blue, None)
+            .await
+            .unwrap();
+        assert!(
+            service.is_blank_draft(&draft.id),
+            "没写过正文，仍是空白草稿"
+        );
+        assert_eq!(
+            service.close_note(&draft.id, "", recolored).await.unwrap(),
+            StickyCloseOutcome::Discarded
+        );
+        assert!(moved < recolored);
+    }
+
+    #[tokio::test]
+    async fn showing_or_hiding_never_moves_the_revision_an_editor_holds() {
+        let (service, _dir) = service().await;
+        let note = service
+            .create_note("原稿", StickyColor::default())
+            .await
+            .unwrap();
+        // 独立编辑器持有租约并保存了一次：它手里的 revision 就是这次保存带回的。
+        let held = service
+            .update_content(&note.id, "编辑器里的", Some(note.updated_at))
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .set_visible_if_current(&note.id, false, held)
+                .await
+                .unwrap(),
+            held,
+            "收起不推进 revision"
+        );
+        assert!(!stored(&service, &note.id).await.unwrap().visible);
+        assert_eq!(
+            service.set_visible(&note.id, true).await.unwrap(),
+            held,
+            "放出也一样"
+        );
+        // 编辑器带着收起之前的 revision 继续保存：不误报冲突，仍写同一条便签。
+        let next = service
+            .update_content(&note.id, "收起后继续写", Some(held))
+            .await
+            .unwrap();
+        assert!(next > held);
+        assert_eq!(
+            stored(&service, &note.id).await.unwrap().content,
+            "收起后继续写"
+        );
+        // 版本校验照常生效：带着过期版本的收起被拦下。
+        assert!(matches!(
+            service
+                .set_visible_if_current(&note.id, false, held)
+                .await
+                .unwrap_err(),
+            StickyError::Conflict { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stale_close_reports_conflict_and_keeps_the_note() {
+        let (service, _dir) = service().await;
+        let draft = service
+            .create_note("", StickyColor::default())
+            .await
+            .unwrap();
+        // 别的入口先写了正文，便签窗口手里的 revision 已过期。
+        service
+            .update_content(&draft.id, "他方写入", Some(draft.updated_at))
+            .await
+            .unwrap();
+        let error = service
+            .close_note(&draft.id, "", draft.updated_at)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StickyError::Conflict { .. }));
+        let kept = stored(&service, &draft.id).await.unwrap();
+        assert_eq!(
+            kept.content, "他方写入",
+            "过期版本既不覆盖正文，也不丢掉草稿"
+        );
+        assert!(kept.visible);
+
+        // 便签已经不在了：明确报不存在。
+        let gone = service
+            .create_note("", StickyColor::default())
+            .await
+            .unwrap();
+        let revision = stored(&service, &gone.id).await.unwrap().updated_at;
+        service.close_note(&gone.id, "", revision).await.unwrap();
+        assert!(matches!(
+            service
+                .close_note(&gone.id, "", revision)
+                .await
+                .unwrap_err(),
+            StickyError::NotFound { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_draft_from_an_earlier_run_is_collapsed_not_discarded() {
+        // 重启之后没有「本次新建」的便签：同样的空白便签只是收起。
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_db(&pool, dir.path()).await.unwrap();
+        let first = StickyService::new(pool.clone());
+        let blank = first.create_note("", StickyColor::default()).await.unwrap();
+        let restarted = StickyService::new(pool);
+        assert!(!restarted.is_blank_draft(&blank.id));
+        assert!(matches!(
+            restarted
+                .close_note(&blank.id, "", blank.updated_at)
+                .await
+                .unwrap(),
+            StickyCloseOutcome::Collapsed { .. }
+        ));
+        assert!(stored(&restarted, &blank.id).await.is_some());
     }
 }
 

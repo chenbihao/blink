@@ -54,13 +54,13 @@ pub use paste::PasteTarget;
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, ImageEditorInit, PinImage, PinReplace, PinTranslate, StickySpareCloseCallback,
+    ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, ImageEditorInit, PinImage, PinReplace, PinTranslate,
     VOICE_W, WelcomeCloseCallback,
     ack_chat_prefill, apply_cloak, center_of_active_monitor, clamp_context_menu, clamp_context_menu_at,
-    clamp_to_work_area, compute_cursor_titlebar_position, create_main_window, destroy_sticky_window,
+    clamp_to_work_area, compute_cursor_titlebar_position, create_main_window,
     enable_rounded_corners, flush_all_sticky_windows, force_topmost, get_foreground_hwnd,
     close_pin_if_current, get_or_create_context_menu_window, get_pin_image_png,
-    get_pin_snapshot, get_sticky_window, restore_pin_window,
+    get_pin_snapshot, get_sticky_window, release_sticky_window, restore_pin_window,
     get_pin_window_rect, get_pin_window_work_area, get_primary_monitor_center, get_or_create_window, hide, hide_chat_window_primitive,
     hide_for_screenshot, hide_image_editor_window, hide_main_if_current, hide_screenshot_overlay, hide_sticky_window,
     hide_voice_overlay, install_sysmenu_blocker, is_app_exiting, is_left_button_down, is_main_ai_active, is_terminal_window,
@@ -71,7 +71,7 @@ pub use windows::{
     cursor_pos_virtual, show_main_window_with_placement,
     set_chat_prefill, set_main_ai_active, set_overlay_record_active, is_overlay_record_active, restore_recording_overlay, set_sticky_close_fallback, show_chat_window, show_content_editor_window,
     show_image_editor_window, show_main_window, show_pin_window, show_screenshot_overlay,
-    show_sticky_manager_window, show_sticky_window, show_theme_debug_window, show_voice_overlay,
+    show_sticky_window, show_theme_debug_window, show_voice_overlay,
     show_welcome_window, signal_sticky_close_ack, start_watchdog, take_chat_prefill,
     take_context_menu_payload, unhide_after_screenshot, update_grace_period, update_sticky_taskbar,
     wait_frame_after_hide,

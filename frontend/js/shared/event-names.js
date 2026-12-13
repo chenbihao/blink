@@ -197,12 +197,12 @@ export const EVENTS = Object.freeze({
 
     // ── 便签（0.16.7）──
     STICKY_CREATED: 'blink://sticky-created',
+    // 0.31.9 起只有空白草稿被丢弃时发出。
     STICKY_DELETED: 'blink://sticky-deleted',
+    // 放到桌面或收起。回收站事件已随删除回收功能退役（0.31.9）。
     STICKY_VISIBILITY_CHANGED: 'blink://sticky-visibility-changed',
     STICKY_APPEARANCE_CHANGED: 'blink://sticky-appearance-changed',
     STICKY_CONTENT_CHANGED: 'blink://sticky-content-changed',
-    STICKY_TRASHED: 'blink://sticky-trashed',
-    STICKY_RESTORED: 'blink://sticky-restored',
 
     // ── 内容编辑器会话（0.23.1）──
     /**

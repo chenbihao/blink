@@ -12,7 +12,7 @@
     <div class="sticky-titlebar" data-tauri-drag-region>
         <div class="sticky-titlebar-left" data-tauri-drag-region>
             <!-- 颜色选择器 -->
-            <button class="sticky-color-btn" id="btn-color" title="颜色">
+            <button class="sticky-color-btn" data-i18n-title="sticky.color" id="btn-color" title="颜色">
                 <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                      viewBox="0 0 24 24">
                     <circle cx="13.5" cy="6.5" fill="currentColor" r=".5"/>
@@ -23,7 +23,7 @@
                 </svg>
             </button>
             <!-- MD工具栏切换（0.18.3） -->
-            <button class="sticky-icon-btn" id="btn-toolbar" title="工具栏">
+            <button class="sticky-icon-btn" data-i18n-title="sticky.toolbar" id="btn-toolbar" title="工具栏">
                 <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                      viewBox="0 0 24 24">
                     <line x1="4" x2="20" y1="6" y2="6"/>
@@ -33,18 +33,18 @@
             </button>
             <!-- 颜色面板（展开式） -->
             <div class="sticky-color-palette" hidden id="color-palette">
-                <button class="color-swatch color-theme" data-color="theme" title="主题色"></button>
-                <button class="color-swatch color-yellow" data-color="yellow" title="黄色"></button>
-                <button class="color-swatch color-pink" data-color="pink" title="粉色"></button>
-                <button class="color-swatch color-purple" data-color="purple" title="紫色"></button>
-                <button class="color-swatch color-blue" data-color="blue" title="蓝色"></button>
-                <button class="color-swatch color-green" data-color="green" title="绿色"></button>
-                <button class="color-swatch color-gray" data-color="gray" title="灰色"></button>
+                <button class="color-swatch color-theme" data-color="theme" data-i18n-title="sticky.color.theme" title="主题色"></button>
+                <button class="color-swatch color-yellow" data-color="yellow" data-i18n-title="sticky.color.yellow" title="黄色"></button>
+                <button class="color-swatch color-pink" data-color="pink" data-i18n-title="sticky.color.pink" title="粉色"></button>
+                <button class="color-swatch color-purple" data-color="purple" data-i18n-title="sticky.color.purple" title="紫色"></button>
+                <button class="color-swatch color-blue" data-color="blue" data-i18n-title="sticky.color.blue" title="蓝色"></button>
+                <button class="color-swatch color-green" data-color="green" data-i18n-title="sticky.color.green" title="绿色"></button>
+                <button class="color-swatch color-gray" data-color="gray" data-i18n-title="sticky.color.gray" title="灰色"></button>
             </div>
         </div>
         <div class="sticky-titlebar-right">
             <!-- 置顶切换 -->
-            <button class="sticky-icon-btn" id="btn-pin" title="置顶">
+            <button class="sticky-icon-btn" data-i18n-title="sticky.pin" id="btn-pin" title="置顶">
                 <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                      viewBox="0 0 24 24">
                     <path d="M12 17v5"/>
@@ -52,7 +52,7 @@
                 </svg>
             </button>
             <!-- 更多菜单 -->
-            <button class="sticky-icon-btn" id="btn-more" title="更多">
+            <button class="sticky-icon-btn" data-i18n-title="sticky.more" id="btn-more" title="更多">
                 <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                      viewBox="0 0 24 24">
                     <circle cx="12" cy="12" r="1"/>
@@ -60,14 +60,14 @@
                     <circle cx="12" cy="19" r="1"/>
                 </svg>
             </button>
-            <!-- 更多菜单（展开式） -->
+            <!-- 更多菜单（展开式）。收纳一项要求 Chord 总开关与快捷面板条目都开着，由 JS 现查后显示 -->
             <div class="sticky-more-menu" hidden id="more-menu">
                 <button class="more-menu-item" id="more-open-editor">在编辑器中打开</button>
-                <button class="more-menu-item" id="more-open-manager">便签管理</button>
-                <button class="more-menu-item" id="more-hide">隐藏</button>
+                <button class="more-menu-item" data-i18n="menu.stickyManager" id="more-open-manager">便签管理</button>
+                <button class="more-menu-item" hidden id="more-stash">收纳进快捷面板</button>
             </div>
-            <!-- 关闭 -->
-            <button class="sticky-icon-btn sticky-icon-btn-close" id="btn-close" title="关闭">
+            <!-- 关闭：保存最后一版正文并收起 -->
+            <button class="sticky-icon-btn sticky-icon-btn-close" data-i18n-title="sticky.close" id="btn-close" title="收起便签">
                 <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                      viewBox="0 0 24 24">
                     <line x1="18" x2="6" y1="6" y2="18"/>
@@ -131,7 +131,7 @@
     <!-- 编辑区（Tiptap IR 即时渲染编辑，输入 markdown 语法实时渲染，存储为 markdown） -->
     <div class="sticky-editor" contenteditable="false" id="sticky-editor"></div>
     <div class="sticky-editor-fallback" hidden id="sticky-fallback">
-        <textarea class="sticky-textarea" id="sticky-textarea" placeholder="输入内容..." spellcheck="false"></textarea>
+        <textarea class="sticky-textarea" data-i18n-ph="sticky.placeholder" id="sticky-textarea" placeholder="输入内容..." spellcheck="false"></textarea>
     </div>
 
     <!-- 0.23.1：编辑租约横幅（该便签正在独立编辑器中编辑，本窗口只读） -->

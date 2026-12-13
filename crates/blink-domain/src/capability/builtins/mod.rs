@@ -20,8 +20,9 @@
 //! - [`reveal_in_explorer`] — 资源管理器定位 → `Done`（0.14.2 从 Action 提升为 Capability）
 //! - [`create_sticky`] — 创建便签并显示窗口 → `Done`（0.19.3，sensitive=true）
 //! - [`set_sticky_geometry`] — 更新便签位置/尺寸 → `Done`（0.19.3）
-//! - [`list_sticky`] — 列出活跃便签 → `Items`（0.19.3，sensitive=true）
-//! - [`read_sticky`] / [`update_sticky`] / [`trash_sticky`] / [`set_sticky_visibility`] — 便签生命周期闭环
+//! - [`list_sticky`] — 列出全部便签（含已收起）→ `Items`（0.19.3，sensitive=true）
+//! - [`read_sticky`] / [`update_sticky`] / [`set_sticky_visibility`] — 便签读写与显隐；
+//!   回收站的 `trash_sticky` 已随删除回收功能退役（0.31.9）
 //! - [`pin_image`] — 将 PNG 图片钉到桌面 → `Done`（0.19.3）
 //! - [`analyze_image_palette`] — 分析图片配色方案 → `Text{JSON}`（0.20.7）
 
@@ -72,7 +73,6 @@ pub mod sticky_common;
 pub mod sticky_manager;
 pub mod system_ops;
 pub mod transcribe_audio;
-pub mod trash_sticky;
 pub mod update_setting;
 pub mod update_sticky;
 pub mod write_clipboard;
@@ -86,12 +86,18 @@ mod tests {
         for id in [
             "read_sticky",
             "update_sticky",
-            "trash_sticky",
             "set_sticky_visibility",
             "read_text_file",
         ] {
             assert!(registry.get(id).is_some(), "{id} 应通过 inventory 注册");
         }
+    }
+
+    /// 0.31.9：删除与回收功能退役，旧能力 ID 不再注册——调用方按能力缺失处理。
+    #[test]
+    fn trash_sticky_is_no_long_registered() {
+        let registry = crate::capability::CapabilityRegistry::new();
+        assert!(registry.get("trash_sticky").is_none());
     }
 
     #[test]

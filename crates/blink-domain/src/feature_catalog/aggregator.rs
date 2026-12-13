@@ -549,15 +549,14 @@ const CAPABILITY_TITLES: &[(&str, &str, &str)] = &[
     ("set_sticky_geometry", "设置便签位置", "Set Sticky Geometry"),
     (
         "set_sticky_visibility",
-        "设置便签可见性",
-        "Set Sticky Visibility",
+        "收起或放出便签",
+        "Collapse or Show Sticky Note",
     ),
     (
         "stage_quick_panel_image",
         "暂存到快捷面板",
         "Stage to Quick Panel",
     ),
-    ("trash_sticky", "回收便签", "Trash Sticky Note"),
     ("transcribe_audio", "音频转文字", "Transcribe Audio"),
     ("update_setting", "更新设置", "Update Setting"),
     ("update_sticky", "更新便签", "Update Sticky Note"),

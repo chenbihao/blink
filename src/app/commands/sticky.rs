@@ -1,15 +1,18 @@
-//! 便签 IPC 命令层（0.16.7）。
+//! 便签 IPC 命令层（0.16.7；0.31.9 便签统一管理）。
 //!
-//! 架构定位：app 层编排，组合 StickyService（domain）和窗口管理（infra）。
-//! 命令保持轻量——只做参数映射和事件 emit，业务逻辑在 domain。
+//! 架构定位：app 层编排，组合 StickyService（domain）、便签宿主（sticky_host）和
+//! 窗口管理（infra）。命令保持轻量——只做参数映射和事件 emit，业务逻辑在 domain
+//! 与 sticky_host。
 //!
 //! **日志隐私**（§5.8）：事件/command 只传 sticky id 与必要字段，不在日志记录正文。
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
+use crate::app::command_error::CommandError;
+use crate::app::sticky_host;
 use crate::domain::event::CapabilityEnv;
 use crate::domain::event_names::EventNames;
-use crate::domain::sticky::{StickyColor, StickyError, StickyFormat, StickyService};
+use crate::domain::sticky::{StickyCloseOutcome, StickyColor, StickyFormat, StickyService};
 
 /// 创建便签。
 ///
@@ -45,26 +48,19 @@ pub async fn get_sticky_note(
     svc.get_note(&id).await
 }
 
-/// 列出全部便签。
-#[tauri::command]
-pub async fn list_sticky_notes(app: AppHandle) -> Vec<crate::domain::sticky::StickyNote> {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    svc.list_notes().await
-}
-
 /// 更新便签内容（前端防抖后调用）。
 ///
 /// 返回新的 `updated_at`（Unix 秒），前端据此跟踪 revision，
 /// 关闭时传给 `close_sticky_note` 做乐观并发校验（spec-backend §7.5）。
 ///
-/// emit `STICKY_CONTENT_CHANGED` 让管理界面和其他便签窗口感知内容变更。
+/// emit `STICKY_CONTENT_CHANGED` 让编辑器和其他便签窗口感知内容变更。
 #[tauri::command]
 pub async fn update_sticky_content(
     app: AppHandle,
     id: String,
     content: String,
     expected_updated_at: Option<i64>,
-) -> Result<i64, crate::app::command_error::CommandError> {
+) -> Result<i64, CommandError> {
     let env = app
         .state::<std::sync::Arc<crate::app::domain_env::TauriDomainEnv>>()
         .inner()
@@ -77,7 +73,7 @@ pub async fn update_sticky_content(
             crate::domain::sticky::StickyChangeSource::UserWindow,
         )
         .await
-        .map_err(crate::app::command_error::CommandError::from)?;
+        .map_err(CommandError::from)?;
     Ok(updated_at)
 }
 
@@ -88,7 +84,7 @@ pub async fn update_sticky_appearance(
     id: String,
     color: String,
     format: Option<String>,
-) -> Result<i64, crate::app::command_error::CommandError> {
+) -> Result<i64, CommandError> {
     let svc = app.state::<std::sync::Arc<StickyService>>();
     let c = StickyColor::from_str(&color);
     let color_str = c.as_str().to_string();
@@ -96,7 +92,7 @@ pub async fn update_sticky_appearance(
     let updated_at = svc
         .update_appearance(&id, c, f)
         .await
-        .map_err(|e: StickyError| crate::app::command_error::CommandError::from(e))?;
+        .map_err(CommandError::from)?;
 
     let _ = app.emit(
         EventNames::STICKY_APPEARANCE_CHANGED,
@@ -115,27 +111,11 @@ pub async fn update_sticky_geometry(
     y: i32,
     width: i32,
     height: i32,
-) -> Result<i64, crate::app::command_error::CommandError> {
+) -> Result<i64, CommandError> {
     let svc = app.state::<std::sync::Arc<StickyService>>();
     svc.update_geometry(&id, x, y, width, height)
         .await
-        .map_err(crate::app::command_error::CommandError::from)
-}
-
-/// 设置便签可见性。
-///
-/// P0-1：返回新的 `updated_at`，前端 mutation queue 据此跟踪 revision。
-#[tauri::command]
-pub async fn set_sticky_visible(app: AppHandle, id: String, visible: bool) -> Result<i64, String> {
-    let env = app
-        .state::<std::sync::Arc<crate::app::domain_env::TauriDomainEnv>>()
-        .inner()
-        .clone();
-    let updated_at = env
-        .set_sticky_visibility_and_notify(&id, visible)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(updated_at)
+        .map_err(CommandError::from)
 }
 
 /// 设置便签置顶。
@@ -146,47 +126,25 @@ pub async fn set_sticky_always_on_top(
     app: AppHandle,
     id: String,
     always_on_top: bool,
-) -> Result<i64, String> {
+) -> Result<i64, CommandError> {
     let svc = app.state::<std::sync::Arc<StickyService>>();
     let updated_at = svc
         .set_always_on_top(&id, always_on_top)
         .await
-        .map_err(|e: StickyError| e.to_string())?;
+        .map_err(CommandError::from)?;
     // 同步窗口任务栏可见性：置顶→跳过任务栏，非置顶→显示任务栏
     crate::infra::platform::window::update_sticky_taskbar(&app, &id, always_on_top);
     Ok(updated_at)
 }
 
-/// 删除便签（永久）。
-#[tauri::command]
-pub async fn delete_sticky_note(app: AppHandle, id: String) -> Result<(), String> {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    svc.delete_note(&id)
-        .await
-        .map_err(|e: StickyError| e.to_string())?;
-
-    let _ = app.emit(
-        EventNames::STICKY_DELETED,
-        serde_json::json!({ "stickyId": id }),
-    );
-
-    Ok(())
-}
-
-/// 获取便签统计。
-#[tauri::command]
-pub async fn get_sticky_stats(app: AppHandle) -> serde_json::Value {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    svc.get_stats().await
-}
-
 /// 显示便签窗口（0.16.8）。
 ///
-/// 前端创建便签后调用此命令打开桌面窗口。
-/// 后端根据 sticky_id 从 DB 读取位置/尺寸/置顶状态，恢复窗口。
-/// 0.17.7：显示时同时确保 trashed=false（从回收站恢复）。
-/// 0.18.4：`at_cursor=true` 时，新便签（x=0,y=0）定位到鼠标处（标题栏中心对准光标），
-///         适用于主窗口唤起场景；便签管理器创建的便签不传此参数，默认居中。
+/// 前端创建便签后调用此命令打开桌面窗口。后端根据 sticky_id 从 DB 读取位置、尺寸、
+/// 置顶状态，恢复窗口。0.18.4：`at_cursor=true` 时，新便签（x=0,y=0）定位到鼠标处
+/// （标题栏中心对准光标），适用于主窗口唤起场景；面板里新建的不传，默认居中。
+///
+/// 放出一条已收起的便签请走便签栏或 `set_sticky_visibility` 能力：它们会按库里的几何
+/// 放回并聚焦原窗口。
 #[tauri::command]
 pub async fn show_sticky_window_cmd(
     app: AppHandle,
@@ -199,20 +157,9 @@ pub async fn show_sticky_window_cmd(
         .await
         .ok_or_else(|| format!("便签不存在: {sticky_id}"))?;
 
-    // 0.17.7：显示窗口时确保不在回收站中（trashed=false）
-    // 同时设置 visible=true
-    if note.trashed {
-        svc.restore_note(&sticky_id)
-            .await
-            .map_err(|e: StickyError| e.to_string())?;
-        let _ = app.emit(
-            EventNames::STICKY_RESTORED,
-            serde_json::json!({ "stickyId": sticky_id }),
-        );
-    }
     svc.set_visible(&sticky_id, true)
         .await
-        .map_err(|e: StickyError| e.to_string())?;
+        .map_err(|e: crate::domain::sticky::StickyError| e.to_string())?;
     let _ = app.emit(
         EventNames::STICKY_VISIBILITY_CHANGED,
         serde_json::json!({ "stickyId": sticky_id, "visible": true }),
@@ -241,108 +188,52 @@ pub async fn show_sticky_window_cmd(
     Ok(())
 }
 
-/// 销毁便签窗口（删除数据后调用）。
+/// 打开便签管理（0.31.9）：快捷面板的便签栏。
+///
+/// 托盘、主窗与桌面便签的「便签管理」是同一个入口，经 Registry 调 `sticky_manager`
+/// 能力；桌面便签带上自己的 id，面板定位到那条便签。只有主窗口和桌面便签可以调用。
 #[tauri::command]
-pub async fn destroy_sticky_window_cmd(app: AppHandle, sticky_id: String) -> Result<(), String> {
-    crate::infra::platform::window::destroy_sticky_window(&app, &sticky_id);
-    Ok(())
+pub async fn open_sticky_manager(
+    window: WebviewWindow,
+    sticky_id: Option<String>,
+) -> Result<(), CommandError> {
+    let label = window.label();
+    if label != "main" && !label.starts_with("sticky-") {
+        return Err(CommandError::new(
+            "permission_denied",
+            "只有主窗口和桌面便签可以打开便签管理",
+            false,
+        ));
+    }
+    let args = match sticky_id.filter(|id| !id.trim().is_empty()) {
+        Some(id) => serde_json::json!({ "id": id }),
+        None => serde_json::json!({}),
+    };
+    crate::app::quick_panel::invoke_capability(window.app_handle(), "sticky_manager", args)
+        .await
+        .map_err(CommandError::from)
 }
 
-/// 显示便签管理窗口（0.16.10）。
+/// 关闭桌面便签（0.20.0 原子关闭；0.31.9 改为保存并收起）。
 ///
-/// 独立窗口，列出所有便签，支持隐藏/编辑/改色/删除。
-#[tauri::command]
-pub async fn show_sticky_manager_cmd(app: AppHandle) -> Result<(), String> {
-    crate::infra::platform::window::show_sticky_manager_window(&app)
-}
-
-// ── 0.20.0 原子关闭 ──────────────────────────────────
-
-/// 原子关闭便签（0.20.0）。
+/// `×`、`Esc` 与窗口关闭共用：一次调用完成 revision 校验、保存最后一版正文和收起。
+/// 本次新建的空白草稿直接丢弃。编辑器持有编辑租约时窗口只读，宿主不保存正文、
+/// 只收起——传来的正文与 revision 那时都不用。
 ///
-/// 在同一后端工作流内完成 revision 校验、最终内容保存和 delete/trash 决策。
-/// 空内容 → 物理删除；非空 → 保存最终内容并移入回收站。
-/// 成功后隐藏窗口并广播对应事件。
-/// 失败时窗口不关闭，内容保留在编辑器中。
-///
-/// 返回 `{ kind: "deleted_empty" | "trashed" }` 供前端决定后续 UI 反馈。
-/// 错误走结构化 `CommandError`（conflict/not_found/invalid_state），
-/// 前端可按 code 分类展示而非匹配中文字符串（spec-backend §4.2）。
+/// 返回 `{ kind: "collapsed", updatedAt }` 或 `{ kind: "discarded" }`。
+/// 失败走结构化 `CommandError`（conflict / not_found / window_error …），窗口内容保留。
 #[tauri::command]
 pub async fn close_sticky_note(
     app: AppHandle,
     id: String,
     final_content: String,
     expected_updated_at: Option<i64>,
-) -> Result<crate::domain::sticky::StickyCloseOutcome, crate::app::command_error::CommandError> {
-    let env = app
-        .state::<std::sync::Arc<crate::app::domain_env::TauriDomainEnv>>()
-        .inner()
-        .clone();
-    env.close_sticky_and_notify(&id, &final_content, expected_updated_at)
+) -> Result<StickyCloseOutcome, CommandError> {
+    let expected_updated_at = expected_updated_at
+        .ok_or_else(|| CommandError::new("invalid_args", "便签还没加载完，请稍后再试", true))?;
+    sticky_host::close_sticky(&app, &id, final_content, expected_updated_at)
         .await
-        .map_err(crate::app::command_error::CommandError::from)
-}
-
-// ── 0.17.7 回收站 IPC ──────────────────────────────────
-
-/// 将便签移入回收站（软删除）。
-///
-/// 关闭按钮语义：`trashed=true` + `deleted_at=now`，窗口 hide。
-/// emit `STICKY_TRASHED` 让管理界面刷新。
-#[tauri::command]
-pub async fn trash_sticky_note(app: AppHandle, id: String) -> Result<(), String> {
-    let env = app
-        .state::<std::sync::Arc<crate::app::domain_env::TauriDomainEnv>>()
-        .inner()
-        .clone();
-    env.trash_sticky_and_notify(&id)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// 从回收站恢复便签。
-///
-/// `trashed=false` + `deleted_at=null`，恢复到桌面。
-/// emit `STICKY_RESTORED` 让管理界面刷新。
-#[tauri::command]
-pub async fn restore_sticky_note(app: AppHandle, id: String) -> Result<(), String> {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    svc.restore_note(&id)
-        .await
-        .map_err(|e: StickyError| e.to_string())?;
-
-    let _ = app.emit(
-        EventNames::STICKY_RESTORED,
-        serde_json::json!({ "stickyId": id }),
-    );
-
-    Ok(())
-}
-
-/// 列出回收站中的便签。
-#[tauri::command]
-pub async fn list_trashed_sticky_notes(app: AppHandle) -> Vec<crate::domain::sticky::StickyNote> {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    svc.list_trashed_notes().await
-}
-
-/// 清空回收站（物理删除所有 trashed=true 的便签）。
-#[tauri::command]
-pub async fn clear_trashed_sticky_notes(app: AppHandle) -> Result<u64, String> {
-    let svc = app.state::<std::sync::Arc<StickyService>>();
-    let count = svc
-        .clear_trashed()
-        .await
-        .map_err(|e: StickyError| e.to_string())?;
-
-    let _ = app.emit(
-        EventNames::STICKY_DELETED,
-        serde_json::json!({ "cleared": true }),
-    );
-
-    Ok(count)
+        .map_err(CommandError::from)
 }
 
 /// 0.18.3 N+1：前端 preheat init 完成后调用，通知后端 spare 已就绪。

@@ -10,7 +10,7 @@ use thiserror::Error;
 
 const SCHEMA_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Tab {
     #[default]
@@ -42,7 +42,16 @@ pub(super) struct Sidebar {
     next_image_id: u64,
     pub tab: Tab,
     pub images: Vec<StagedImage>,
-    pub notes: Vec<String>,
+    /// 固定到侧栏的便签 id。0.31.9 起便签栏按 SQLite 列出全部便签，这个列表不再
+    /// 使用；只为降级到旧版后侧栏文件仍读得出来而写回一个空数组（读取时忽略）。
+    #[serde(default, serialize_with = "empty_notes")]
+    notes: Vec<String>,
+}
+
+/// 写出一个空的便签固定列表：字段留给旧版，内容不再有意义。
+fn empty_notes<S: serde::Serializer>(_: &Vec<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    serializer.serialize_seq(Some(0))?.end()
 }
 
 impl Default for Sidebar {
@@ -160,24 +169,6 @@ impl SidebarStore {
             let changed = sidebar.tab != tab;
             sidebar.tab = tab;
             Ok(((), changed))
-        })
-    }
-
-    pub(super) fn fix_note(&self, id: String) -> Result<bool, SidebarError> {
-        self.mutate(None, |sidebar| {
-            let existing = sidebar.notes.contains(&id);
-            if !existing {
-                sidebar.notes.push(id);
-            }
-            Ok((existing, !existing))
-        })
-    }
-
-    pub(super) fn unfix_note(&self, id: &str, revision: u64) -> Result<(), SidebarError> {
-        self.mutate(Some(revision), |sidebar| {
-            let before = sidebar.notes.len();
-            sidebar.notes.retain(|note| note != id);
-            Ok(((), before != sidebar.notes.len()))
         })
     }
 
@@ -378,7 +369,6 @@ fn read(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
 fn validated(value: serde_json::Value) -> Option<Sidebar> {
     let sidebar: Sidebar = serde_json::from_value(value).ok()?;
     let mut ids = HashSet::new();
-    let mut notes = HashSet::new();
     (sidebar.schema_version == SCHEMA_VERSION
         && sidebar.next_image_id > 0
         && sidebar.images.iter().all(|image| {
@@ -391,11 +381,7 @@ fn validated(value: serde_json::Value) -> Option<Sidebar> {
                 && image.height > 0
                 && image.placement.width_dip.is_finite()
                 && image.placement.width_dip > 0.0
-        })
-        && sidebar
-            .notes
-            .iter()
-            .all(|id| !id.is_empty() && notes.insert(id)))
+        }))
     .then_some(sidebar)
 }
 
@@ -480,10 +466,9 @@ mod tests {
         std::fs::write(primary, b"broken").unwrap();
         let reopened = SidebarStore::new(dir.path().into());
         assert!(reopened.snapshot().1);
-        assert!(reopened.fix_note("sticky_1".into()).is_err());
+        assert!(reopened.set_tab(Tab::Notes).is_err());
         reopened.recover().unwrap();
-        assert!(!reopened.fix_note("sticky_1".into()).unwrap());
-        assert!(reopened.fix_note("sticky_1".into()).unwrap());
+        reopened.set_tab(Tab::Notes).unwrap();
         assert_eq!(
             reopened
                 .image_bytes(first.id, first.version, false)
@@ -566,19 +551,45 @@ mod tests {
     }
 
     #[test]
-    fn note_ids_are_unique_and_stale_removal_preserves_the_saved_order() {
+    fn a_sidebar_from_before_notes_were_retired_keeps_its_images_and_tab() {
         let dir = tempfile::tempdir().unwrap();
+        // 0.31.8 写出的侧栏：固定了几条便签（其中一条已不存在），停在便签页。
+        let legacy = serde_json::json!({
+            "schema_version": 1, "revision": 4, "next_image_id": 2, "tab": "notes",
+            "images": [{"id": 1, "version": 3, "saved_at": 1764573600000i64, "width": 260, "height": 600,
+                        "placement": {"x": -100, "y": 50, "width_dip": 260.0}}],
+            "notes": ["sticky_a", "sticky_gone"],
+        });
+        std::fs::write(
+            dir.path().join("sidebar.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("images")).unwrap();
+        std::fs::write(dir.path().join("images").join("1-3.png"), b"original").unwrap();
         let store = SidebarStore::new(dir.path().into());
-        assert!(!store.fix_note("sticky_a".into()).unwrap());
-        assert!(store.fix_note("sticky_a".into()).unwrap());
-        assert!(!store.fix_note("sticky_b".into()).unwrap());
-        assert!(matches!(
-            store.unfix_note("sticky_a", 1),
-            Err(SidebarError::Conflict)
-        ));
-        let snapshot = SidebarStore::new(dir.path().into()).snapshot().0.unwrap();
-        assert_eq!(snapshot.notes, ["sticky_a", "sticky_b"]);
-        store.unfix_note("sticky_a", snapshot.revision).unwrap();
-        assert_eq!(store.snapshot().0.unwrap().notes, ["sticky_b"]);
+        let sidebar = store.snapshot().0.unwrap();
+        assert_eq!(sidebar.tab, Tab::Notes);
+        assert_eq!(sidebar.images.len(), 1);
+        assert_eq!(
+            store.image_bytes(1, 3, false).unwrap().1,
+            b"original",
+            "面板图片继续读取原数据"
+        );
+
+        // 一次写入之后：图片与布局不变；固定的便签 id 不再保存，字段留空给旧版。
+        store.set_tab(Tab::Images).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("sidebar.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["notes"], serde_json::json!([]));
+        assert_eq!(written["tab"], "images");
+        assert_eq!(written["images"].as_array().unwrap().len(), 1);
+        assert_eq!(written["revision"], 5);
+        assert_eq!(
+            store.image_bytes(1, 3, false).unwrap().1,
+            b"original",
+            "写回没有动图片文件"
+        );
     }
 }

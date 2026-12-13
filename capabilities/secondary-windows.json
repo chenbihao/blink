@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "secondary-windows",
-  "description": "次级窗口（voice-overlay / chord-screenshot / chord-pin / pin-* / context-menu-popup / chat / content-editor / sticky-* / sticky-manager / welcome / theme-debug）的 capability。core:default 接收事件和 invoke；dialog:allow-save 截图保存；chat / content-editor / sticky / sticky-manager / welcome 窗口额外授予窗口操作权限（无边框自绘标题栏需要 minimize/maximize/hide/close/dragging/set-size；sticky-* 还需要 set-title 以在任务栏显示内容首行而非固定“便签”）。pin-* 包含动态创建的 pin-{N} 和 pin-spare-{N} 窗口，需要 start-dragging 和 set-size 权限。theme-debug 为 0.25.11 主题调试台（设置页调试 Tab 按需打开，仅读配置）。 gif-editor（录制编辑器，导出需要 dialog:allow-save，标题经 set-title 双语化）。0.28.23 起录制控制条 / 范围框 / 拖动柄三窗废弃——统一浮栏由 chord-screenshot overlay 承担。",
+  "description": "次级窗口（voice-overlay / chord-screenshot / chord-pin / pin-* / context-menu-popup / chat / content-editor / sticky-* / welcome / theme-debug）的 capability。core:default 接收事件和 invoke；dialog:allow-save 截图保存；chat / content-editor / sticky / welcome 窗口额外授予窗口操作权限（无边框自绘标题栏需要 minimize/maximize/hide/close/dragging/set-size；sticky-* 还需要 set-title 以在任务栏显示内容首行而非固定“便签”）。pin-* 包含动态创建的 pin-{N} 和 pin-spare-{N} 窗口，需要 start-dragging 和 set-size 权限。theme-debug 为 0.25.11 主题调试台（设置页调试 Tab 按需打开，仅读配置）。 gif-editor（录制编辑器，导出需要 dialog:allow-save，标题经 set-title 双语化）。0.28.23 起录制控制条 / 范围框 / 拖动柄三窗废弃——统一浮栏由 chord-screenshot overlay 承担。0.31.9 起便签管理的独立窗口（sticky-manager）退役，管理入口是快捷面板的便签栏。",
   "windows": [
     "gif-editor",
     "voice-overlay",
@@ -13,7 +13,6 @@
     "chat",
     "content-editor",
     "sticky-*",
-    "sticky-manager",
     "welcome",
     "theme-debug"
   ],

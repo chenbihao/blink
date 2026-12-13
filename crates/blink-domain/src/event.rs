@@ -19,8 +19,7 @@ use crate::plugin::PluginEngine;
 use crate::resource::DefaultResourceStore;
 use crate::search::SearchService;
 use crate::sticky::{
-    StickyChangeSource, StickyCloseOutcome, StickyColor, StickyNote, StickyService,
-    StickyWorkflowError,
+    StickyChangeSource, StickyColor, StickyNote, StickyService, StickyWorkflowError,
 };
 use blink_domain_stt::transcribe::AudioTranscriptionPort;
 use blink_infra::data::pools::DbPools;
@@ -129,28 +128,14 @@ pub trait CapabilityEnv: Send + Sync {
 
     /// 设置便签桌面可见性、同步窗口并广播可见性事件。
     ///
-    /// P0-1：返回新的 `updated_at`，前端 mutation queue 据此跟踪 revision。
+    /// 收起时先让桌面窗口保存最后一版正文，再按它回报的 revision 提交；窗口不
+    /// 可见时直接改持久化状态。P0-1：返回新的 `updated_at`，前端 mutation queue
+    /// 据此跟踪 revision。
     async fn set_sticky_visibility_and_notify(
         &self,
         sticky_id: &str,
         visible: bool,
     ) -> Result<i64, StickyWorkflowError>;
-
-    /// 将便签移入废纸篓、隐藏对应窗口并广播回收事件。
-    async fn trash_sticky_and_notify(&self, sticky_id: &str) -> Result<(), StickyWorkflowError>;
-
-    /// 原子关闭便签（0.20.0）。
-    ///
-    /// 在同一后端工作流内完成 revision 校验、最终保存和 delete/trash 决策。
-    /// 空内容 → 物理删除；非空 → 保存最终内容并移入回收站。
-    /// 成功后隐藏窗口并广播对应事件（STICKY_DELETED 或 STICKY_TRASHED）。
-    /// 失败时窗口不关闭，内容保留。
-    async fn close_sticky_and_notify(
-        &self,
-        sticky_id: &str,
-        final_content: &str,
-        expected_updated_at: Option<i64>,
-    ) -> Result<StickyCloseOutcome, StickyWorkflowError>;
 
     // ── 统一资源 ref 层（0.23.12：唯一资源入口）──
 

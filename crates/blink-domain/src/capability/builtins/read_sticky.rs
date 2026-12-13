@@ -1,4 +1,4 @@
-//! `read_sticky` Capability（0.19.5）——按 id 读取一条活跃便签。
+//! `read_sticky` Capability（0.19.5）——按 id 读取一条便签（含已收起的）。
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ impl Capability for ReadSticky {
     fn schema(&self) -> CapabilitySchema {
         CapabilitySchema {
             name: self.id().into(),
-            description: "按 id 读取一条活跃便签的正文、外观、几何和当前 updated_at 版本；已回收便签会明确报错。".into(),
+            description: "按 id 读取一条便签的正文、外观、几何和当前 updated_at 版本；visible 为 false 表示已收起（收在快捷面板的便签栏里）。已不存在的便签会明确报错。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -63,7 +63,7 @@ impl Capability for ReadSticky {
                 detail: "StickyService 不可用".into(),
             })?;
         let note = service
-            .get_active_note(id)
+            .get_existing_note(id)
             .await
             .map_err(map_sticky_error)?;
 

@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import test from "node:test";
+import {runInNewContext} from "node:vm";
+
+// The two places a desktop note offers "Stash in Quick Panel" — its More menu and
+// its context menu — read one answer and run one entry. Whether stashing is on is
+// the host's to say (Chord's switch and the panel's entry), so every opening asks
+// again, and a choice is never asked twice. The host is a stand-in.
+const source = readFileSync(new URL("./main.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+function section(start, end) {
+    const startAt = source.indexOf(start);
+    const endAt = source.indexOf(end, startAt);
+    assert.ok(startAt >= 0 && endAt > startAt);
+    return source.slice(startAt, endAt);
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+
+function setup() {
+    const host = {stashable: false, statusError: null, statusGate: null};
+    const asks = [];
+    const stashed = [];
+    const element = () => ({
+        hidden: false, disabled: false, children: [], listeners: {}, style: {}, textContent: "", isConnected: true,
+        append(...nodes) { this.children.push(...nodes); },
+        appendChild(node) { this.children.push(node); },
+        addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener); },
+        getBoundingClientRect() { return {width: 140, height: 20 * this.children.filter(child => !child.hidden).length}; },
+    });
+    const rootEl = element();
+    rootEl.getBoundingClientRect = () => ({width: 200, height: 150});
+    const moreStash = element();
+    const moreBtn = element();
+    const moreMenu = element();
+    const context = {
+        stickyId: "note", stickyNote: {color: "yellow"}, panelHideBusy: false, contextMenuEl: null,
+        moreStash, moreBtn, moreMenu, colorPalette: element(), rootEl,
+        moreOpenEditor: element(), moreOpenManager: element(),
+        document: {createElement: element},
+        async quickPanelDesktopNote(id, action) {
+            asks.push(action);
+            if (host.statusGate) await host.statusGate.promise;
+            if (host.statusError) throw host.statusError;
+            return {stashable: host.stashable};
+        },
+        stashInQuickPanel: (...args) => stashed.push(args),
+        openInEditor() {}, openManager() {}, createSwatchRow: element, makeSeparator: element,
+        hideContextMenu() { context.contextMenuEl = null; },
+        t: key => key, panelText: key => key,
+    };
+    const api = runInNewContext([
+        section("function bindMoreMenu() {", "/** 语言切换后刷新由 JS 写入的文案"),
+        section("let stashAllowed = false;", "// ── 窗口控制 ──"),
+        section("/** 右键菜单打开时的位置", "function hideContextMenu() {"),
+        "bindMoreMenu(); ({refreshStashAvailability, syncStashEntries, stashFromMenu, showContextMenu});",
+    ].join("\n"), context);
+    return {api, context, host, asks, stashed, moreStash, moreBtn, moreMenu};
+}
+
+/** The entry at the foot of the context menu on show. */
+const stashOf = context => context.contextMenuEl.children.at(-1);
+/** Choose what a button does, as a click on it does. */
+const choose = control => Promise.all((control.listeners.click ?? []).map(run => run({stopPropagation() {}})));
+
+test("the entry is in both menus only while the host says stashing is on, and every opening asks again", async () => {
+    const {api, context, host, moreStash, moreBtn, moreMenu, asks} = setup();
+    api.syncStashEntries();
+    assert.equal(moreStash.hidden, true, "nothing has been asked yet: the entry waits for an answer");
+
+    // Chord's switch and the panel's entry: only both on is on. The window hears the host's yes or no.
+    for (const [chordOn, entryOn] of [[true, true], [true, false], [false, true], [false, false]]) {
+        host.stashable = chordOn && entryOn;
+        await api.refreshStashAvailability().then(api.syncStashEntries);
+        assert.equal(moreStash.hidden, !(chordOn && entryOn), `Chord ${chordOn ? "on" : "off"}, entry ${entryOn ? "on" : "off"}`);
+    }
+
+    // The More menu, opened after the switch went off: it asks, and takes the entry away.
+    host.stashable = true;
+    await api.refreshStashAvailability().then(api.syncStashEntries);
+    assert.equal(moreStash.hidden, false);
+    host.stashable = false;
+    moreMenu.hidden = true;
+    asks.length = 0;
+    await choose(moreBtn);
+    assert.equal(moreMenu.hidden, false);
+    assert.deepEqual(asks.map(ask => ask.kind), ["status"]);
+    await settle();
+    assert.equal(moreStash.hidden, true, "opened with the switch off, the entry is not there");
+
+    // The context menu is drawn with the last answer and corrected when the new one arrives.
+    host.stashable = true;
+    await api.refreshStashAvailability().then(api.syncStashEntries);
+    api.showContextMenu(10, 10);
+    assert.deepEqual([stashOf(context).hidden, stashOf(context).textContent], [false, "stashNote"],
+        "the same words as the More menu's entry");
+    api.showContextMenu(10, 10);
+    const menu = context.contextMenuEl;
+    host.stashable = false;
+    api.showContextMenu(10, 10);
+    const reopened = context.contextMenuEl;
+    assert.equal(stashOf(context).hidden, false, "it is drawn at once, on the last answer");
+    await settle();
+    assert.deepEqual([stashOf(context), stashOf(context).hidden], [reopened.children.at(-1), true],
+        "and the new answer takes the entry away from the menu that is open, not the one before it");
+    assert.ok(menu.children.at(-1).hidden === false, "a menu that was replaced is left as it was drawn");
+
+    // A host that cannot answer is not a yes.
+    host.stashable = true;
+    host.statusError = "boom";
+    api.showContextMenu(10, 10);
+    await settle();
+    assert.equal(stashOf(context).hidden, true);
+});
+
+test("choosing the entry runs it once and leaves whether it may to the host; while a hide is on its way the entry cannot be chosen", async () => {
+    const {api, context, host, moreStash, moreBtn, moreMenu, asks, stashed} = setup();
+    host.stashable = true;
+    await api.refreshStashAvailability().then(api.syncStashEntries);
+    api.showContextMenu(10, 10);
+    const stash = stashOf(context);
+    // The switch went off while this menu was open: whether it may is the host's to say when it runs the choice.
+    host.stashable = false;
+    asks.length = 0;
+    await choose(stash);
+    assert.deepEqual(asks, [], "the choice is not asked for again first");
+    assert.deepEqual(stashed, [["note"]]);
+    assert.equal(context.contextMenuEl, null, "and the menu is gone");
+
+    // The More menu's entry is the same one.
+    moreMenu.hidden = true;
+    await choose(moreBtn);
+    await settle();
+    assert.equal(moreStash.hidden, true, "the switch is off: nothing to choose");
+    host.stashable = true;
+    await api.refreshStashAvailability().then(api.syncStashEntries);
+    await choose(moreStash);
+    assert.deepEqual(stashed, [["note"], ["note"]]);
+
+    context.panelHideBusy = true;
+    api.syncStashEntries();
+    assert.equal(moreStash.disabled, true, "a hide is already on its way for this note");
+});
+
+test("the context menu is kept inside the note when the entry makes it taller", async () => {
+    const {api, context, host} = setup();
+    let release;
+    host.statusGate = {promise: new Promise(resolve => { release = resolve; })};
+    api.showContextMenu(150, 140);
+    const menu = context.contextMenuEl;
+    assert.deepEqual([menu.style.left, menu.style.top], ["58px", "48px"], "a menu at the note's corner is moved back in");
+    host.stashable = true;
+    release();
+    await settle();
+    assert.deepEqual([stashOf(context).hidden, menu.style.top], [false, "28px"], "taller now, it is placed again and stays inside");
+});

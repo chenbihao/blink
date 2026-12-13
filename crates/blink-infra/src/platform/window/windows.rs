@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 // ── 0.18.3：便签 N+1 预热机制 ──────────────────────────
 //
 // 后台始终保留一个已加载 Tiptap bundle 的 WebView2 备用窗口。
-// 被借用后立即创建新的；借出的窗口独立运行，关闭时正常 trash + 回收/销毁。
+// 被借用后立即创建新的；借出的窗口就是一条桌面便签，关闭即收起并留着复用，
+// 只有它显示的便签被丢弃时才回收或销毁（见 `recycle_borrowed_spare`）。
 //
 // 三个全局状态：
 // - SPARE_SEQ：自增序号，为每个 spare 生成唯一 label（sticky-spare-{N}）
@@ -332,12 +333,6 @@ const EDITOR_W: f64 = 720.0;
 const EDITOR_H: f64 = 660.0;
 const EDITOR_MIN_W: f64 = 400.0;
 const EDITOR_MIN_H: f64 = 300.0;
-
-/// 便签管理窗口
-const MANAGER_W: f64 = 560.0;
-const MANAGER_H: f64 = 640.0;
-const MANAGER_MIN_W: f64 = 360.0;
-const MANAGER_MIN_H: f64 = 400.0;
 
 /// 设置窗口
 const SETTINGS_W: f64 = 960.0;
@@ -1994,81 +1989,11 @@ pub fn show_content_editor_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 显示便签管理窗口（0.16.10）。
-///
-/// 独立 Tauri 窗口，label 为 `sticky-manager`。启动后预热并复用；
-/// 用户唤起与预热共用 single-flight 创建入口，关闭时隐藏而不销毁。
-/// 看门狗按 PID 判定，前台切到管理窗口时主窗不会被误隐藏。
-pub fn show_sticky_manager_window(app: &AppHandle) -> Result<(), String> {
-    use tauri::{WebviewUrl, WebviewWindowBuilder, window::Color};
-
-    const LABEL: &str = "sticky-manager";
-    let (win, is_new) = get_or_create_window(app, LABEL, || {
-        // 0.16.13 fix：改回 .visible(true) + background_color 消除白屏闪烁。
-        // 0.17.7：background_color 从硬编码 #1e1e2e（dark only）改为中性灰 #333333，
-        // 在 light / dark 主题下都不会产生突兀的色差（CSS 加载后由 .manager-root 覆盖）。
-        WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("sticky-manager.html".into()))
-            .title("便签管理")
-            .inner_size(MANAGER_W, MANAGER_H)
-            .min_inner_size(MANAGER_MIN_W, MANAGER_MIN_H)
-            .decorations(false)
-            .transparent(false)
-            .always_on_top(false)
-            .skip_taskbar(false)
-            .resizable(true)
-            .focused(true)
-            .visible(true)
-            .background_color(Color(51, 51, 51, 255))
-            .center()
-            .build()
-    })
-    .map_err(|e| {
-        tracing::warn!(error = %e, "sticky-manager window: 创建失败");
-        e
-    })?;
-    if is_new {
-        // prevent_close + hide——与 chat/content-editor 一致的复用模式
-        let app_clone = app.clone();
-        win.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if IS_APP_EXITING.load(Ordering::SeqCst) {
-                    return; // 应用退出：不 prevent_close
-                }
-                api.prevent_close();
-                if let Some(w) = app_clone.get_webview_window(LABEL) {
-                    let _ = w.hide();
-                }
-                tracing::debug!("sticky-manager window: CloseRequested → prevent_close + hide");
-            }
-        });
-    } else {
-        let _ = win.eval("window.__stickyManagerReload && window.__stickyManagerReload()");
-    }
-
-    if let Ok(hwnd) = win.hwnd() {
-        let hwnd = HWND(hwnd.0 as _);
-        install_sysmenu_blocker(hwnd);
-        enable_rounded_corners(hwnd);
-    }
-
-    // 复用窗口可能被 hide 了，需要重新 show；新窗口已 visible(true) 创建
-    if !is_new {
-        win.show()
-            .map_err(|e| format!("显示便签管理窗口失败: {e}"))?;
-    }
-    let _ = win.unminimize();
-    win.set_focus()
-        .map_err(|e| format!("聚焦便签管理窗口失败: {e}"))?;
-
-    tracing::info!("sticky-manager window: 已显示");
-    Ok(())
-}
-
 /// 主题调试窗口（0.25.11）：设置页"调试"Tab 按需打开。
 ///
 /// 纯静态单页验收工具（theme-debug.html），**不预热不常驻**——仅此入口按需创建，
 /// 不参与 Alt+Space 主链路，故不适用 §1.4 的预热范围。close = prevent_close + hide
-/// 外壳复用（与 sticky-manager 一致），重复打开免建窗；IS_APP_EXITING 时正常关闭。
+/// 外壳复用（与 chat / content-editor 一致），重复打开免建窗；IS_APP_EXITING 时正常关闭。
 pub fn show_theme_debug_window(app: &AppHandle) -> Result<(), String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder, window::Color};
 
@@ -2085,7 +2010,7 @@ pub fn show_theme_debug_window(app: &AppHandle) -> Result<(), String> {
             .resizable(true)
             .focused(true)
             .visible(true)
-            // 中性灰底：CSS 加载后由页面 var(--bg) 覆盖，两主题都不突兀（同 sticky-manager 0.17.7 取舍）
+            // 中性灰底：CSS 加载后由页面 var(--bg) 覆盖，两主题都不突兀
             .background_color(Color(51, 51, 51, 255))
             .center()
             .build()
@@ -2096,7 +2021,7 @@ pub fn show_theme_debug_window(app: &AppHandle) -> Result<(), String> {
     })?;
 
     if is_new {
-        // prevent_close + hide——与 sticky-manager 一致的外壳复用模式
+        // prevent_close + hide——与 chat / content-editor 一致的外壳复用模式
         let app_clone = app.clone();
         win.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -2204,9 +2129,8 @@ pub fn update_sticky_taskbar(app: &AppHandle, sticky_id: &str, always_on_top: bo
 
 // ── 0.20.7：便签兜底关闭回调 ──────────────────────────────────────────────
 //
-// CloseRequested 兜底路径需要调用 domain 编排（trash_sticky_and_notify），但
-// infra 不得反向依赖 app/domain（spec-architecture §A1）。改为 infra 定义回调槽，
-// app 层启动 wiring 时注入实现。
+// CloseRequested 的兜底路径要按已持久化的数据收起便签，而 infra 不得反向依赖
+// app/domain（spec-architecture §A1）：infra 定义回调槽，app 层启动 wiring 时注入。
 
 // ── 0.21.14：窗口事件回调类型 ─────────────────────────────────────────────
 //
@@ -2220,27 +2144,19 @@ pub struct ChatCloseCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync
 /// welcome 窗口关闭回调：`(app) -> ()`（async spawn 中调用）。
 pub struct WelcomeCloseCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync>);
 
-/// 便签 spare 关闭回调：`(app, sticky_id) -> ()`（async 中调用）。
-type StickySpareCloseFn = std::sync::Arc<
-    dyn Fn(&AppHandle, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-        + Send
-        + Sync,
->;
-pub struct StickySpareCloseCallback(pub StickySpareCloseFn);
-
 /// 便签窗口 CloseRequested 兜底关闭回调：参数为 (app, sticky_id)。
-/// 实现自行决定异步执行方式；infra 只负责在兜底路径调用。
+/// 按已持久化的数据收起便签；实现自行决定异步执行方式，infra 只负责在兜底路径调用。
 pub type StickyCloseFallback = std::sync::Arc<dyn Fn(&AppHandle, &str) + Send + Sync>;
 
 static STICKY_CLOSE_FALLBACK: std::sync::OnceLock<StickyCloseFallback> = std::sync::OnceLock::new();
 
-/// P0-2：便签关闭请求 ID 生成器（单调递增）。
-/// 每次 Alt+F4/系统关闭生成唯一 id，前端 ack 时回传以匹配。
+/// 等前端确认关闭的上限。留足一次慢保存的时间；超时才按已持久化的数据收起。
+const STICKY_CLOSE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 便签关闭请求编号（单调递增）。每次系统关闭生成一个，前端 ack 时回传以匹配。
 static STICKY_CLOSE_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// P0-2：全局 ack channel 注册表。
-/// CloseRequested handler 注册一个 oneshot::Sender，等待前端 sticky_close_ack 命令触发。
-/// 前端 invoke sticky_close_ack 时，通过 request_id 查表发送信号，取消超时降级。
+/// 全局 ack 注册表：关闭请求登记一个 oneshot，等前端 `sticky_close_ack` 触发。
 type AckMap = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
 >;
@@ -2254,25 +2170,20 @@ fn ack_map() -> AckMap {
         .clone()
 }
 
-/// P0-2：注册一个 request_id 对应的 ack sender。
-/// 返回的 receiver 在 tokio::select! 中等待 ack 或超时降级。
+/// 为一次关闭请求登记 ack 通道，返回等待 ack 的一端。
 fn register_sticky_close_ack(request_id: u64) -> tokio::sync::oneshot::Receiver<()> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let map = ack_map();
-    map.lock().unwrap().insert(request_id, tx);
+    ack_map().lock().unwrap().insert(request_id, tx);
     rx
 }
 
-/// P0-2：前端 sticky_close_ack 命令调用此函数，触发对应 request_id 的 ack sender。
-/// 取出后从 map 中删除（oneshot 只能发送一次）。
+/// 前端 `sticky_close_ack` 命令调用：触发对应请求的 ack。取出后即从表中删除。
 pub fn signal_sticky_close_ack(request_id: u64) -> bool {
     let map = ack_map();
     let mut guard = map.lock().unwrap();
-    if let Some(tx) = guard.remove(&request_id) {
-        let _ = tx.send(());
-        true
-    } else {
-        false
+    match guard.remove(&request_id) {
+        Some(tx) => tx.send(()).is_ok(),
+        None => false,
     }
 }
 
@@ -2280,6 +2191,86 @@ pub fn signal_sticky_close_ack(request_id: u64) -> bool {
 pub fn set_sticky_close_fallback(f: StickyCloseFallback) {
     if STICKY_CLOSE_FALLBACK.set(f).is_err() {
         tracing::warn!("set_sticky_close_fallback: 回调已注册，忽略重复注册");
+    }
+}
+
+/// 桌面便签窗口收到关闭请求（Alt+F4、任务栏关闭）时的统一处理（0.31.9）。
+///
+/// 专属窗口与借出的预热窗口共用：关闭与 `×`、`Esc` 是同一条路径——拦下系统关闭，
+/// 请前端保存最后一版正文并收起，前端完成后回 ack。前端没能在期限内回应时才降级，
+/// 按已持久化的数据收起（见 [`StickyCloseFallback`]），不声称保存了未确认的内容。
+/// conflict 时前端保持窗口可见是预期行为，收到 ack 就不降级。
+fn request_sticky_close(
+    app: &AppHandle,
+    label: &str,
+    sticky_id: &str,
+    api: &tauri::CloseRequestApi,
+) {
+    if IS_APP_EXITING.load(Ordering::SeqCst) {
+        // 应用整体退出：便签保持它持久化的可见性，下次启动照常恢复。
+        tracing::debug!(
+            sticky_id,
+            "sticky window: CloseRequested during app exit → 保持可见性"
+        );
+        return;
+    }
+    api.prevent_close();
+
+    let request_id = STICKY_CLOSE_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let eval_code = format!(
+        "if (typeof window.__stickyRequestClose === 'function') window.__stickyRequestClose({request_id});"
+    );
+    let reached_frontend = app
+        .get_webview_window(label)
+        .is_some_and(|window| window.eval(&eval_code).is_ok());
+    let app = app.clone();
+    let label = label.to_string();
+    let sticky_id = sticky_id.to_string();
+    if reached_frontend {
+        tracing::debug!(
+            sticky_id = %sticky_id,
+            request_id,
+            "sticky window: CloseRequested → prevent_close + 请求前端保存并收起"
+        );
+        tauri::async_runtime::spawn(async move {
+            let ack = register_sticky_close_ack(request_id);
+            if tokio::time::timeout(STICKY_CLOSE_ACK_TIMEOUT, ack)
+                .await
+                .is_ok()
+            {
+                tracing::debug!(sticky_id = %sticky_id, "sticky close ack 收到，取消超时降级");
+                return;
+            }
+            // 没等到 ack：窗口还看得见，说明前端没能完成关闭。
+            if app
+                .get_webview_window(&label)
+                .is_some_and(|window| window.is_visible().unwrap_or(false))
+            {
+                tracing::warn!(
+                    sticky_id = %sticky_id,
+                    timeout_secs = STICKY_CLOSE_ACK_TIMEOUT.as_secs(),
+                    "便签关闭前端未回应，降级到 fallback"
+                );
+                fallback_close(&app, &sticky_id);
+            }
+        });
+    } else {
+        tracing::warn!(sticky_id = %sticky_id, "sticky window: WebView 不可用，降级到 fallback 关闭");
+        tauri::async_runtime::spawn(async move {
+            fallback_close(&app, &sticky_id);
+            // WebView 不可用时 hide 未必能执行，仍然试一下。
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.hide();
+            }
+        });
+    }
+}
+
+/// 前端没能完成关闭时，按已持久化的数据收起便签。
+fn fallback_close(app: &AppHandle, sticky_id: &str) {
+    match STICKY_CLOSE_FALLBACK.get() {
+        Some(fallback) => fallback(app, sticky_id),
+        None => tracing::warn!(sticky_id, "便签兜底关闭回调未注册，跳过"),
     }
 }
 
@@ -2506,102 +2497,14 @@ pub fn show_sticky_window(
                 format!("创建便签窗口失败: {e}")
             })?;
 
-        // 注册 CloseRequested handler：仅新窗口注册一次，避免复用时重复绑定
-        //
-        // 0.20.0：关闭 = 原子关闭工作流（空→删除，非空→保存+回收站）。
-        // - 用户关闭（前端按钮/ESC）：前端直接调 closeStickyNote API，不走 CloseRequested。
-        // - 此 handler 是兜底路径（系统 Alt+F4 等）：
-        //   prevent_close → 请求前端 closeSticky()（前端成功后自行 hide）。
-        //   WebView 不可用时有界超时降级到 fallback（基于已持久化的数据，不声称保存了未确认内容）。
-        // - 应用退出：不 prevent_close，不修改 trashed
-        // - spare 窗口回收不走此路径（spare 有独立的 CloseRequested handler）
+        // 注册 CloseRequested handler：仅新窗口注册一次，避免复用时重复绑定。
+        // 系统关闭与 `×`、`Esc` 走同一条路径，见 `request_sticky_close`。
         let label_owned = label.clone();
         let app_clone = app.clone();
         let sid = sticky_id.to_string();
         w.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if IS_APP_EXITING.load(Ordering::SeqCst) {
-                    // 应用退出：不 prevent_close，不修改 trashed
-                    tracing::debug!(
-                        sticky_id = %sid,
-                        "sticky window: CloseRequested during app exit → 不修改 trashed"
-                    );
-                    return;
-                }
-                api.prevent_close();
-                // P0-2：请求前端执行 closeSticky()——带 requestId 的 request/ack 协议。
-                // 前端完成后 invoke sticky_close_ack，后端监听 STICKY_CLOSE_ACK 事件取消超时降级。
-                // 区分 success/conflict/error：收到任何有效 ack 都不降级（conflict 时前端保持窗口）。
-                let request_id = STICKY_CLOSE_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-                let eval_code = format!(
-                    "if (typeof window.__stickyRequestClose === 'function') window.__stickyRequestClose({request_id});"
-                );
-                let frontend_ok = if let Some(w) = app_clone.get_webview_window(&label_owned) {
-                    w.eval(&eval_code).is_ok()
-                } else {
-                    false
-                };
-                if frontend_ok {
-                    tracing::debug!(
-                        sticky_id = %sid,
-                        request_id,
-                        "sticky window: CloseRequested → prevent_close + 请求前端 closeSticky()"
-                    );
-                    // P0-2：有界超时降级——5s 未收到 ack 时才降级（留足慢 SQL 时间）。
-                    // 收到 ack（success/conflict/error）时取消降级。
-                    // conflict 时前端保持窗口可见是预期行为，不应当降级覆盖。
-                    let app_c = app_clone.clone();
-                    let sid_owned = sid.clone();
-                    let label_for_timeout = label_owned.clone();
-                    let mut ack_rx = register_sticky_close_ack(request_id);
-                    tauri::async_runtime::spawn(async move {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                                if let Some(w) = app_c.get_webview_window(&label_for_timeout)
-                                    && w.is_visible().unwrap_or(false) {
-                                        tracing::warn!(
-                                            sticky_id = %sid_owned,
-                                            "便签关闭前端超时 5s 无 ack，降级到 fallback"
-                                        );
-                                        match STICKY_CLOSE_FALLBACK.get() {
-                                            Some(fallback) => fallback(&app_c, &sid_owned),
-                                            None => tracing::warn!(
-                                                sticky_id = %sid_owned,
-                                                "便签兜底关闭回调未注册，跳过"
-                                            ),
-                                        }
-                                    }
-                            }
-                            _ = &mut ack_rx => {
-                                tracing::debug!(
-                                    sticky_id = %sid_owned,
-                                    "sticky close ack 收到，取消超时降级"
-                                );
-                            }
-                        }
-                    });
-                } else {
-                    // WebView 不可用：直接降级到 fallback
-                    tracing::warn!(
-                        sticky_id = %sid,
-                        "sticky window: WebView 不可用，降级到 fallback 关闭"
-                    );
-                    let app_c = app_clone.clone();
-                    let sid_owned = sid.clone();
-                    tauri::async_runtime::spawn(async move {
-                        match STICKY_CLOSE_FALLBACK.get() {
-                            Some(fallback) => fallback(&app_c, &sid_owned),
-                            None => tracing::warn!(
-                                sticky_id = %sid_owned,
-                                "便签兜底关闭回调未注册，跳过"
-                            ),
-                        }
-                    });
-                    // WebView 不可用时 hide 可能不能执行，但尝试一下
-                    if let Some(w) = app_clone.get_webview_window(&label_owned) {
-                        let _ = w.hide();
-                    }
-                }
+                request_sticky_close(&app_clone, &label_owned, &sid, api);
             }
         });
         w
@@ -2705,7 +2608,7 @@ pub fn restore_recording_overlay(app: &AppHandle) -> Result<(), String> {
 pub fn flush_all_sticky_windows(app: &AppHandle) -> usize {
     let mut count = 0usize;
     for (label, win) in app.webview_windows() {
-        if !label.starts_with("sticky-") || label == "sticky-manager" {
+        if !label.starts_with("sticky-") {
             continue;
         }
         // eval flush——前端 __stickyFlush 立即调用后端保存
@@ -2838,28 +2741,58 @@ pub fn get_sticky_window(app: &AppHandle, sticky_id: &str) -> Option<WebviewWind
     borrowed_label.and_then(|label| app.get_webview_window(&label))
 }
 
-/// 销毁便签窗口（删除数据后调用）。
-pub fn destroy_sticky_window(app: &AppHandle, sticky_id: &str) {
+/// 便签被丢弃后释放它的窗口（0.31.9）。
+///
+/// 专属窗口 `sticky-{id}` 随便签一起销毁。借出的预热窗口还回预热池：没有空闲的
+/// 预热窗口时原地回收，否则销毁。窗口本就不在时什么也不做。
+pub fn release_sticky_window(app: &AppHandle, sticky_id: &str) -> Result<(), String> {
     let truncated_id: String = sticky_id.chars().take(64).collect();
     let label = format!("sticky-{truncated_id}");
     if let Some(win) = app.get_webview_window(&label) {
-        // 用 destroy() 而非 close()——close() 会触发 CloseRequested 被 prevent_close 拦截
-        let _ = win.destroy();
-        tracing::debug!(sticky_id, "sticky window: 已销毁");
+        // 用 destroy() 而非 close()——close() 会触发 CloseRequested 被拦下
+        win.destroy().map_err(|e| e.to_string())?;
+        tracing::debug!(sticky_id, "sticky window: 便签已丢弃，窗口已销毁");
+        return Ok(());
     }
-    // 0.18.3 N+1：也检查借出的 spare 窗口
+
+    // 0.18.3 N+1：显示中的便签可能借用了 sticky-spare-* 窗口
     let borrowed_label = spare_borrow()
         .lock()
         .unwrap()
         .iter()
         .find(|(_, sid)| sid.as_str() == sticky_id)
-        .map(|(l, _)| l.clone());
-    if let Some(bl) = borrowed_label {
-        spare_borrow().lock().unwrap().remove(&bl);
-        if let Some(win) = app.get_webview_window(&bl) {
-            let _ = win.destroy();
-        }
-        tracing::debug!(sticky_id, spare_label = %bl, "sticky spare: 已销毁借出窗口");
+        .map(|(label, _)| label.clone());
+    if let Some(borrowed) = borrowed_label {
+        recycle_borrowed_spare(app, &borrowed);
+    }
+    Ok(())
+}
+
+/// 把一个借出的预热窗口还回预热池（它显示的便签已被丢弃）。
+///
+/// 没有空闲预热窗口、也没有在建时原地回收：页面回到预热态，经 `sticky_spare_ready`
+/// 重新登记。否则这个窗口多余，销毁掉。
+fn recycle_borrowed_spare(app: &AppHandle, label: &str) {
+    spare_borrow().lock().unwrap().remove(label);
+    let building = sticky_spare_building().lock().unwrap();
+    let available = available_spare().lock().unwrap();
+    let can_recycle = available.is_none() && building.is_none();
+    drop(building);
+    drop(available);
+    let Some(window) = app.get_webview_window(label) else {
+        return;
+    };
+    if can_recycle {
+        // 先收起来再回预热态：它不会再显示任何便签。
+        let _ = window.hide();
+        let _ = window.eval("if (window.__stickyReset) window.__stickyReset();");
+        tracing::debug!(
+            spare_label = label,
+            "sticky-spare: 回收中，等待前端 __stickyReset 完成后注册"
+        );
+    } else {
+        let _ = window.destroy();
+        tracing::debug!(spare_label = label, "sticky-spare: 销毁多余备用窗口");
     }
 }
 
@@ -4816,7 +4749,8 @@ pub fn wait_frame_after_hide(app: &AppHandle) {
 ///
 /// N+1 预热机制：后台始终保留一个已加载 Tiptap bundle 的 WebView2 备用窗口。
 /// 被借用后由调用方 spawn 新的 spare 创建（500ms 延迟避抢资源）。
-/// 借出的窗口关闭时：flush + trash + 回收（若无可用 spare）或销毁（已有可用 spare）。
+/// 借出的窗口关闭即收起（同专属窗口，见 `request_sticky_close`）；它显示的便签被丢弃时
+/// 回收（若无可用 spare）或销毁（已有可用 spare）。
 fn create_sticky_spare(app: &AppHandle) {
     use tauri::{WebviewUrl, WebviewWindowBuilder, window::Color};
 
@@ -4862,59 +4796,17 @@ fn create_sticky_spare(app: &AppHandle) {
                     }
                     api.prevent_close();
 
-                    // 检查此 spare 是否已借出
-                    let borrowed_id = spare_borrow().lock().unwrap().remove(&label_owned);
-
-                    if let Some(sid) = borrowed_id {
-                        // 借出的 spare 关闭 → 立即 flush + hide，后台再 trash + 回收/销毁
-                        if let Some(w) = app_clone.get_webview_window(&label_owned) {
-                            let _ = w.eval("if (window.__stickyFlush) window.__stickyFlush();");
-                            // 立即隐藏——用户感知为"点击即关闭"，清理在后台不可见时进行
-                            let _ = w.hide();
-                        }
-
-                        let app_c = app_clone.clone();
-                        let lbl = label_owned.clone();
-                        tauri::async_runtime::spawn(async move {
-                            // 等 flush 完成（前端防抖 500ms）
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-
-                            // trash 便签（0.21.14：经 app 层回调，infra 不定位 StickyService）
-                            if let Some(cb) = app_c
-                                .try_state::<StickySpareCloseCallback>()
-                            {
-                                let cb = std::sync::Arc::clone(&cb.0);
-                                cb(&app_c, &sid).await;
+                    // 借出中的预热窗口就是一条桌面便签：关闭请求走与专属窗口相同的路径，
+                    // 由前端保存并收起。空闲的只是隐藏。
+                    let borrowed_id = spare_borrow().lock().unwrap().get(&label_owned).cloned();
+                    match borrowed_id {
+                        Some(sid) => request_sticky_close(&app_clone, &label_owned, &sid, api),
+                        None => {
+                            if let Some(w) = app_clone.get_webview_window(&label_owned) {
+                                let _ = w.hide();
                             }
-
-                            // 回收或销毁
-                            let building = sticky_spare_building().lock().unwrap();
-                            let available = available_spare().lock().unwrap();
-                            let can_recycle = available.is_none() && building.is_none();
-                            drop(building);
-                            if can_recycle {
-                                // 回收：eval __stickyReset，前端完成后会 invoke sticky_spare_ready
-                                // 不在此处直接设 AVAILABLE_SPARE——避免 __stickyReset 未执行完就被借用
-                                drop(available);
-                                if let Some(w) = app_c.get_webview_window(&lbl) {
-                                    let _ = w.eval("if (window.__stickyReset) window.__stickyReset();");
-                                }
-                                tracing::debug!(spare_label = %lbl, "sticky-spare: 回收中，等待前端 __stickyReset 完成后注册");
-                            } else {
-                                // 已有可用 spare，或替代 spare 正在初始化：销毁旧窗口，避免双 spare
-                                drop(available);
-                                if let Some(w) = app_c.get_webview_window(&lbl) {
-                                    let _ = w.destroy();
-                                }
-                                tracing::debug!(spare_label = %lbl, "sticky-spare: 销毁多余备用窗口");
-                            }
-                        });
-                    } else {
-                        // 空闲 spare 被关闭 → 仅 hide
-                        if let Some(w) = app_clone.get_webview_window(&label_owned) {
-                            let _ = w.hide();
+                            tracing::debug!(spare_label = %label_owned, "sticky-spare: 空闲关闭 → hide");
                         }
-                        tracing::debug!(spare_label = %label_owned, "sticky-spare: 空闲关闭 → hide");
                     }
                 }
             });
@@ -4980,14 +4872,14 @@ fn preplace_screenshot_overlay_for_dpi(app: &AppHandle) {
 }
 
 /// 后台预热次级窗口：延迟创建 chord-screenshot / context-menu / voice-overlay /
-/// chord-pin / chat / settings / content-editor / sticky-manager 并立即隐藏。
+/// chord-pin / chat / settings / content-editor 并立即隐藏。
 ///
 /// WebView2 首次建实例 300~400ms，预热后 show 只是切可见性 (<50ms)。
 /// 代价：常驻内存 +10~20MB × N（8 窗口 + 动态便签，实测 < 300MB 预算内）；
 /// 收益：所有次级窗口首次触发无感。
 ///
-/// 0.17.2：追加 settings / content-editor / sticky-manager 三个窗口预热。
-/// sticky-manager 预热时注册 prevent_close + hide（show 函数复用路径不注册）。
+/// 0.17.2：追加 settings / content-editor 两个窗口预热。
+/// 便签管理的独立窗口及其预热已随 0.31.9 退役——管理入口就是快捷面板的便签栏。
 ///
 /// chord-ball 悬浮球预热已随划词翻译 chord 移除而删除。
 pub fn preheat_secondary_windows<Fut>(
@@ -5175,57 +5067,6 @@ where
                 }
             }
             Err(e) => tracing::warn!(error = %e, "preheat: content-editor 失败"),
-        }
-
-        // --- sticky-manager（便签管理，0.17.2 加入预热） ---
-        // 0.19：经 get_or_create_window 串行化创建。
-        // 预热时注册 prevent_close + hide（与 show_sticky_manager_window 创建路径一致），
-        // 因为 show 函数的复用路径（is_new=false）不注册 on_window_event。
-        match get_or_create_window(&app, "sticky-manager", || {
-            use tauri::{WebviewUrl, WebviewWindowBuilder, window::Color};
-            WebviewWindowBuilder::new(
-                &app,
-                "sticky-manager",
-                WebviewUrl::App("sticky-manager.html".into()),
-            )
-            .title("便签管理")
-            .inner_size(MANAGER_W, MANAGER_H)
-            .min_inner_size(MANAGER_MIN_W, MANAGER_MIN_H)
-            .decorations(false)
-            .transparent(false)
-            .always_on_top(false)
-            .skip_taskbar(false)
-            .resizable(true)
-            .focused(false)
-            .visible(false)
-            .background_color(Color(30, 30, 46, 255))
-            .center()
-            .build()
-        }) {
-            Ok((w, created)) => {
-                if created {
-                    // 注册 prevent_close + hide（复用模式）
-                    let app_clone = app.clone();
-                    w.on_window_event(move |event| {
-                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                            if IS_APP_EXITING.load(Ordering::SeqCst) {
-                                return; // 应用退出：不 prevent_close
-                            }
-                            api.prevent_close();
-                            if let Some(w) = app_clone.get_webview_window("sticky-manager") {
-                                let _ = w.hide();
-                            }
-                            tracing::debug!(
-                                "preheat sticky-manager: CloseRequested → prevent_close + hide"
-                            );
-                        }
-                    });
-                    tracing::debug!("preheat: sticky-manager ✓");
-                } else {
-                    tracing::debug!("preheat: sticky-manager 复用已有窗口");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "preheat: sticky-manager 失败"),
         }
 
         // --- sticky-spare（便签预热窗口，0.18.3 N+1） ---

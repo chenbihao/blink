@@ -15,9 +15,9 @@ import {mountSearch} from "./search-picker.js";
 import {chooseQuickPanelTarget, suggestQuickPanelTarget} from "../shared/api.js";
 
 // The center modal is reserved for tasks that do not depend on the grid
-// behind them: the search adder, trust reviews, reading a target, picking a
-// note and matching what cards without a binding here could open. Anything
-// that previews a placement is an anchor popover instead.
+// behind them: the search adder, trust reviews, reading a target and matching
+// what cards without a binding here could open. Anything that previews a
+// placement is an anchor popover instead.
 
 // What a card shares, as the review of what it could be bound to names it.
 const KIND = {file: "sharedFile", directory: "sharedFolder", application: "sharedApplication",
@@ -123,30 +123,6 @@ export function editSharedUrl(original, shared, run) {
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     input.scrollLeft = input.scrollWidth;
-}
-
-export function chooseSidebarNote(notes, run) {
-    setup(tr("addExistingNote"));
-    if (!notes.length) {
-        paragraph(tr("emptyNotes"));
-        return;
-    }
-    const list = document.createElement("div");
-    list.className = "qp-note-picker";
-    for (const note of notes) {
-        const control = action(note.title || tr("notes"), async () => {
-            if (pending) return;
-            pending = true;
-            try {
-                if (await run(note)) close();
-            } finally {
-                pending = false;
-            }
-        }, list);
-        control.classList.add("qp-note-choice");
-    }
-    body.append(list);
-    list.firstElementChild?.focus();
 }
 
 export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy, failed}) {

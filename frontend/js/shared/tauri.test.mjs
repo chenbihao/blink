@@ -3,6 +3,7 @@
 //! 覆盖：
 //! 1. normalizeError：结构化 CommandError 透传 + 旧字符串错误包装
 //! 2. commandErrorText：IPC 投影类别前缀剥离 + 兜底文案 + 字符串错误
+//! 3. errorMessage：只取可行动说明，没有说明时为空串
 
 import {describe, test} from 'node:test';
 import assert from 'node:assert';
@@ -10,7 +11,7 @@ import assert from 'node:assert';
 // tauri.js 模块加载时会给 window.alert/confirm/prompt 打补丁，先 mock window
 globalThis.window = globalThis;
 
-const {normalizeError, commandErrorText} = await import('./tauri.js');
+const {normalizeError, commandErrorText, errorMessage} = await import('./tauri.js');
 
 describe('normalizeError — IPC 错误归一化', () => {
     test('结构化 CommandError 透传 code/message/retryable', () => {
@@ -76,4 +77,25 @@ describe('commandErrorText — CommandError → 用户可读文案', () => {
     test('message 与兜底文案相同时不重复拼接', () => {
         assert.strictEqual(commandErrorText({message: '识别失败'}, '识别失败'), '识别失败');
     });
+});
+
+describe('errorMessage — 只取可行动的说明', () => {
+    test('剥掉类别前缀；没有前缀的原样给出', () => {
+        assert.strictEqual(errorMessage({code: 'window_error', message: '状态错误: 便签未能收起，内容已保存，请重试'}),
+            '便签未能收起，内容已保存，请重试');
+        assert.strictEqual(errorMessage({code: 'not_found', message: '便签不存在'}), '便签不存在');
+        assert.strictEqual(errorMessage('翻译服务超时'), '翻译服务超时');
+    });
+
+    test('没有说明时为空串，由调用方的兜底文案接上', () => {
+        assert.strictEqual(errorMessage(null), '');
+        assert.strictEqual(errorMessage({}), '');
+        assert.strictEqual(errorMessage({code: 'cancelled'}), '');
+        assert.strictEqual(errorMessage({code: 'cancelled', message: '   '}), '');
+    });
+
+    test('commandErrorText 由此拼出：有说明才加前缀', () => {
+        const err = {code: 'window_error', message: '内部错误: 磁盘已满'};
+        assert.strictEqual(commandErrorText(err, '保存失败'), '保存失败：磁盘已满');
+        assert.strictEqual(commandErrorText({code: 'cancelled'}, '保存失败'), '保存失败', '没有说明就只有兜底文案');    });
 });

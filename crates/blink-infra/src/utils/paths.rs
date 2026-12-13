@@ -46,3 +46,11 @@ pub fn models_dir() -> PathBuf {
 pub fn db_path(db_name: &str) -> PathBuf {
     app_data_dir().join(db_name)
 }
+
+/// 数据迁移前的备份目录：`%APPDATA%\blink\backup`
+///
+/// 只放升级时一次性落下的可恢复备份（如 0.31.9 便签迁移前的便签表）。
+/// 它是用户数据的副本：随整个数据目录卸载清理，不被任何"清理缓存"入口触及。
+pub fn backup_dir() -> PathBuf {
+    app_data_dir().join("backup")
+}

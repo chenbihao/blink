@@ -507,19 +507,10 @@ function bindBackendEvents() {
         reloadFromSticky();
     });
 
-    listen(EVENTS.STICKY_TRASHED, (event) => {
-        if (event.payload?.stickyId === originStickyId()) lifecycleClose("便签被回收");
-    });
-
+    // 0.31.9：便签被收起不是编辑结束——编辑器继续写同一条便签，收起与放出都不推进
+    // 它手里的 revision（见 sticky_host）。只有便签被丢弃才需要离开。
     listen(EVENTS.STICKY_DELETED, (event) => {
         if (event.payload?.stickyId === originStickyId()) lifecycleClose("便签已删除");
-    });
-
-    listen(EVENTS.STICKY_VISIBILITY_CHANGED, (event) => {
-        const payload = event.payload;
-        if (payload?.stickyId === originStickyId() && payload.visible === false) {
-            lifecycleClose("便签已隐藏");
-        }
     });
 
     // 0.23.4：AI 配置热更新 → 刷新整理入口可见性（未配置时隐藏，§3.8）
@@ -1029,7 +1020,7 @@ function reportEndError(error) {
 }
 
 /**
- * 生命周期强制关闭（来源便签被回收/删除/隐藏）——不弹确认，但未保存
+ * 生命周期强制关闭（来源便签已被丢弃）——不弹确认，但未保存
  * 正文必须先确认可靠落盘并转存为 orphan 恢复候选；任何一步失败都留在
  * 编辑器（不静默关闭、不丢正文），等用户手动保存后重试。
  */

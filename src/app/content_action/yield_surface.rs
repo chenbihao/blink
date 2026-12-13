@@ -188,8 +188,8 @@ impl SurfacePort for YieldSurface<'_> {
         self.inner.open_settings()
     }
 
-    fn open_sticky_manager(&self) -> Result<(), SurfaceError> {
-        self.inner.open_sticky_manager()
+    fn open_sticky_manager(&self, sticky_id: Option<&str>) -> Result<(), SurfaceError> {
+        self.inner.open_sticky_manager(sticky_id)
     }
 
     fn open_quick_panel(&self) -> Result<(), SurfaceError> {

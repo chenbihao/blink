@@ -243,19 +243,17 @@ impl EventNames {
     // ── 便签（0.16.7-0.16.10）──
     /// 便签被创建。payload: `{ stickyId }`
     pub const STICKY_CREATED: &str = "blink://sticky-created";
-    /// 便签被删除。payload: `{ stickyId }`
+    /// 便签被删除（0.31.9 起只有空白草稿被丢弃时发出）。payload: `{ stickyId }`
     pub const STICKY_DELETED: &str = "blink://sticky-deleted";
-    /// 便签可见性变化。payload: `{ stickyId, visible }`
+    /// 便签可见性变化：放到桌面或收起。payload: `{ stickyId, visible }`
     pub const STICKY_VISIBILITY_CHANGED: &str = "blink://sticky-visibility-changed";
     /// 便签外观变化（颜色）。payload: `{ stickyId, color }`
     pub const STICKY_APPEARANCE_CHANGED: &str = "blink://sticky-appearance-changed";
     /// 便签内容变化。payload: `{ stickyId, source, updatedAt }`；source 为
     /// `content-editor | sticky | capability`。
     pub const STICKY_CONTENT_CHANGED: &str = "blink://sticky-content-changed";
-    /// 便签被移入回收站（0.17.7）。payload: `{ stickyId }`
-    pub const STICKY_TRASHED: &str = "blink://sticky-trashed";
-    /// 便签从回收站恢复（0.17.7）。payload: `{ stickyId }`
-    pub const STICKY_RESTORED: &str = "blink://sticky-restored";
+    // 回收站事件（`sticky-trashed` / `sticky-restored`）已随删除回收功能退役（0.31.9）：
+    // 关闭与收纳都只改可见性，走 `STICKY_VISIBILITY_CHANGED`。
 
     /// P0-2：便签关闭 ack（Alt+F4/系统关闭路径）。
     /// payload: `{ requestId, outcome: "success"|"conflict"|"error", message? }`

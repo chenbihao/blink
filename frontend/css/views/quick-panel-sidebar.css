@@ -86,8 +86,6 @@
     border-inline-start: 2px solid var(--sticky-border);
 }
 .qp-window .qp-note-card:hover { background: color-mix(in srgb, var(--sticky-bg) 28%, var(--surface)); }
-.qp-note-picker { display: grid; gap: var(--space-2xs); max-height: 32vh; overflow: auto; margin-bottom: var(--space-xs); }
-.qp-dialog .qp-note-choice { justify-content: flex-start; white-space: normal; min-height: 34px; text-align: start; }
 
 .qp-image-preview {
     position: absolute;
