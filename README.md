@@ -304,10 +304,6 @@ cargo xtask test
 - [PixPin](https://pixpin.com/) — 我愿称为最强截图应用
 - [ScreenToGif](https://github.com/NickeManarin/ScreenToGif) — GIF 区域录制与轻量编辑体验的参考
  
----
-
-Friendship Link:
-Thanks for the support and feedback from the friends at 52pojie, linux.do.
 
 ---
 

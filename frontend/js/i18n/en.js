@@ -762,6 +762,13 @@ export const en = {
     "about.license.load_failed": "Failed to load notices, please retry",
     "about.repository.label": "Repository",
     "about.update.check": "Check for updates",
+    "about.update.check_prerelease": "Check for pre-releases",
+    "about.update.check_prerelease.hint": "Also look for pre-releases. Pre-releases may be unstable and cannot be rolled back once installed",
+    // 首尾空格有意保留：拼在「新版本 {版本}可用」的版本号与「可用」之间
+    "about.update.prerelease_tag": " (pre-release) ",
+    "about.update.prerelease_badge": "Pre-release",
+    "about.update.inclusive_tag": ", incl. pre-releases",
+    "about.update.prerelease_unchecked": " (pre-releases could not be checked)",
     "about.update.checking": "Checking…",
     "about.update.available": "New version v{version} available",
     "about.update.download": "Download",

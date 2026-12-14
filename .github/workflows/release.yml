@@ -114,7 +114,13 @@ jobs:
             
             见下方自动生成的 Release Notes。
           draft: true
-          prerelease: false
+          # 0.31.12：预发布按 tag 自动判定——版本号带预发布段即标记为 pre-release。
+          # 预发布段只能是纯数字（如 v0.32.0-1）：MSI 打包要求数字版本号，
+          # v0.32.0-beta.1 这类写法会在打包阶段失败。
+          # GitHub 不会把预发布版当作 latest，releases/latest/download/latest.json
+          # 仍指向最新的正式版，普通用户的「检查更新」不受影响；应用内只有「检查预发布版」
+          # 能查到它，并按 tag 取该版本的 latest.json 安装。
+          prerelease: ${{ contains(env.RELEASE_VERSION, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           # 0.25.10：latest.json 是 updater 静态清单（指向 NSIS 安装包 + minisign 签名），

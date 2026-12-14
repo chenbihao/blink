@@ -5,6 +5,8 @@ use tauri::Manager;
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::app::update_reminder::version_gt;
+
 /// 设置页-存储：获取四库统计信息（0.12.0 DB 四层拆分）。
 ///
 /// 返回各库的行数 + 文件大小 + 路径，前端渲染分区展示。
@@ -203,6 +205,17 @@ fn updater_proxy_url() -> Option<String> {
     policy.https.clone().or(policy.http)
 }
 
+/// 一条发布的更新说明（待更新列表与「更新日志」共用）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReleaseEntry {
+    pub version: String,
+    pub notes: String,
+    pub release_url: String,
+    /// GitHub release 的 prerelease 标记（以发布页的开关为准，不看 tag 文本）。
+    /// 0.31.12：更新日志保留预发布条目，包含预发布的检查也会给出带标记的待更新列表。
+    pub prerelease: bool,
+}
+
 /// 一次检查的结果（0.26.20 从 check_update command 提取，供设置页手动检查 /
 /// 后台静默任务 / 主窗口内置动作三路共用）。Clone 供结果条目构造测试复用基准。
 #[derive(Clone, Debug)]
@@ -210,17 +223,20 @@ pub(crate) struct UpdateCheckOutcome {
     pub has_update: bool,
     pub current_version: String,
     pub latest_version: String,
+    /// `latest_version` 是否为预发布版——只有包含预发布的检查可能为 true。
+    pub latest_is_prerelease: bool,
     pub release_url: String,
     pub release_notes: String,
-    /// (version, notes, release_url)，从新到旧。
-    pub updates: Vec<(String, String, String)>,
-    /// (version, notes, release_url)，从新到旧、不做版本比较的最近已发布条目
-    /// （含当前版本与更早版本），供「更新日志」入口展示。镜像降级/失败路径为空。
-    pub recent_updates: Vec<(String, String, String)>,
+    /// 从新到旧。
+    pub updates: Vec<ReleaseEntry>,
+    /// 不做版本比较的最近已发布条目（含当前版本与更早版本，0.31.12 起含预发布），
+    /// 供「更新日志」入口展示。镜像降级/失败路径为空。
+    pub recent_updates: Vec<ReleaseEntry>,
     /// Some(错误描述) = 网络失败 / API 异常；此时 has_update 恒 false。
     pub error: Option<String>,
     /// 0.27.4 §3.6：主链（GitHub API）不可达、镜像 latest.json 判出版本。
-    /// true = 版本可检查、多版本更新说明不可用。
+    /// true = 版本可检查、多版本更新说明不可用；包含预发布的检查此时还表示
+    /// 预发布部分未能检查（镜像清单只代表正式版）。
     pub degraded: bool,
 }
 
@@ -230,14 +246,22 @@ pub(crate) struct UpdateCheckOutcome {
 /// → 取第一条非 prerelease 为「最新发布版」→ `version_gt` 比较；全部大于当前
 /// 版本的已发布条目作为 `updates` 数组（跳版升级可见中间各版内容）。
 ///
+/// **包含预发布**（0.31.12，`include_prerelease = true`）：不再跳过 prerelease，
+/// 在高于当前版本的发布里取版本号最高者为最新版，待更新列表按版本号降序。
+/// 只有设置页「检查预发布版」传 true；后台静默检查与主窗口动作只看正式版。
+///
 /// **镜像降级**：主链失败（网络/非 2xx/解析失败）后，经既有
 /// `github_proxy_candidates` 拉镜像 `latest.json` **只判版本**，返回
 /// `degraded = true`（版本可检查、说明不可用）；镜像也全失败才是「检查失败」，
-/// 不能报「已是最新」。主链与全部镜像共用 [`UPDATE_CHECK_BUDGET`] 总时限。
+/// 不能报「已是最新」。镜像清单只代表正式版，包含预发布的检查同样降级为
+/// 正式版结果。主链与全部镜像共用 [`UPDATE_CHECK_BUDGET`] 总时限。
 ///
 /// **网络策略**：client 经 net 工厂 Update 类别——按所选 scheme 走代理，
 /// 空配置显式直连（§3.5）；镜像同样遵守网络策略，不静默旁路直连。
-pub(crate) async fn perform_update_check(_app: &tauri::AppHandle) -> UpdateCheckOutcome {
+pub(crate) async fn perform_update_check(
+    _app: &tauri::AppHandle,
+    include_prerelease: bool,
+) -> UpdateCheckOutcome {
     let current = env!("CARGO_PKG_VERSION");
     let repo = env!("CARGO_PKG_REPOSITORY");
     // 从 "https://github.com/owner/repo" 提取 "owner/repo"
@@ -250,10 +274,16 @@ pub(crate) async fn perform_update_check(_app: &tauri::AppHandle) -> UpdateCheck
     let client = crate::infra::net::client(crate::infra::net::RequestCategory::Update);
 
     tokio::time::timeout(UPDATE_CHECK_BUDGET, async {
-        match check_via_github_api(&client, &api_url, repo_path, current).await {
+        match check_via_github_api(&client, &api_url, repo_path, current, include_prerelease)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(main_error) => {
-                tracing::warn!(%main_error, "check_update: GitHub API 主链失败，尝试镜像降级");
+                tracing::warn!(
+                    %main_error,
+                    include_prerelease,
+                    "check_update: GitHub API 主链失败，尝试镜像降级"
+                );
                 let endpoint = format!(
                     "https://github.com/{repo_path}/releases/latest/download/latest.json"
                 );
@@ -292,6 +322,7 @@ async fn check_via_github_api(
     api_url: &str,
     repo_path: &str,
     current: &str,
+    include_prerelease: bool,
 ) -> Result<UpdateCheckOutcome, String> {
     let resp = client.get(api_url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
@@ -302,41 +333,47 @@ async fn check_via_github_api(
         .await
         .map_err(|e| format!("响应解析失败: {e}"))?;
 
-    // 「最新发布版」= 列表第一条非 prerelease（GitHub /releases 按创建时间倒序）
-    let latest_release = releases
-        .iter()
-        .find(|r| !r["prerelease"].as_bool().unwrap_or(false));
-    let latest = latest_release
-        .and_then(|r| r["tag_name"].as_str())
-        .map(|t| t.trim_start_matches('v').to_string())
-        .unwrap_or_default();
-    let release_url = latest_release
-        .and_then(|r| r["html_url"].as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("https://github.com/{repo_path}/releases/latest"));
-    // 0.17.1 §3.8：最新版的 release notes；release.yml 模板固定含「下载方式 +
-    // SmartScreen 提示」样板段，只保留更新日志正文
-    let release_notes = latest_release
-        .map(|r| extract_changelog(r["body"].as_str().unwrap_or("")))
-        .unwrap_or_default();
     // 0.25.19：全部待更新版本（> 当前版本，从新到旧），供前端分组展示
-    let pending = collect_pending_updates(&releases, current);
+    let pending = collect_pending_updates(&releases, current, include_prerelease);
     // 0.28.9：最近已发布条目（含当前版本），供「更新日志」入口随时可看
     let recent = collect_recent_updates(&releases, RECENT_UPDATES_LIMIT);
 
-    let has_update = crate::app::update_reminder::version_gt(&latest, current);
-    if has_update {
-        tracing::info!(current, latest, pending = pending.len(), "发现新版本");
+    let mut latest = if include_prerelease {
+        // 最新版 = 待更新列表首位（已按版本号降序）；没有更高的发布即无更新。
+        // 列表按创建时间排序、预发布与正式版交错，不能取第一条
+        pending.first().cloned().unwrap_or_default()
     } else {
-        tracing::debug!(current, latest, "已是最新版本");
+        // 「最新发布版」= 列表第一条非 prerelease（GitHub /releases 按创建时间倒序）
+        releases
+            .iter()
+            .find(|r| !is_prerelease(r))
+            .and_then(release_entry)
+            .unwrap_or_default()
+    };
+    if latest.release_url.is_empty() {
+        latest.release_url = format!("https://github.com/{repo_path}/releases/latest");
+    }
+
+    let has_update = version_gt(&latest.version, current);
+    if has_update {
+        tracing::info!(
+            current,
+            latest = %latest.version,
+            prerelease = latest.prerelease,
+            pending = pending.len(),
+            "发现新版本"
+        );
+    } else {
+        tracing::debug!(current, latest = %latest.version, "已是最新版本");
     }
 
     Ok(UpdateCheckOutcome {
         has_update,
         current_version: current.to_string(),
-        latest_version: latest,
-        release_url,
-        release_notes,
+        latest_version: latest.version,
+        latest_is_prerelease: latest.prerelease,
+        release_url: latest.release_url,
+        release_notes: latest.notes,
         updates: pending,
         recent_updates: recent,
         error: None,
@@ -382,11 +419,12 @@ async fn check_via_mirror_latest(
             continue;
         };
         let version = version.trim_start_matches('v').to_string();
-        let has_update = crate::app::update_reminder::version_gt(&version, current);
+        let has_update = version_gt(&version, current);
         return Ok(UpdateCheckOutcome {
             has_update,
             current_version: current.to_string(),
             latest_version: version,
+            latest_is_prerelease: false, // 镜像清单是 latest，只代表正式版
             release_url: format!("https://github.com/{repo_path}/releases/latest"),
             release_notes: String::new(),
             updates: Vec::new(),
@@ -404,6 +442,7 @@ fn error_outcome(current: &str, error: String) -> UpdateCheckOutcome {
         has_update: false,
         current_version: current.to_string(),
         latest_version: String::new(),
+        latest_is_prerelease: false,
         release_url: String::new(),
         release_notes: String::new(),
         updates: Vec::new(),
@@ -419,21 +458,31 @@ const UPDATE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 /// 设置页-关于：检查 GitHub Release 是否有新版本（0.25.19 起一次拉取最近多条）。
 ///
 /// 返回 JSON：
-/// - 成功：`{ has_update, current_version, latest_version, release_url,
-///   release_notes, updates: [{version, notes, release_url}],
-///   recent_updates: [{version, notes, release_url}] }`
+/// - 成功：`{ has_update, current_version, latest_version, latest_is_prerelease,
+///   release_url, release_notes, updates: [{version, notes, release_url, prerelease}],
+///   recent_updates: [{version, notes, release_url, prerelease}] }`
 ///   （updates 为待更新版本；recent_updates 为最近若干已发布版本——含当前
-///   版本与更早版本，供「更新日志」入口展示；两者均从新到旧，可为空数组）
+///   版本、更早版本与预发布，供「更新日志」入口展示；updates 从新到旧，
+///   recent_updates 按发布时间从新到旧，均可为空数组）
 /// - 网络失败：`{ has_update: false, current_version, error: "..." }`
 ///
 /// 0.26.20：网络与解析逻辑提取为 [`perform_update_check`]（与后台静默检查共用）；
 /// 命令侧同时经 `update_reminder::record_check_outcome` 落库检查状态（手动
 /// 检查也推进 24h 节流与 `latest_version`，后台任务不重复查）。
+///
+/// 0.31.12：`include_prerelease`（默认 false）对应「检查预发布版」按钮。包含预发布
+/// 的检查是一次性查询，**不写入提醒状态**——建议槽与托盘提示始终只认正式版。
 #[tauri::command]
-pub async fn check_update(app: tauri::AppHandle) -> serde_json::Value {
-    let outcome = perform_update_check(&app).await;
-    let latest = outcome.error.is_none().then(|| outcome.latest_version.clone());
-    crate::app::update_reminder::record_check_outcome(&app, latest.as_deref()).await;
+pub async fn check_update(
+    app: tauri::AppHandle,
+    include_prerelease: Option<bool>,
+) -> serde_json::Value {
+    let include_prerelease = include_prerelease.unwrap_or(false);
+    let outcome = perform_update_check(&app, include_prerelease).await;
+    if !include_prerelease {
+        let latest = outcome.error.is_none().then(|| outcome.latest_version.clone());
+        crate::app::update_reminder::record_check_outcome(&app, latest.as_deref()).await;
+    }
     outcome_to_json(&outcome)
 }
 
@@ -463,69 +512,94 @@ fn outcome_to_json(outcome: &UpdateCheckOutcome) -> serde_json::Value {
         "release_url": outcome.release_url,
         "release_notes": outcome.release_notes,
         "degraded": outcome.degraded,
-        "updates": outcome.updates
-            .iter()
-            .map(|(version, notes, url)| serde_json::json!({
-                "version": version,
-                "notes": notes,
-                "release_url": url,
-            }))
-            .collect::<Vec<_>>(),
-        "recent_updates": outcome.recent_updates
-            .iter()
-            .map(|(version, notes, url)| serde_json::json!({
-                "version": version,
-                "notes": notes,
-                "release_url": url,
-            }))
-            .collect::<Vec<_>>(),
+        "latest_is_prerelease": outcome.latest_is_prerelease,
+        "updates": release_entries_json(&outcome.updates),
+        "recent_updates": release_entries_json(&outcome.recent_updates),
     })
 }
 
-/// 从 release 数组筛出待更新条目（0.25.19）：跳过 prerelease 与不大于当前
-/// 版本的条目，每条经 `extract_changelog` 过滤模板，返回
-/// (version, notes, release_url)，保持 GitHub 返回的时间倒序（新→旧）。
-fn collect_pending_updates(
-    releases: &[serde_json::Value],
-    current: &str,
-) -> Vec<(String, String, String)> {
-    releases
+/// 更新说明条目 → 前端 JSON 数组（`prerelease` 供前端打「预发布」标签）。
+fn release_entries_json(entries: &[ReleaseEntry]) -> Vec<serde_json::Value> {
+    entries
         .iter()
-        .filter(|r| !r["prerelease"].as_bool().unwrap_or(false))
-        .filter_map(|r| {
-            let version = r["tag_name"].as_str()?.trim_start_matches('v');
-            if !crate::app::update_reminder::version_gt(version, current) {
-                return None;
-            }
-            let notes = extract_changelog(r["body"].as_str().unwrap_or(""));
-            let url = r["html_url"].as_str().unwrap_or("").to_string();
-            Some((version.to_string(), notes, url))
+        .map(|e| {
+            serde_json::json!({
+                "version": e.version,
+                "notes": e.notes,
+                "release_url": e.release_url,
+                "prerelease": e.prerelease,
+            })
         })
         .collect()
 }
 
+/// 一条 release 是否标记为预发布（GitHub release 的 prerelease 开关，不看 tag 文本）。
+fn is_prerelease(release: &serde_json::Value) -> bool {
+    release["prerelease"].as_bool().unwrap_or(false)
+}
+
+/// release 的版本号（tag 去掉前导 `v`）；没有 `tag_name` 时为 None。
+fn release_version(release: &serde_json::Value) -> Option<&str> {
+    release["tag_name"].as_str().map(|t| t.trim_start_matches('v'))
+}
+
+/// release → 更新说明条目；正文经 `extract_changelog` 过滤 release 模板段。
+fn release_entry(release: &serde_json::Value) -> Option<ReleaseEntry> {
+    Some(ReleaseEntry {
+        version: release_version(release)?.to_string(),
+        notes: extract_changelog(release["body"].as_str().unwrap_or("")),
+        release_url: release["html_url"].as_str().unwrap_or("").to_string(),
+        prerelease: is_prerelease(release),
+    })
+}
+
+/// 版本号比较（`a` 高返回 `Greater`），与 `version_gt` 同一套 semver + 回退规则。
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    if version_gt(a, b) {
+        std::cmp::Ordering::Greater
+    } else if version_gt(b, a) {
+        std::cmp::Ordering::Less
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
+
+/// 从 release 数组筛出待更新条目（0.25.19）：跳过不大于当前版本的条目，每条经
+/// `extract_changelog` 过滤模板。
+///
+/// 默认跳过 prerelease，保持 GitHub 返回的时间倒序（新→旧）。包含预发布时
+/// （0.31.12）不跳过 prerelease，并改为按版本号降序——接口列表按创建时间排序，
+/// 预发布与正式版交错（正式热修可能晚于 beta 发布），首位必须是版本号最高者。
+fn collect_pending_updates(
+    releases: &[serde_json::Value],
+    current: &str,
+    include_prerelease: bool,
+) -> Vec<ReleaseEntry> {
+    let mut pending: Vec<ReleaseEntry> = releases
+        .iter()
+        .filter(|r| include_prerelease || !is_prerelease(r))
+        .filter(|r| release_version(r).is_some_and(|v| version_gt(v, current)))
+        .filter_map(release_entry)
+        .collect();
+    if include_prerelease {
+        // 降序：让「高」的一侧排前面
+        pending.sort_by(|a, b| compare_versions(&b.version, &a.version));
+    }
+    pending
+}
+
 /// 「更新日志」入口展示的最近发布条目数（GitHub 单次拉 per_page=10，
-/// 取其非 prerelease 子集的前 5 条足够看「最近更新了什么」）。
+/// 取前 5 条足够看「最近更新了什么」）。
 const RECENT_UPDATES_LIMIT: usize = 5;
 
 /// 从 release 数组取最近已发布条目（0.28.9）：不做版本比较（当前版本与更早
-/// 版本都在内），跳过 prerelease，每条经 `extract_changelog` 过滤模板，
-/// 保持 GitHub 返回的时间倒序（新→旧），最多 `limit` 条。
-fn collect_recent_updates(
-    releases: &[serde_json::Value],
-    limit: usize,
-) -> Vec<(String, String, String)> {
-    releases
-        .iter()
-        .filter(|r| !r["prerelease"].as_bool().unwrap_or(false))
-        .filter_map(|r| {
-            let version = r["tag_name"].as_str()?.trim_start_matches('v');
-            let notes = extract_changelog(r["body"].as_str().unwrap_or(""));
-            let url = r["html_url"].as_str().unwrap_or("").to_string();
-            Some((version.to_string(), notes, url))
-        })
-        .take(limit)
-        .collect()
+/// 版本都在内），每条经 `extract_changelog` 过滤模板，保持 GitHub 返回的时间
+/// 倒序（新→旧），最多 `limit` 条。
+///
+/// 0.31.12：预发布条目也保留并带 `prerelease` 标记——「更新日志」是发布历史，
+/// 预发布版上的用户同样要能看到自己这一版；是否提示更新由待更新列表决定。
+fn collect_recent_updates(releases: &[serde_json::Value], limit: usize) -> Vec<ReleaseEntry> {
+    releases.iter().filter_map(release_entry).take(limit).collect()
 }
 
 /// 从 release body 截取实际更新内容：release.yml 固定模板的
@@ -566,20 +640,49 @@ fn emit_update_progress(
     }
 }
 
+/// updater 清单地址（0.31.12 提取为纯函数，供单测覆盖）。
+///
+/// - 不指定目标版本：`releases/latest/download/latest.json`。GitHub 把 `latest`
+///   指向最新的**非预发布**版本，这份清单只代表正式版。
+/// - 指定目标版本（关于页选中的是预发布版）：按 tag 取
+///   `releases/download/v{版本}/latest.json`。版本号先过 semver 校验再拼进 URL，
+///   拒绝路径片段等任意字符；取回的清单还须与目标版本一致（[`manifest_matches_target`]）。
+fn updater_manifest_endpoint(repo: &str, target_version: Option<&str>) -> Result<String, String> {
+    let Some(target) = target_version else {
+        return Ok(format!("{repo}/releases/latest/download/latest.json"));
+    };
+    let parsed = semver::Version::parse(target)
+        .map_err(|_| format!("目标版本号无效: {target}"))?;
+    Ok(format!("{repo}/releases/download/v{parsed}/latest.json"))
+}
+
+/// 清单版本是否就是用户选定的目标版本（按 SemVer 优先级比较，build metadata 不参与）。
+/// 注意 `Version` 的 `==` 与 `Ord` 都会比较 build metadata，忽略它只能用 `cmp_precedence`。
+/// 清单与 tag 对不上时拒绝安装，保证装的就是关于页展示的那一版。
+fn manifest_matches_target(manifest_version: &str, target: &str) -> bool {
+    match (
+        semver::Version::parse(manifest_version),
+        semver::Version::parse(target),
+    ) {
+        (Ok(manifest), Ok(target)) => manifest.cmp_precedence(&target).is_eq(),
+        _ => false,
+    }
+}
+
 /// 构建 updater（注入全局代理与 endpoint 候选链）并检查是否有可用更新。
 ///
-/// endpoint 候选链：主站 latest.json → 加速代理（签名只校验文件字节，与源无关）。
+/// endpoint 候选链：主站清单 → 加速代理（签名只校验文件字节，与源无关）；
+/// 清单地址见 [`updater_manifest_endpoint`]。
 /// 本函数内部可用 `?` 自由早退——互斥标志的复位统一由调用方负责。
 async fn check_updater_update(
     app: &tauri::AppHandle,
+    target_version: Option<&str>,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     use tauri_plugin_updater::UpdaterExt;
 
     let proxy_url = updater_proxy_url();
-    let endpoint = format!(
-        "{}/releases/latest/download/latest.json",
-        env!("CARGO_PKG_REPOSITORY").trim_end_matches('/')
-    );
+    let repo = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
+    let endpoint = updater_manifest_endpoint(repo, target_version)?;
     let endpoints = crate::infra::utils::mirrors::github_proxy_candidates(&endpoint)
         .iter()
         .map(|u| tauri::Url::parse(u).map_err(|e| format!("更新地址无效 {u}: {e}")))
@@ -602,10 +705,19 @@ async fn check_updater_update(
     let updater = builder
         .build()
         .map_err(|e| format!("更新器初始化失败: {e}"))?;
-    updater
+    let update = updater
         .check()
         .await
-        .map_err(|e| format!("检查更新失败: {e}"))
+        .map_err(|e| format!("检查更新失败: {e}"))?;
+    if let (Some(target), Some(update)) = (target_version, &update)
+        && !manifest_matches_target(&update.version, target)
+    {
+        return Err(format!(
+            "更新清单版本 {} 与所选版本 {target} 不一致",
+            update.version
+        ));
+    }
+    Ok(update)
 }
 
 /// 设置页-关于：一键下载并安装更新。
@@ -620,8 +732,16 @@ async fn check_updater_update(
 /// `{status: "started", version}`；下载/安装在后台任务进行，结果只通过事件
 /// 表达——检查阶段失败走 invoke 错误通道，下载阶段失败走 failed 事件
 /// （此时 invoke 已返回，只能靠事件）。
+///
+/// 0.31.12：`target_version`（可选）是关于页选中的预发布版版本号。不传时沿用
+/// latest 清单（正式版）；传入时按 tag 取该版本的清单（`releases/latest` 不会指向
+/// 预发布版）。由前端传版本号而不是后端再查一次接口：安装时接口可能正好不可达，
+/// 且用户装的就是他看过说明的那一版。
 #[tauri::command]
-pub async fn install_update(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+pub async fn install_update(
+    app: tauri::AppHandle,
+    target_version: Option<String>,
+) -> Result<serde_json::Value, String> {
     // debug 构建（cargo tauri dev / xtask release --debug）没有安装器注册信息，
     // 安装器无法完成覆盖安装，直接给出可行动的错误而不是让插件报 cryptic 错误
     if cfg!(debug_assertions) {
@@ -636,7 +756,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<serde_json::Value, 
     }
 
     // 检查阶段：任何失败路径（含无更新）都必须复位互斥标志后再返回
-    let update = match check_updater_update(&app).await {
+    let update = match check_updater_update(&app, target_version.as_deref()).await {
         Ok(Some(update)) => update,
         Ok(None) => {
             UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
@@ -649,9 +769,9 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<serde_json::Value, 
             return Err(e);
         }
     };
-    let target_version = update.version.clone();
-    let version_for_task = target_version.clone();
-    tracing::info!(version = %target_version, "install_update: 开始下载更新");
+    let install_version = update.version.clone();
+    let version_for_task = install_version.clone();
+    tracing::info!(version = %install_version, "install_update: 开始下载更新");
 
     // 0.28.27：安装包接入镜像候选——描述文件（latest.json）端点候选链之外，
     // 安装包本体 URL 也按「国内镜像优先」偏好展开（GitHub release 资产 → 官方
@@ -661,7 +781,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<serde_json::Value, 
     let package_url = update.download_url.as_str().to_string();
     let package_candidates = crate::infra::utils::mirrors::download_candidates(&package_url);
     tracing::debug!(
-        version = %target_version,
+        version = %install_version,
         package = %crate::infra::utils::download::sanitize_url_for_log(&package_url),
         candidates = package_candidates.len(),
         mirror_first = crate::infra::utils::mirrors::prefer_cn_mirror(),
@@ -783,7 +903,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<serde_json::Value, 
         }
     });
 
-    Ok(serde_json::json!({ "status": "started", "version": target_version }))
+    Ok(serde_json::json!({ "status": "started", "version": install_version }))
 }
 
 /// 更新安装包下载暂存路径（共享内核按文件落盘；字节同时累积在内存供验签安装，
@@ -1224,7 +1344,10 @@ pub async fn show_theme_debug_cmd(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_pending_updates, collect_recent_updates, extract_changelog};
+    use super::{
+        collect_pending_updates, collect_recent_updates, extract_changelog, manifest_matches_target,
+        updater_manifest_endpoint,
+    };
 
     /// release.yml 生成的完整模板形态（照抄 `.github/workflows/release.yml` 的 body 块）
     const TEMPLATE_BODY: &str = "## Blink v0.25.17\n\n### 下载\n- **MSI 安装包**（`.msi`）：标准 Windows 安装程序\n- **NSIS 安装包**（`-setup.exe`）：轻量安装程序\n\n> 首次运行未签名，Windows SmartScreen 可能拦截，点击「更多信息 → 仍要运行」即可。\n\n### 更新日志\n\n新增一键自动更新功能，优化浅色主题表现。\n\n调整快捷键支持单功能键。";
@@ -1270,13 +1393,14 @@ mod tests {
             release_item("v0.25.19", false, "甲功能"),
             release_item("v0.25.18", false, "当前版本不进列表"),
         ];
-        let out = collect_pending_updates(&releases, "0.25.18");
+        let out = collect_pending_updates(&releases, "0.25.18", false);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].0, "0.25.20");
-        assert_eq!(out[1].0, "0.25.19");
-        assert!(out[0].1.contains("乙功能"));
-        assert!(!out[0].1.contains("MSI 安装包"));
-        assert!(out[0].2.ends_with("/tag/v0.25.20"));
+        assert_eq!(out[0].version, "0.25.20");
+        assert_eq!(out[1].version, "0.25.19");
+        assert!(out[0].notes.contains("乙功能"));
+        assert!(!out[0].notes.contains("MSI 安装包"));
+        assert!(out[0].release_url.ends_with("/tag/v0.25.20"));
+        assert!(!out[0].prerelease);
     }
 
     #[test]
@@ -1285,26 +1409,53 @@ mod tests {
             release_item("v0.25.18", false, "当前版本"),
             release_item("v0.25.19-beta", true, "预发布"),
         ];
-        assert!(collect_pending_updates(&releases, "0.25.18").is_empty());
-        assert!(collect_pending_updates(&[], "0.25.18").is_empty());
+        assert!(collect_pending_updates(&releases, "0.25.18", false).is_empty());
+        assert!(collect_pending_updates(&[], "0.25.18", false).is_empty());
+        assert!(collect_pending_updates(&[], "0.25.18", true).is_empty());
     }
 
-    /// 0.28.9：recent 不做版本比较——当前版本与更早版本都在内，跳过 prerelease，
-    /// 保持时间倒序，截断到 limit。
+    /// 0.31.12：包含预发布时不跳过 prerelease，并按版本号降序——接口列表按创建
+    /// 时间排序，正式热修（0.25.20）可以晚于更高的 beta（0.26.0-beta.1）发布。
     #[test]
-    fn recent_updates_includes_current_and_older_in_api_order() {
+    fn pending_updates_inclusive_keeps_prereleases_sorted_by_version() {
+        let releases = vec![
+            release_item("v0.25.20", false, "正式热修"),
+            release_item("v0.26.0-beta.1", true, "下一个大版本预览"),
+            release_item("v0.25.19", false, "甲功能"),
+            release_item("v0.25.18-beta", true, "低于当前的预发布"),
+            release_item("v0.25.18", false, "当前版本"),
+        ];
+        let out = collect_pending_updates(&releases, "0.25.18", true);
+        let versions: Vec<&str> = out.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["0.26.0-beta.1", "0.25.20", "0.25.19"]);
+        assert!(out[0].prerelease, "预发布标记透传给前端打标签");
+        assert!(!out[1].prerelease);
+
+        // 对照：稳定模式仍是接口顺序且不含预发布
+        let stable = collect_pending_updates(&releases, "0.25.18", false);
+        let versions: Vec<&str> = stable.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["0.25.20", "0.25.19"]);
+    }
+
+    /// 0.28.9：recent 不做版本比较——当前版本与更早版本都在内，保持时间倒序，
+    /// 截断到 limit。0.31.12：预发布条目保留并带 prerelease 标记——「更新日志」
+    /// 是发布历史，预发布版上的用户也要能看到自己这一版。
+    #[test]
+    fn recent_updates_includes_current_older_and_prereleases_in_api_order() {
         let releases = vec![
             release_item("v0.25.20", false, "乙功能"),
-            release_item("v0.25.21-beta", true, "预发布不进列表"),
+            release_item("v0.25.21-beta", true, "预发布"),
             release_item("v0.25.19", false, "当前版本日志"),
             release_item("v0.25.18", false, "更早版本"),
         ];
         let out = collect_recent_updates(&releases, 5);
-        let versions: Vec<&str> = out.iter().map(|(v, _, _)| v.as_str()).collect();
-        assert_eq!(versions, ["0.25.20", "0.25.19", "0.25.18"]);
-        assert!(out[1].1.contains("当前版本日志"));
-        assert!(!out[0].1.contains("MSI 安装包"), "模板段应被过滤");
-        assert!(out[2].2.ends_with("/tag/v0.25.18"));
+        let versions: Vec<&str> = out.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["0.25.20", "0.25.21-beta", "0.25.19", "0.25.18"]);
+        assert!(out[1].prerelease, "预发布标记透传给前端打标签");
+        assert!(!out[0].prerelease);
+        assert!(out[2].notes.contains("当前版本日志"));
+        assert!(!out[0].notes.contains("MSI 安装包"), "模板段应被过滤");
+        assert!(out[3].release_url.ends_with("/tag/v0.25.18"));
     }
 
     /// 0.28.9：recent 截断到 limit（超出部分丢弃），空列表返回空。
@@ -1314,8 +1465,44 @@ mod tests {
             .map(|i| release_item(&format!("v0.25.{:02}", 30 - i), false, "x"))
             .collect();
         assert_eq!(collect_recent_updates(&releases, 5).len(), 5);
-        assert_eq!(collect_recent_updates(&releases, 5)[0].0, "0.25.30");
+        assert_eq!(collect_recent_updates(&releases, 5)[0].version, "0.25.30");
         assert!(collect_recent_updates(&[], 5).is_empty());
+    }
+
+    /// 0.31.12：updater 清单地址——不指定目标走 latest（只代表正式版），指定预发布
+    /// 版本按 tag 取；版本号过 semver 校验后才拼进 URL。预发布段的写法不受限
+    /// （打包阶段才要求数字版本号，见 release.yml）。
+    #[test]
+    fn updater_manifest_endpoint_by_target() {
+        let repo = "https://github.com/chenbihao/blink";
+        assert_eq!(
+            updater_manifest_endpoint(repo, None).unwrap(),
+            "https://github.com/chenbihao/blink/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            updater_manifest_endpoint(repo, Some("0.28.0-beta.1")).unwrap(),
+            "https://github.com/chenbihao/blink/releases/download/v0.28.0-beta.1/latest.json"
+        );
+        assert_eq!(
+            updater_manifest_endpoint(repo, Some("0.28.0-1")).unwrap(),
+            "https://github.com/chenbihao/blink/releases/download/v0.28.0-1/latest.json"
+        );
+        for bad in ["", "../latest", "0.28.0/latest.json", "v0.28.0", "0.28.0 beta"] {
+            assert!(updater_manifest_endpoint(repo, Some(bad)).is_err(), "应拒绝：{bad:?}");
+        }
+    }
+
+    /// 0.31.12：取回的清单版本必须等于所选目标（按 SemVer 优先级比较）。
+    #[test]
+    fn manifest_must_match_selected_target() {
+        assert!(manifest_matches_target("0.28.0-beta.1", "0.28.0-beta.1"));
+        assert!(
+            manifest_matches_target("0.28.0-beta.1+build.5", "0.28.0-beta.1"),
+            "build metadata 不参与比较"
+        );
+        assert!(!manifest_matches_target("0.28.0", "0.28.0-beta.1"));
+        assert!(!manifest_matches_target("0.28.0-beta.2", "0.28.0-beta.1"));
+        assert!(!manifest_matches_target("not-semver", "0.28.0-beta.1"));
     }
 
     // ── 0.27.4 主链/镜像降级（本地 TcpListener 桩，沿用 wire_tests 手法）──────
@@ -1396,19 +1583,87 @@ mod tests {
         let (addr, _) = spawn_http_stub(vec![(200, releases)]);
         let url = format!("http://{addr}/repos/o/r/releases?per_page=10");
 
-        let out = super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3")
+        let out = super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", false)
             .await
             .expect("主链应成功");
         assert!(out.has_update);
         assert_eq!(out.latest_version, "0.27.4");
+        assert!(!out.latest_is_prerelease);
         assert!(out.release_notes.contains("主链更新日志"));
         assert_eq!(out.updates.len(), 1, "只有 0.27.4 > 0.27.3");
-        // recent 含当前版本（0.27.3）且不做版本比较，跳过 prerelease
+        // recent 含当前版本（0.27.3）且不做版本比较；预发布条目保留（0.31.12）
         let recent_versions: Vec<&str> =
-            out.recent_updates.iter().map(|(v, _, _)| v.as_str()).collect();
-        assert_eq!(recent_versions, ["0.27.4", "0.27.3"]);
+            out.recent_updates.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(recent_versions, ["0.27.4", "0.27.5-beta", "0.27.3"]);
+        assert!(out.recent_updates[1].prerelease);
         assert!(!out.degraded);
         assert!(out.error.is_none());
+    }
+
+    /// 0.31.12：包含预发布——最新版取版本号最高者（不是接口第一条），待更新列表
+    /// 按版本号降序；同一份返回在稳定模式下结果不变。
+    #[tokio::test]
+    async fn main_chain_inclusive_picks_highest_version() {
+        // 正式热修（0.27.4）晚于更高的 beta（0.28.0-beta.1）发布，排在接口第一条
+        let releases = serde_json::json!([
+            release_item("v0.27.4", false, "正式热修"),
+            release_item("v0.28.0-beta.1", true, "预发布说明"),
+            release_item("v0.27.3", false, "上一版"),
+        ])
+        .to_string();
+        let (addr, _) = spawn_http_stub(vec![(200, releases.clone())]);
+        let url = format!("http://{addr}/repos/o/r/releases?per_page=10");
+
+        let out = super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", true)
+            .await
+            .expect("主链应成功");
+        assert!(out.has_update);
+        assert_eq!(out.latest_version, "0.28.0-beta.1");
+        assert!(out.latest_is_prerelease);
+        assert!(out.release_notes.contains("预发布说明"));
+        assert!(out.release_url.ends_with("/tag/v0.28.0-beta.1"));
+        let pending: Vec<&str> = out.updates.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(pending, ["0.28.0-beta.1", "0.27.4"], "按版本号降序，不是接口顺序");
+
+        let (addr, _) = spawn_http_stub(vec![(200, releases)]);
+        let url = format!("http://{addr}/repos/o/r/releases?per_page=10");
+        let stable = super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", false)
+            .await
+            .expect("主链应成功");
+        assert_eq!(stable.latest_version, "0.27.4");
+        assert!(!stable.latest_is_prerelease);
+        let pending: Vec<&str> = stable.updates.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(pending, ["0.27.4"], "稳定模式不含预发布");
+    }
+
+    /// 0.31.12：已在预发布版上——稳定模式不被更低的正式版打扰（已是最新），
+    /// 包含预发布能找到下一个 beta。
+    #[tokio::test]
+    async fn main_chain_on_prerelease_build() {
+        let releases = serde_json::json!([
+            release_item("v0.28.0-beta.2", true, "下一个 beta"),
+            release_item("v0.28.0-beta.1", true, "当前版本"),
+            release_item("v0.27.4", false, "更低的正式版"),
+        ])
+        .to_string();
+
+        let (addr, _) = spawn_http_stub(vec![(200, releases.clone())]);
+        let url = format!("http://{addr}/repos/o/r/releases");
+        let stable = super::check_via_github_api(&stub_client(), &url, "o/r", "0.28.0-beta.1", false)
+            .await
+            .expect("主链应成功");
+        assert!(!stable.has_update, "正式版 0.27.4 低于当前预发布版");
+        assert_eq!(stable.latest_version, "0.27.4");
+        assert!(stable.updates.is_empty());
+
+        let (addr, _) = spawn_http_stub(vec![(200, releases)]);
+        let url = format!("http://{addr}/repos/o/r/releases");
+        let inclusive = super::check_via_github_api(&stub_client(), &url, "o/r", "0.28.0-beta.1", true)
+            .await
+            .expect("主链应成功");
+        assert!(inclusive.has_update);
+        assert_eq!(inclusive.latest_version, "0.28.0-beta.2");
+        assert!(inclusive.latest_is_prerelease);
     }
 
     /// 主链非 2xx / 坏 JSON → Err（由调用方决定降级）。
@@ -1416,11 +1671,11 @@ mod tests {
     async fn main_chain_non_2xx_and_bad_json_return_err() {
         let (addr, _) = spawn_http_stub(vec![(404, "{}".to_string())]);
         let url = format!("http://{addr}/releases");
-        assert!(super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3").await.is_err());
+        assert!(super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", false).await.is_err());
 
         let (addr2, _) = spawn_http_stub(vec![(200, "not json".to_string())]);
         let url2 = format!("http://{addr2}/releases");
-        assert!(super::check_via_github_api(&stub_client(), &url2, "o/r", "0.27.3").await.is_err());
+        assert!(super::check_via_github_api(&stub_client(), &url2, "o/r", "0.27.3", true).await.is_err());
     }
 
     /// 镜像降级：latest.json 只判版本，notes 空、updates 空、degraded 未置位
@@ -1441,6 +1696,7 @@ mod tests {
             .expect("镜像应成功");
         assert!(out.has_update);
         assert_eq!(out.latest_version, "0.27.4");
+        assert!(!out.latest_is_prerelease, "镜像清单是 latest，只代表正式版");
         assert!(out.release_notes.is_empty(), "镜像降级不提供更新说明");
         assert!(out.updates.is_empty(), "latest.json 无多版本列表");
         assert!(!out.degraded, "degraded 由调用方置位");

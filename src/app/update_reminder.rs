@@ -362,6 +362,7 @@ pub(crate) fn check_result_items(
 /// 启动后台静默检查：延迟 ≥2min 首查（绝不进启动热路径），此后每 1h 醒来一次、
 /// 按 24h 节流判定是否真查；失败仅 warn 日志，零 UI 打扰。
 /// 请求走 `perform_update_check`（reqwest + 全局代理），与设置页手动检查同链路。
+/// 只看正式版（0.31.12）：预发布版仅由设置页「检查预发布版」按需查询，不进提醒状态。
 pub fn spawn_background_task(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let params = BackgroundParams::default();
@@ -371,7 +372,7 @@ pub fn spawn_background_task(app: tauri::AppHandle) {
             if should_check(&state, unix_now(), params.throttle) {
                 tracing::debug!("update_reminder: 后台静默检查开始");
                 let outcome =
-                    crate::app::commands::perform_update_check(&app).await;
+                    crate::app::commands::perform_update_check(&app, false).await;
                 if let Some(err) = &outcome.error {
                     tracing::warn!(error = %err, "update_reminder: 后台检查更新失败（不打扰用户）");
                 } else if outcome.has_update {
@@ -507,6 +508,7 @@ mod tests {
             has_update: false,
             current_version: "0.26.20".into(),
             latest_version: "0.26.20".into(),
+            latest_is_prerelease: false,
             release_url: String::new(),
             release_notes: String::new(),
             updates: Vec::new(),

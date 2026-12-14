@@ -435,6 +435,16 @@ body {
     color: var(--accent);
 }
 
+/* 0.31.12：预发布标签——与版本号同排的轻量描边，强调色区分，不用斜体 */
+.release-notes-version-tag-prerelease {
+    padding: 0 var(--space-xs);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-sm);
+    font-size: var(--text-sm);
+    font-weight: 400;
+    color: var(--accent);
+}
+
 /* 0.26.19：开源与许可声明展开区——正文断行（不套 .setting-row .value 的
    mono/break-all，那是版本号与路径的样式）；许可全文 pre 保留原文排版，
    高度有界可滚动；落地路径是磁盘位置，mono 展示合理 */

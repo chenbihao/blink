@@ -9,6 +9,7 @@
  * 0.25.19：更新日志多版本分组展示（跳版升级时从新到旧列出全部待更新版本）
  * 0.26.19：新增「开源与许可」声明入口（get_license_notices，含托管 Everything 官方 License.txt 全文）
  * 0.28.9：新增「更新日志」按钮（recent_updates 最近发布列表，随时可看不依赖有新版本）
+ * 0.31.12：新增「检查预发布版」按钮——检查与安装预发布版；「更新日志」列出预发布版并打标签
  */
 import {invoke, listen, normalizeError} from "../../shared/tauri.js";
 import {EVENTS} from "../../shared/event-names.js";
@@ -17,6 +18,7 @@ import {t} from "../../i18n/index.js";
 import {navigateSettings} from "../navigation.js";
 import {saveConfig} from "../../shared/config-keys.js";
 import {initDeveloperMode} from '../developer-mode.js';
+import {checkArgs, installArgs, statusLine} from "./about-update.js";
 
 /**
  * 初始化关于 Tab
@@ -170,9 +172,15 @@ async function loadAboutInfo() {
  *
  * 0.28.9 新增「更新日志」按钮：随时展开最近发布条目（含当前版本），
  * 数据来自同一次 check_update 的 recent_updates，无额外请求。
+ *
+ * 0.31.12 新增「检查预发布版」：与「检查更新」共用 check_update，只是把预发布版
+ * 纳入候选（checkArgs）。选中预发布版时「一键更新」带上目标版本（installArgs），
+ * 后端按 tag 取清单。本次运行内的自动检查与「更新日志」补查沿用最近一次检查的
+ * 范围；各路检查以序号定序，过期响应丢弃（spec-frontend §5.1）。
  */
 function initCheckUpdate() {
     const btn = document.getElementById("about-check-update");
+    const preBtn = document.getElementById("about-check-prerelease");
     const updateEl = document.getElementById("about-update");
     const notesEl = document.getElementById("about-release-notes");
     const notesBtn = document.getElementById("about-view-notes");
@@ -216,9 +224,12 @@ function initCheckUpdate() {
     /**
      * 执行一次检查并渲染结果（手动按钮与 tab 激活自动检查共用渲染函数
      * `renderCheckResult`；此处负责按钮态与区域重置）。
-     * @returns {Promise<void>}
+     * @param {{includePrerelease?: boolean}} [opts]
+     * @returns {Promise<boolean>} 结果是否已落地；被后发起的检查取代时为 false
      */
-    async function runCheck() {
+    async function runCheck({includePrerelease = false} = {}) {
+        const seq = ++checkSeq;
+        lastCheckInclusive = includePrerelease;
         updateEl.hidden = false;
         updateEl.textContent = "…";
         notesMode = null;
@@ -229,11 +240,15 @@ function initCheckUpdate() {
         if (installBtn) installBtn.hidden = true;
         if (progressEl) progressEl.hidden = true;
         try {
-            renderCheckResult(await invoke("check_update"));
+            const r = await invoke("check_update", checkArgs(includePrerelease));
+            if (seq !== checkSeq) return false;
+            renderCheckResult(r);
         } catch (e) {
+            if (seq !== checkSeq) return false;
             updateEl.textContent = "检查失败";
             console.error("check_update failed:", e);
         }
+        return true;
     }
 
     btn.addEventListener("click", async () => {
@@ -242,6 +257,17 @@ function initCheckUpdate() {
             await runCheck();
         } finally {
             btn.disabled = false;
+        }
+    });
+
+    // 「检查预发布版」（0.31.12）：把预发布版纳入候选，找到更高的预发布版时
+    // 「一键更新」安装的就是这里展示的那一版
+    preBtn?.addEventListener("click", async () => {
+        preBtn.disabled = true;
+        try {
+            await runCheck({includePrerelease: true});
+        } finally {
+            preBtn.disabled = false;
         }
     });
 
@@ -256,8 +282,9 @@ function initCheckUpdate() {
         }
         notesBtn.disabled = true;
         try {
-            // 本会话还没查过才补查；已有结果（含失败）直接如实展示，不重复打 API
-            if (!lastCheckResult) await runCheck();
+            // 本会话还没查过才补查（沿用最近一次检查的范围）；已有结果（含失败）
+            // 直接如实展示，不重复打 API。补查被后发起的检查取代时不渲染
+            if (!lastCheckResult && !await runCheck({includePrerelease: lastCheckInclusive})) return;
             if (notesEl) renderRecentNotes(notesEl, lastCheckResult);
             notesMode = "recent";
         } finally {
@@ -272,7 +299,7 @@ function initCheckUpdate() {
             updateEl.textContent = t("about.update.preparing");
             if (progressEl) progressEl.hidden = true;
             try {
-                const r = await invoke("install_update");
+                const r = await invoke("install_update", installArgs(lastCheckResult));
                 if (r.status === "no_update") {
                     // 检查展示与点击之间版本状态可能变化（如已装新版）
                     updateEl.textContent = t("about.update.latest");
@@ -307,6 +334,18 @@ let lastAutoCheckAt = 0;
 let lastCheckResult = null;
 
 /**
+ * 本会话最近一次检查是否包含预发布版（0.31.12）：tab 激活自动检查与「更新日志」
+ * 补查沿用这个范围，点过「检查预发布版」后切回关于页不会回落成「已是最新」。
+ */
+let lastCheckInclusive = false;
+
+/**
+ * 检查序号（0.31.12）：两个检查按钮、tab 激活自动检查与「更新日志」补查可能并发，
+ * 而两种范围的结果不同，只接受最新一次发起的响应。
+ */
+let checkSeq = 0;
+
+/**
  * 日志区当前展示模式：null = 收起；"pending" = 检查发现更新后的待更新版本
  * 分组；"recent" = 「更新日志」按钮展开的最近发布列表。
  */
@@ -316,6 +355,7 @@ let notesMode = null;
  * 关于 tab 激活钩子（settings/index.js tab 切换回调；设置页窗口预热后 init
  * 也会执行，故不能在 initAboutTab 里直接检查——那等于应用启动即查）。
  * 「自动检查更新」关闭时不自动跑（用户仍可点手动按钮）。
+ * 范围沿用本会话最近一次检查（0.31.12）；迟到的响应按序号丢弃。
  */
 export function onAboutTabActivated() {
     const toggle = document.getElementById("about-auto-check");
@@ -323,8 +363,11 @@ export function onAboutTabActivated() {
     const now = Date.now();
     if (now - lastAutoCheckAt < AUTO_CHECK_MIN_INTERVAL_MS) return;
     lastAutoCheckAt = now;
-    invoke("check_update").then((r) => {
-        renderCheckResult(r);
+    const includePrerelease = lastCheckInclusive;
+    const seq = ++checkSeq;
+    invoke("check_update", checkArgs(includePrerelease)).then((r) => {
+        if (seq !== checkSeq) return;
+        renderCheckResult(r, {includePrerelease});
     }).catch((e) => {
         // 静默自动检查失败不打扰（与手动按钮的显式错误展示区分）
         console.debug("about tab auto check failed:", e);
@@ -335,8 +378,10 @@ export function onAboutTabActivated() {
  * 把 check_update 结果渲染到关于 tab（手动按钮与 tab 激活自动检查共用）。
  * 手动路径的按钮禁用/区域重置由各自调用方处理，此处只渲染结果；
  * 非新版路径收起 release notes（防上次检查的旧内容残留）。
+ * @param {object} r check_update 结果
+ * @param {{includePrerelease?: boolean}} [opts] 本次检查的范围，决定状态行的标注
  */
-function renderCheckResult(r) {
+function renderCheckResult(r, {includePrerelease = lastCheckInclusive} = {}) {
     const updateEl = document.getElementById("about-update");
     const notesEl = document.getElementById("about-release-notes");
     const installBtn = document.getElementById("about-install-update");
@@ -344,24 +389,25 @@ function renderCheckResult(r) {
     if (!updateEl) return;
     lastCheckResult = r;
     updateEl.hidden = false;
-    // 0.27.4：镜像降级（主站不可达、镜像判出版本）时追加说明，如实标注
-    const degradedHint = r.degraded ? t("about.update.degraded") : "";
     if (r.error) {
         updateEl.textContent = friendlyUpdateError(r.error);
         notesMode = null;
-    } else if (r.has_update) {
-        // .external-link + data-url 走统一外链委托（外部浏览器打开）；
-        // .about-update-link 套用项目统一超链样式（accent 色）
-        const link = r.release_url
-            ? ` · <a href="#" class="external-link about-update-link" data-url="${r.release_url}">查看</a>`
-            : "";
-        updateEl.innerHTML = `新版本 ${r.latest_version} 可用${degradedHint}${link}`;
-        if (installBtn) installBtn.hidden = false;
-        renderUpdateNotes(notesEl, r);
-        notesMode = "pending";
     } else {
-        updateEl.textContent = `已是最新版本（${r.current_version}）${degradedHint}`;
-        notesMode = null;
+        const {text, url} = statusLine(r, {includePrerelease});
+        if (r.has_update) {
+            // .external-link + data-url 走统一外链委托（外部浏览器打开）；
+            // .about-update-link 套用项目统一超链样式（accent 色）
+            const link = url
+                ? ` · <a href="#" class="external-link about-update-link" data-url="${url}">查看</a>`
+                : "";
+            updateEl.innerHTML = `${text}${link}`;
+            if (installBtn) installBtn.hidden = false;
+            renderUpdateNotes(notesEl, r);
+            notesMode = "pending";
+        } else {
+            updateEl.textContent = text;
+            notesMode = null;
+        }
     }
     if (!r.has_update) {
         if (notesEl) notesEl.hidden = true;
@@ -410,7 +456,8 @@ function renderUpdateNotes(notesEl, r) {
     const updates = Array.isArray(r.updates) && r.updates.length
         ? r.updates
         : (r.release_notes || "").trim()
-            ? [{version: r.latest_version, notes: r.release_notes, release_url: r.release_url}]
+            ? [{version: r.latest_version, notes: r.release_notes, release_url: r.release_url,
+                prerelease: !!r.latest_is_prerelease}]
             : [];
     if (!updates.length) {
         notesEl.textContent = t("about.update.no_notes");
@@ -427,9 +474,10 @@ function renderUpdateNotes(notesEl, r) {
 
 /**
  * 「更新日志」视图（0.28.9）：渲染最近发布条目列表。
- * 数据源 recent_updates（含当前版本与更早版本）；旧响应兜底 pending updates /
+ * 数据源 recent_updates（含当前版本、更早版本与预发布）；旧响应兜底 pending updates /
  * 单条 release_notes。每版都带版本号标签（与 pending 视图不同——此处没有
- * 「新版本 x 可用」的上下文，版本号必须自含），当前版本追加「（当前）」。
+ * 「新版本 x 可用」的上下文，版本号必须自含），当前版本追加「（当前）」，
+ * 预发布版带「预发布」标签。
  */
 function renderRecentNotes(notesEl, r) {
     if (!notesEl) return;
@@ -462,7 +510,8 @@ function recentEntries(r) {
     if (Array.isArray(r.recent_updates) && r.recent_updates.length) return r.recent_updates;
     if (Array.isArray(r.updates) && r.updates.length) return r.updates;
     if ((r.release_notes || "").trim()) {
-        return [{version: r.latest_version, notes: r.release_notes, release_url: r.release_url}];
+        return [{version: r.latest_version, notes: r.release_notes, release_url: r.release_url,
+            prerelease: !!r.latest_is_prerelease}];
     }
     return [];
 }
@@ -485,6 +534,12 @@ function appendNotesSection(notesEl, u, {showTag, currentVersion} = {}) {
         tag.textContent = isCurrent ? `v${u.version}${t("about.update.current_tag")}` : `v${u.version}`;
         if (isCurrent) tag.classList.add("release-notes-version-tag-current");
         head.appendChild(tag);
+        if (u.prerelease) {
+            const badge = document.createElement("span");
+            badge.className = "release-notes-version-tag-prerelease";
+            badge.textContent = t("about.update.prerelease_badge");
+            head.appendChild(badge);
+        }
         if (u.release_url) {
             // .external-link + data-url 走统一外链委托（外部浏览器打开）
             const link = document.createElement("a");

@@ -284,7 +284,9 @@ pub async fn run_builtin_action(
     ) {
         return match id.as_str() {
             "check_update" => {
-                let outcome = crate::app::commands::perform_update_check(&app).await;
+                // 主窗口动作只看正式版；预发布版由设置页「检查预发布版」按需查询
+                let outcome =
+                    crate::app::commands::perform_update_check(&app, false).await;
                 let latest =
                     outcome.error.is_none().then(|| outcome.latest_version.clone());
                 crate::app::update_reminder::record_check_outcome(&app, latest.as_deref()).await;

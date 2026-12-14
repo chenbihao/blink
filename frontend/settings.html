@@ -2952,6 +2952,10 @@
                 <label class="setting-label" data-i18n="about.version.label">版本</label>
                 <button class="value about-version" id="about-version" type="button">—</button>
                 <button class="about-check-btn" data-i18n="about.update.check" id="about-check-update">检查更新</button>
+                <!-- 0.31.12：把预发布版纳入候选；选中预发布版时「一键更新」安装的就是展示的这一版 -->
+                <button class="about-check-btn" data-i18n="about.update.check_prerelease"
+                        data-i18n-title="about.update.check_prerelease.hint" id="about-check-prerelease"
+                        type="button">检查预发布版</button>
                 <button class="about-check-btn" data-i18n="about.update.view_notes" id="about-view-notes" type="button">更新日志</button>
                 <button class="about-check-btn about-install-btn" data-i18n="about.update.install" id="about-install-update" hidden>一键更新</button>
                 <span class="about-update" hidden id="about-update"></span>
