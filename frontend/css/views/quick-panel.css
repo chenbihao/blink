@@ -14,11 +14,14 @@
     --qp-frame-radius: var(--radius-lg);
     --qp-control-radius: var(--radius-md);
     --qp-toolbar-control: 32px;
-    /* What a card holds is drawn in proportion to its cell: 36px, 12px and
-       22px at the smallest tier. */
+    /* What a card holds is drawn in proportion to its cell: 36px at the smallest tier. A card's
+       name does not grow with the cell. At one size it takes the same share of a cell at every
+       tier, so a larger cell holds more of a long name — 5, 6 and 7 CJK characters — where a
+       name that grew with it held the same few at all three. */
     --qp-card-art: calc(36px * var(--qp-scale));
+    --qp-card-name: var(--text-xs);
+    --qp-card-small: var(--text-xs);
     --qp-card-font: calc(var(--text-sm) * var(--qp-scale));
-    --qp-card-small: calc(var(--text-xs) * var(--qp-scale));
     /* The strip an area's heading takes off the top of its rect. Half a cell
        leaves its cells on the grid while the heading stays a single line. */
     --qp-group-head: calc(var(--qp-cell) * 0.5);
@@ -34,6 +37,8 @@
     --qp-group: color-mix(in srgb, var(--surface) 26%, var(--bg-glass));
     --qp-raised: color-mix(in srgb, var(--surface) 55%, var(--bg));
     --qp-flyout-bg: var(--bg);
+    /* A preview lies over the grid, so it is drawn a step above the panel's own ground. */
+    --qp-preview-bg: var(--qp-group);
     --qp-tab-active-bg: var(--bg);
     --qp-surface-blur: none;
 }
@@ -52,8 +57,16 @@
     --qp-sidebar-width: 216px;
 }
 
+/* A chosen tab sits above the strip it is in. In a light theme the panel's own colour is the
+   lighter one and does that as it is; in a dark theme it is darker than the strip, so there the
+   tab takes the surface the glass state draws it with. The shade is on the root (theme.js). */
+[data-theme-shade="dark"] {
+    --qp-tab-active-bg: color-mix(in srgb, var(--surface) 64%, var(--bg-glass));
+}
+
 .qp-document[data-glass-active] {
     --qp-flyout-bg: color-mix(in srgb, var(--bg) 60%, transparent);
+    --qp-preview-bg: color-mix(in srgb, var(--bg) 60%, transparent);
     --qp-tab-active-bg: color-mix(in srgb, var(--surface) 64%, transparent);
     --qp-surface-blur: var(--blur-glass);
 }
@@ -137,7 +150,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     max-width: 132px;
     padding: 3px var(--space-sm) !important;
     font-size: var(--text-sm) !important;
-    color: var(--text-muted);
+    color: var(--text-sub);
     border-radius: calc(var(--qp-control-radius) - 2px) !important;
 }
 .qp-workspace-tab span {
@@ -161,7 +174,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     min-width: 28px !important;
     min-height: 28px !important;
     padding: 4px !important;
-    color: var(--text-muted);
+    color: var(--text-sub);
 }
 .qp-workspace-add:hover { color: var(--text); }
 
@@ -189,9 +202,6 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-toolbar button { min-width: var(--qp-toolbar-control); min-height: var(--qp-toolbar-control); }
 .qp-toolbar button .icon { flex: none; width: 15px; height: 15px; }
 .qp-toolbar button:focus-visible { outline-offset: 2px; }
-.qp-toolbar .qp-primary { color: var(--text); font-weight: 600; }
-.qp-toolbar .qp-primary .icon { color: var(--accent); }
-.qp-toolbar .qp-primary:not(:disabled):hover { background: var(--surface); }
 .qp-toolbar :is(
     #sidebar-toggle[aria-expanded="true"], #options-button[data-locked], #options-button[data-on-top],
     #options-button:has(+ .qp-options:popover-open)
@@ -206,6 +216,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     border-radius: var(--qp-control-radius);
     box-shadow: 0 var(--space-sm) var(--space-xl) color-mix(in srgb, var(--shadow) 70%, transparent);
 }
+.qp-preview-pane { background: var(--qp-preview-bg); }
 
 .qp-options {
     position: fixed;
@@ -246,6 +257,22 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     min-height: 100%;
     overflow: clip;
     user-select: none;
+}
+
+/* How to put the first thing on an empty board, said on the board itself. It is no control:
+   the way in is the menu of the place the pointer is on. */
+.qp-empty {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    padding: var(--space-lg);
+    color: var(--text-sub);
+    font-size: var(--text-sm);
+    line-height: var(--leading-relaxed);
+    text-align: center;
+    pointer-events: none;
 }
 
 .qp-grid:has(> .qp-preview),
@@ -381,7 +408,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
-    font-size: var(--qp-card-font);
+    font-size: var(--qp-card-name);
     line-height: 1.15;
 }
 .qp-card .qp-card-state { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: var(--qp-card-small); color: var(--warning); line-height: 1; }
@@ -576,29 +603,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     border-radius: 50%;
     background: var(--warning);
 }
-#dock .qp-card::after {
-    content: attr(data-dock-label);
-    display: none;
-    position: absolute;
-    z-index: var(--z-dropdown);
-    inset: auto auto 100% 50%;
-    translate: -50% 0;
-    inline-size: max-content;
-    max-inline-size: min(144px, 40vw);
-    padding: var(--space-2xs) var(--space-sm);
-    border: 1px solid var(--qp-line);
-    border-radius: var(--qp-control-radius);
-    color: var(--text);
-    background: var(--bg);
-    box-shadow: 0 3px 10px var(--shadow);
-    font-size: var(--text-sm);
-    white-space: normal;
-    overflow-wrap: anywhere;
-    pointer-events: none;
-}
-.qp-dock-row:not(.qp-dragging, :has(#overflow:popover-open)) #dock .qp-card:is(:hover, :focus-visible)::after { display: block; }
-#dock .qp-dock-slot:first-child:not(:last-child) .qp-card::after { left: 0; translate: none; }
-#dock .qp-dock-slot:last-child:not(:first-child) .qp-card::after { left: auto; right: 0; translate: none; }
+/* A Dock card's name is not drawn here: name-label.js says it, as it says every name. */
 
 .qp-dock-slot .qp-card-art {
     transition: transform var(--transition-fast) ease;
@@ -854,7 +859,6 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-drop-details small { color: var(--text-sub); }
 
 @media (max-width: 470px) {
-    .qp-toolbar > button span { display: none; }
     .qp-title { font-size: var(--text-base); }
     .qp-feedback { gap: var(--space-xs); }
 }
@@ -871,6 +875,32 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-segmented button { flex: 1; border-radius: 0; }
 .qp-segmented button + button { border-left: 1px solid var(--qp-line); }
 .qp-segmented button[aria-pressed="true"] { color: var(--accent); background: var(--accent-bg); }
+
+/* A name, said by the panel where the pointer rests or the keyboard is (name-label.js): a card's
+   in full where it shows an ellipsis, a button's where it has no text of its own. A manual
+   popover, so it is over a dialog or a flyout as well; where it goes is set by the script. */
+.qp-label:popover-open {
+    position: fixed;
+    inset: auto;
+    z-index: var(--z-toast);
+    box-sizing: border-box;
+    margin: 0;
+    padding: var(--space-2xs) var(--space-sm);
+    max-inline-size: min(240px, calc(100vw - 2 * var(--qp-gutter)));
+    border: 1px solid var(--qp-line);
+    border-radius: var(--qp-control-radius);
+    color: var(--text);
+    background: var(--qp-flyout-bg);
+    backdrop-filter: var(--qp-surface-blur);
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--shadow) 70%, transparent);
+    font-size: var(--text-sm);
+    font-style: normal;
+    line-height: var(--leading-snug);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: visible;
+    pointer-events: none;
+}
 
 /* Inline rename */
 .qp-inline-input {

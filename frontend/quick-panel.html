@@ -17,7 +17,6 @@
             <button type="button" class="qp-workspace-add" id="workspace-add"></button>
         </nav>
         <div class="qp-toolbar-spacer" data-tauri-drag-region></div>
-        <button type="button" id="add"></button>
         <button type="button" id="sidebar-toggle" hidden aria-controls="sidebar"></button>
         <button type="button" id="options-button" popovertarget="options"></button>
         <div class="qp-options" id="options" popover="auto">
@@ -30,6 +29,7 @@
                 </div>
             </div>
             <button type="button" id="match" hidden></button>
+            <button type="button" id="options-add"></button>
             <button type="button" id="group"></button>
             <button type="button" id="lock"></button>
             <button type="button" id="keep-on-top"></button>
@@ -82,6 +82,9 @@
         <div class="qp-overflow" id="overflow" popover="auto"></div>
     </footer>
 </div>
+<!-- The name of what is rested on or reached by the keyboard, placed by name-label.js. A manual
+     popover: in the top layer, over a dialog or a flyout too, and closed by nothing but us. -->
+<div class="qp-label" id="label" popover="manual" role="tooltip"></div>
 <dialog class="qp-dialog" id="dialog" aria-labelledby="dialog-title">
     <form id="form">
         <h2 id="dialog-title"></h2>

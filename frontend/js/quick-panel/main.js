@@ -19,6 +19,7 @@ import {createFolders} from "./folders.js";
 import {cancelEdit, editInline, isEditing} from "./inline-edit.js";
 import {placeLabel, undoLabel} from "./labels.js";
 import {density} from "./density.js";
+import {hideLabel} from "./name-label.js";
 import {
     activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members, workspaceView,
 } from "./layout.js";
@@ -578,6 +579,8 @@ function dismiss() {
     opening.clear();
     view.feedback("");
     view.recovery(null);
+    // Shown when the panel was hidden, a name would be there when it is shown again.
+    hideLabel();
 }
 
 window.hideQuickPanel = dismiss;
@@ -719,7 +722,6 @@ async function setDensity(name) {
     }
 }
 
-view.byId("add").addEventListener("click", () => dialogs.pickTarget());
 view.workspaceAdd?.addEventListener("click", () => void createWorkspace());
 view.workspaceTabs?.addEventListener("click", event => {
     const tab = event.target.closest(".qp-workspace-tab");
@@ -744,7 +746,8 @@ view.options.addEventListener("click", event => {
     if (!action) return;
     view.options.hidePopover();
     view.optionsButton.focus({preventScroll: true});
-    if (action === "group") dialogs.groupRect(null, "create");
+    if (action === "options-add") dialogs.pickTarget();
+    else if (action === "group") dialogs.groupRect(null, "create");
     else if (action === "lock") void lock();
     else if (action === "keep-on-top") void toggleOnTop();
     else if (action === "match") dialogs.matchAll(matchable(layout, failed));

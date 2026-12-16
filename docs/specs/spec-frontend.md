@@ -215,6 +215,19 @@
 
 **视觉配色**：所有 icon 走 `stroke: currentColor`，父容器 `color: var(--accent)` 让图标跟随主题主色自动变色。尺寸特例（chord-screenshot `.tool-btn .icon` 16px、ai-icon-badge 14px）按需 override，不破坏默认 1em。
 
+### 4.3 名称提示统一走 name-label（强制）
+
+**唯一真源**：`frontend/js/quick-panel/name-label.js` + `.qp-label`（`frontend/css/views/quick-panel.css`）。**工作台里不给元素写 `title`**：浏览器原生提示不跟主题、有延迟、样式突兀，一律由面板自己的名称提示代替。其他窗口若要接入，沿用这同一模块，不另写一套。0.31.13 落地，取舍见 [0.31 §5.14](../phases/0.31-content-actions.md)。
+
+| 场景 | 做法 | 反面 |
+|---|---|---|
+| 给元素名称 | `setLabel(el, text)`；`view.js::button()` 已内置，没有可见文字的按钮自动带名称 | `el.title = …` |
+| 位置 | 默认在目标下方居中，贴边内收，底部放不下翻到上方；Dock 的名称在图标上方 | 挂在卡片上的伪元素（被网格裁切），或普通定位层（被模态对话框盖住） |
+| 时机 | 指针停留 350ms 才显示；键盘焦点为 `:focus-visible` 时立即显示；拖动、按下、滚动、缩放、收起时收起 | 一悬停就弹 |
+| 已有悬停预览的列表 | 不设名称提示（右栏的钉图与便签卡片） | 再叠一层名称盖住相邻卡片 |
+
+**实现约束**：名称节点是 `popover="manual"`，进顶层，不被任何容器裁切，也不参与自动关闭；`name-label.js` 不导入 `view.js`（后者导入它），避免循环导入。定位是纯函数 `placeLabel`，有单测。显隐用 popover 的开合，不做 `opacity` 过渡（§3.4）。
+
 ---
 
 ## 第五层：交互铁则
@@ -403,6 +416,7 @@
 - [ ] 新元素出现/消失时布局有跳变？→ 改行内叠加或固定位置
 - [ ] 键位提示走 `kbd.js::renderKey/renderCombo`？自己拼字符串 → ❌
 - [ ] UI 占位走 Lucide sprite？塞 emoji → ❌
+- [ ] 工作台里写了 `title`，或给已有悬停预览的列表又叠了名称提示？→ 改 `setLabel` / 去掉 ❌（§4.3）
 - [ ] 异步回流校验了版本/id？裸 `innerHTML` → ❌
 - [ ] 追加占位/中间态前检查同 seq 真结果是否已到达？假设 invoke 先于事件 → ❌（§5.1）
 - [ ] 跨窗口异步任务持有自有数据快照与 epoch？窗口隐藏后还读 DOM Canvas → ❌

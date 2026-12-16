@@ -120,7 +120,7 @@ test("a review goes through the cards together and binds what was chosen in one 
     const manual = rows()[2].querySelector(".qp-match-manual");
     assert.equal(manual.hidden, false);
     assert.equal(manual.querySelector("input") != null, true);
-    assert.deepEqual([...manual.querySelectorAll("button")].map(button => button.title).slice(-3),
+    assert.deepEqual([...manual.querySelectorAll("button")].map(button => button.getAttribute("aria-label")).slice(-3),
         ["应用快捷方式", "文件", "文件夹"]);
     named(manual, "文件").emit("click", {});
     await settle();

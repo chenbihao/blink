@@ -223,8 +223,9 @@ function page() {
         parent.append(node);
         return node;
     };
-    for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "add", "group", "lock",
-        "title", "close", "keep-on-top", "match"]) {
+    // `label` is the name of what is rested on (name-label.js): a manual popover, closed until drawn.
+    for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "options-add", "group",
+        "lock", "title", "close", "keep-on-top", "match", "label"]) {
         element(id);
     }
     element("title-text", "span", byId.get("title"));
@@ -321,6 +322,8 @@ export function installPanel() {
             }
         },
         window: globalThis, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
+        // What the panel listens for on the window itself (a resize): nothing reaches it here.
+        addEventListener() {},
         requestAnimationFrame: () => 0,
         cancelAnimationFrame: () => {},
     });

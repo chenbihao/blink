@@ -158,12 +158,14 @@ test("when the notice changes, is cleared or is acted on under the keyboard, the
     feedback("");
     assert.equal(document.activeElement, origin);
 
-    // Where it came from is gone: the layout's own way in takes it.
+    // Where it came from is gone: the layout's own way in takes it — what comes first on the board.
+    const first = card(9);
+    first.tabIndex = 0;
     origin.remove();
     feedback("已移除快捷方式", [["撤销", () => {}]]);
     byId("status-actions").firstElementChild.focus();
     feedback("");
-    assert.equal(document.activeElement, byId("add"));
+    assert.equal(document.activeElement, first);
 });
 
 test("why the layout cannot be worked on stays above it with the way back, and does not go by itself", t => {
@@ -181,11 +183,13 @@ test("why the layout cannot be worked on stays above it with the way back, and d
     restore.emit("click");
     assert.equal(restorations, 10, "only the handler drawn last is on it");
 
-    // Nothing to do here but restart or upgrade.
+    // Nothing to do here but restart or upgrade. No board is on show and none can be read: with
+    // nothing to land on, the keyboard goes to what the toolbar still can.
+    byId("grid").replaceChildren();
     restore.focus();
     recovery({message: "此布局需要更新版本的 Blink。", action: null});
     assert.deepEqual([banner.hidden, byId("recovery-message").textContent, restore.hidden], [false, "此布局需要更新版本的 Blink。", true]);
-    assert.equal(document.activeElement, byId("add"));
+    assert.equal(document.activeElement, byId("options-button"));
     recovery(null);
     assert.equal(banner.hidden, true, "read again and well: the strip goes");
 });

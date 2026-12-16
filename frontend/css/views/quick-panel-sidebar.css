@@ -87,7 +87,9 @@
     text-overflow: ellipsis;
 }
 .qp-sidebar-card-text strong { font-size: var(--text-sm); font-weight: 600; }
-.qp-image-card small { color: var(--text-sub); }
+/* Said at the text's own smallest size: left to itself, a `small` falls to the browser's
+   default, smaller than any size the panel sets. */
+.qp-sidebar-card-text small { color: var(--text-sub); font-size: var(--text-xs); }
 .qp-window .qp-add-note { width: 100%; margin-bottom: var(--space-xs); font-size: var(--text-sm); }
 .qp-window .qp-note-card {
     min-height: 50px;
@@ -96,6 +98,12 @@
     border-inline-start: 2px solid var(--sticky-border);
 }
 .qp-window .qp-note-card:hover { background: color-mix(in srgb, var(--sticky-bg) 28%, var(--surface)); }
+/* In a dark theme a note's paper colour, mixed into the dark ground, comes out a grey with no
+   hue left in it, beside a bar that has all of it. There the card is tinted from the bar's
+   colour instead, as a card's tile is tinted from its icon's, and the two belong together. A
+   light theme keeps the paper's own tint, which reads as it is. The shade is on the root. */
+[data-theme-shade="dark"] .qp-window .qp-note-card { background: color-mix(in srgb, var(--sticky-border) 14%, var(--bg-glass)); }
+[data-theme-shade="dark"] .qp-window .qp-note-card:hover { background: color-mix(in srgb, var(--sticky-border) 22%, var(--bg-glass)); }
 
 /* ── Previews ────────────────────────────────────────────────────────────────
    What a card in the column shows of its image or its note: over the grid, beside
@@ -152,12 +160,15 @@
 }
 .qp-preview-failure span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .qp-window .qp-preview-failure button { flex: none; padding-block: var(--space-2xs); }
-/* A note's text: read at leisure, scrolled when it is long, selected to copy. */
+/* A note's text: read at leisure, scrolled when it is long, selected to copy. It is drawn as
+   the note's card is, in the note's colour: the pane carries the note's colour class
+   (note-preview.js), which is where the palette sets those colours. */
 .qp-note-body {
     overflow: auto;
     scrollbar-width: thin;
     overscroll-behavior: contain;
     padding: var(--space-sm);
+    border-inline-start: 2px solid var(--sticky-border);
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--sticky-bg) 22%, var(--bg));
     font-style: normal;
@@ -167,6 +178,7 @@
     user-select: text;
     -webkit-user-select: text;
 }
+[data-theme-shade="dark"] .qp-note-body { background: color-mix(in srgb, var(--sticky-border) 14%, var(--bg-glass)); }
 .qp-window .qp-note-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Still on its way, or not to be read: said in the note's own colour. */
 .qp-note-body:not([data-state="text"]) { color: var(--text-sub); }

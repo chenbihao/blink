@@ -11,7 +11,7 @@ const pane = panel.byId.get("note-preview");
 const title = panel.byId.get("preview-note-title");
 const body = panel.byId.get("preview-note-body");
 const closeButton = panel.byId.get("preview-note-close");
-const outside = panel.byId.get("add");
+const outside = panel.byId.get("options-button");
 
 const note = (id, fields = {}) => ({id, title: "", summary: "", color: "theme", visible: false, revision: 1, ...fields});
 const first = note("a", {title: "买菜", visible: true});

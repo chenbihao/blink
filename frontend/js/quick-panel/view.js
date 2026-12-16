@@ -8,6 +8,7 @@ import {CARD_ART, density, iconSize, narrowBelow, setDensity} from "./density.js
 import {matchable} from "./match.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
+import {holdLabels, releaseLabels, setLabel} from "./name-label.js";
 
 export const byId = id => document.getElementById(id);
 const root = document.documentElement;
@@ -22,7 +23,7 @@ export const popover = byId("popover");
 export const workspacesNav = byId("workspaces");
 export const workspaceTabs = byId("workspace-tabs");
 export const workspaceAdd = byId("workspace-add");
-const add = byId("add");
+const addShortcut = byId("options-add");
 const toolbarGroup = byId("group");
 const lock = byId("lock");
 const match = byId("match");
@@ -33,8 +34,9 @@ let openFolder = null;
 
 export function button(label, icon, withText = true, element = document.createElement("button")) {
     element.type = "button";
-    element.title = label;
     element.setAttribute("aria-label", label);
+    // A button with text of its own says its name already; one without has it from the panel's label.
+    setLabel(element, withText ? "" : label);
     element.replaceChildren();
     if (icon) element.append(renderIcon(icon));
     if (withText) {
@@ -233,8 +235,9 @@ function renderDensity() {
     for (const control of document.querySelectorAll("#density [data-density]")) {
         const tier = control.dataset.density;
         control.textContent = tr("density_" + tier);
-        control.title = tr("density_" + tier + "Title");
         control.setAttribute("aria-pressed", String(tier === density()));
+        // "Small" says which; "Small icons" is what it does.
+        setLabel(control, tr("density_" + tier + "Title"));
     }
     const caption = byId("density-label");
     if (caption) caption.textContent = tr("iconSize");
@@ -264,7 +267,8 @@ function renderWorkspaces(rawLayout, activeId, locked) {
         tab.dataset.workspaceId = ws.id;
         tab.setAttribute("aria-selected", String(ws.id === activeId));
         tab.tabIndex = ws.id === activeId ? 0 : -1;
-        tab.title = ws.title;
+        // A long name is cut in the tab; the label has it whole.
+        setLabel(tab, ws.title);
         const label = document.createElement("span");
         label.textContent = ws.title;
         tab.append(label);
@@ -281,10 +285,9 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
     const home = active?.closest("#popover") ?? document;
     const restore = visibleObjects().includes(active) ? Number(active.dataset.object) : null;
     byId("title-text").textContent = tr("title");
-    byId("title").title = tr("title");
     renderDensity();
     renderWorkspaces(rawLayout, layout?.activeWorkspaceId ?? activeWorkspace(rawLayout, activeWorkspaceId).id, locked);
-    button(tr("add"), "plus", true, add).classList.add("qp-primary");
+    button(tr("add"), "plus", true, addShortcut);
     button(tr("newGroup"), "folder", true, toolbarGroup);
     button(tr(layout?.locked ? "unlock" : "lock"), layout?.locked ? "shield" : "lock", true, lock);
     button(tr(layout?.locked ? "optionsLocked" : "options"), layout?.locked ? "lock" : "ellipsis", false, optionsButton);
@@ -294,7 +297,8 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
     button(tr("close"), "x", false, byId("close"));
     button(tr("more"), "ellipsis", false, more);
     button(tr("close"), "x", false, byId("dismiss-status"));
-    add.disabled = locked || !layout;
+    // Both are the board's own: nothing can be put on a board that is locked or not read.
+    addShortcut.disabled = locked || !layout;
     toolbarGroup.disabled = locked || !layout;
     lock.disabled = !layout;
     byId("close").disabled = false;
@@ -326,7 +330,7 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
                 const grip = document.createElement("span");
                 grip.className = "qp-group-resize";
                 grip.dataset.resizeGroup = group.id;
-                grip.title = tr("resize");
+                setLabel(grip, tr("resize"));
                 frame.append(grip);
             }
             bodies.set(group.id, body);
@@ -338,6 +342,15 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
             const slot = position(document.createElement("div"), {...card.place, ...card.span});
             slot.append(cardButton(card, layout, failed, opening));
             (bodies.get(card.place.group) ?? grid).append(slot);
+        }
+        // A board with nothing on it yet says how the first thing gets there. The ways in are
+        // the menu of the place the pointer is on, and a drop; this is no control.
+        if (!locked && !layout.cards.length && !layout.groups.length) {
+            const hint = document.createElement("p");
+            hint.className = "qp-empty";
+            hint.setAttribute("aria-hidden", "true");
+            hint.textContent = tr("emptyBoard");
+            grid.append(hint);
         }
     }
     capacity = -1;
@@ -378,11 +391,13 @@ export function cardButton(card, layout, failed, opening) {
     const shared = layout.sync?.targets?.[card.id];
     const statusText = shared?.pending ? tr("sharedPending")
         : !target ? tr("sharedUnbound") : failed.has(card.id) ? tr("targetMissing") : "";
-    const control = button(card.title, null, false);
+    // The name as it is said whole, to the label and to assistive technology: with what is the
+    // matter with it, when something is.
+    const said = statusText ? `${card.title} · ${statusText}` : card.title;
+    const control = button(said, null, false);
     control.className = "qp-card";
     control.dataset.object = card.id;
     control.draggable = false;
-    control.title = statusText ? card.title + " · " + statusText : card.title;
     if (opening.has(card.id)) control.setAttribute("aria-busy", "true");
     const name = document.createElement("span");
     name.className = "qp-card-name";
@@ -390,7 +405,6 @@ export function cardButton(card, layout, failed, opening) {
     control.append(artwork(card, layout), name);
     if (statusText) {
         control.dataset.missing = "";
-        control.setAttribute("aria-label", control.title);
         const status = document.createElement("span");
         status.className = "qp-card-state";
         status.textContent = statusText;
@@ -423,7 +437,7 @@ function folder(frame, group, layout, failed, opening, usage) {
         tile.dataset.object = group.id;
         tile.dataset.group = group.id;
         tile.dataset.folderOpen = group.id;
-        tile.title = label;
+        setLabel(tile, label);
         const name = document.createElement("span");
         name.className = "qp-card-name";
         name.textContent = group.title;
@@ -462,7 +476,7 @@ function folder(frame, group, layout, failed, opening, usage) {
     name.dataset.object = group.id;
     name.dataset.group = group.id;
     name.dataset.folderOpen = group.id;
-    name.title = label;
+    setLabel(name, label);
     // The name heads the frame, like an expanded group's heading does.
     frame.append(name, box);
     return frame;
@@ -492,12 +506,7 @@ export function renderDock(layout, failed, opening) {
         slot.className = "qp-dock-slot";
         slot.dataset.index = card.place.index;
         const area = card.place.index < capacity ? dock : overflow;
-        const control = cardButton(card, layout, failed, opening);
-        if (area === dock) {
-            control.dataset.dockLabel = control.title;
-            control.removeAttribute("title");
-        }
-        slot.append(control);
+        slot.append(cardButton(card, layout, failed, opening));
         area.append(slot);
     }
     more.hidden = !overflow.childElementCount;
@@ -535,7 +544,15 @@ export function focusObject(id = lastFocus, root = document) {
         node.focus({preventScroll: true});
         node.scrollIntoView({block: "nearest", inline: "nearest"});
     } else {
-        (add.disabled ? (optionsButton.disabled ? byId("close") : optionsButton) : add).focus({preventScroll: true});
+        // Nothing to land on: the keyboard goes to the first card on the board, which opens with
+        // Enter; with no card, to whatever the arrow keys start from; with nothing on the board,
+        // to the board itself, where the menu key still reaches the menu that adds to it. With
+        // no board read, it goes to what the toolbar still can: the options, or only closing.
+        const objects = [...grid.querySelectorAll("[data-object]")];
+        const start = () => objects.find(node => node.tabIndex === 0);
+        const home = renderedLayout ? workspace : optionsButton.disabled ? byId("close") : optionsButton;
+        (objects.find(node => node.tabIndex === 0 && node.classList.contains("qp-card"))
+            ?? grid.querySelector(".qp-card[data-object]") ?? start() ?? home).focus({preventScroll: true});
     }
 }
 
@@ -648,6 +665,9 @@ export function showPlace(layout, place, span, result, previous, tile = null) {
 
 export function setDragging(dragging) {
     row.classList.toggle("qp-dragging", dragging);
+    // A pointer carrying a card is no rest on what it passes: no name is said until it is set down.
+    if (dragging) holdLabels();
+    else releaseLabels();
 }
 
 /** A canvas rect in page pixels, to aim a drag against. */

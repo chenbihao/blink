@@ -468,8 +468,15 @@ fn dimensions(screen: &MonitorSnapshot, metrics: Metrics, columns: u32, rows: u3
     )
 }
 
-/// Centered in the work area of `screen`, sized to `saved`'s cells — the
-/// default ones when `reset` — and never past the work area.
+/// Where the window sits in the height the work area leaves around it: the
+/// middle, and a little under. A window centred in the work area sits above
+/// the middle of the screen by half the taskbar, which reads as too high.
+const HEIGHT_SHARE: f64 = 0.56;
+
+/// Across the middle of the work area of `screen` and a little under its
+/// middle down, sized to `saved`'s cells — the default ones when `reset` — and
+/// never past the work area: a window with little room under it goes down by
+/// as little, and one that fills the height stays at the top.
 fn compute_target_bounds(
     screen: &MonitorSnapshot,
     saved: GridSize,
@@ -485,11 +492,18 @@ fn compute_target_bounds(
     let area = screen.work_area;
     let (x, y) = area.clamp_origin(
         area.left.saturating_add((area.width_u32().saturating_sub(w)) as i32 / 2),
-        area.top.saturating_add((area.height_u32().saturating_sub(h)) as i32 / 2),
+        sits_low(area.top, area.height_u32(), h),
         w as i32,
         h as i32,
     );
     (x, y, w as i32, h as i32)
+}
+
+/// The top of a window `height` tall in a work area `extent` high from `top`:
+/// a little under its middle, by a share of the height left free.
+fn sits_low(top: i32, extent: u32, height: u32) -> i32 {
+    let free = i64::from(extent) - i64::from(height);
+    (i64::from(top) + (f64::from(free.max(0) as u32) * HEIGHT_SHARE).round() as i64) as i32
 }
 
 /// Where the window ends up: the nearest whole cells of `metrics`, inside the
@@ -592,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn every_tier_opens_centered_and_settles_without_drift() {
+    fn every_tier_opens_a_little_low_and_settles_without_drift() {
         let screens = [
             (r"\\.\DISPLAY1", 0, 0, 2560, 1400, 96),
             (r"\\.\DISPLAY2", 2560, 0, 2560, 1400, 120),
@@ -617,9 +631,9 @@ mod tests {
                     (f64::from(h) - expected.1).abs() < 1.0,
                     "{metrics:?} dpi={dpi_val}: {h}"
                 );
-                // 居中：唤起恒落在工作区中央，不记忆位置
+                // 横向居中、纵向略低于正中：唤起位置不记忆，每次都落到同一处
                 assert_eq!(x, left + (mw - w) / 2, "{metrics:?} dpi={dpi_val}");
-                assert_eq!(y, top + (mh - h) / 2, "{metrics:?} dpi={dpi_val}");
+                assert_eq!(y, sits_low(top, mh as u32, h as u32), "{metrics:?} dpi={dpi_val}");
                 assert!(x >= screen.work_area.left && x + w <= screen.work_area.right);
                 assert!(y >= screen.work_area.top && y + h <= screen.work_area.bottom);
 
@@ -633,11 +647,38 @@ mod tests {
                     "{metrics:?} dpi={dpi_val}"
                 );
 
-                // 用结算出的格数再次定位，应稳定回到同样的居中位置
+                // 用结算出的格数再次定位，应稳定回到同样的位置
                 let restored = compute_target_bounds(&screen, saved, false, metrics);
                 assert_eq!(restored, (x, y, w, h), "{metrics:?} dpi={dpi_val}");
             }
         }
+    }
+
+    #[test]
+    fn a_window_goes_down_by_as_little_as_it_has_room_and_never_past_the_work_area() {
+        // A monitor above and left of the origin, so that a top that is not zero is reckoned with.
+        let screen = monitor(r"\\.\DISPLAY1", -1920, -200, 1920, 1040, 96);
+        let area = screen.work_area;
+        let mut previous = None;
+        for rows in [MIN_GRID.1, 6, DEFAULT_GRID.1, 10, 11, 12, 13, 14, 40, u32::MAX] {
+            let (_, y, w, h) = compute_target_bounds(&screen, size(14, rows), false, SMALL);
+            assert!(w > 0 && h > 0, "rows={rows}");
+            assert!(y >= area.top && y + h <= area.bottom, "rows={rows}");
+            let middle = area.top + (area.height_u32() as i32 - h) / 2;
+            let down = y - middle;
+            // A little under the middle: never above it, and never by more than a tenth of the
+            // room the work area leaves, whatever was saved.
+            let room = i64::from(area.height_u32()) - i64::from(h);
+            assert!(down >= 0 && i64::from(down) <= room / 10 + 1, "rows={rows}: {down}");
+            // The less room is left under it, the less it goes down.
+            if let Some(before) = previous {
+                assert!(down <= before, "rows={rows}: {down} after {before}");
+            }
+            previous = Some(down);
+        }
+        // As tall as the work area: nothing left under it, and it does not move down at all.
+        let (_, y, _, h) = compute_target_bounds(&screen, size(14, u32::MAX), false, SMALL);
+        assert_eq!((h, y), (area.height_u32() as i32, area.top));
     }
 
     #[test]
@@ -672,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_size_centers_on_every_monitor_alike() {
+    fn the_saved_size_sits_alike_on_every_monitor() {
         let saved = size(12, 9);
         for (left, top, mw, mh, dpi_val) in
             [(0, 0, 2560, 1400, 96), (2560, 0, 2560, 1400, 120), (-1920, 0, 1920, 1040, 144)]
@@ -680,7 +721,7 @@ mod tests {
             let screen = monitor(r"\\.\DISPLAY1", left, top, mw, mh, dpi_val);
             let (x, y, w, h) = compute_target_bounds(&screen, saved, false, SMALL);
             assert_eq!(x, left + (mw - w) / 2, "dpi={dpi_val}");
-            assert_eq!(y, top + (mh - h) / 2, "dpi={dpi_val}");
+            assert_eq!(y, sits_low(top, mh as u32, h as u32), "dpi={dpi_val}");
             assert!(x >= screen.work_area.left && x + w <= screen.work_area.right);
             assert!(y >= screen.work_area.top && y + h <= screen.work_area.bottom);
         }
@@ -707,7 +748,7 @@ mod tests {
             )
         );
         assert_eq!(rx, (2560 - def_w) / 2);
-        assert_eq!(ry, (1400 - def_h) / 2);
+        assert_eq!(ry, sits_low(0, 1400, def_h as u32));
     }
 
     #[test]
@@ -789,7 +830,7 @@ mod tests {
             compute_target_bounds(&screen, read(&path, Density::Small).size, false, SMALL);
         assert_eq!((w, h), (864, 592));
         assert_eq!(x, (2560 - w) / 2);
-        assert_eq!(y, (1400 - h) / 2);
+        assert_eq!(y, sits_low(0, 1400, h as u32));
 
         // Read at another tier, the same file keeps its extent there too.
         for (density, cells) in [(Density::Medium, (8, 6)), (Density::Large, (7, 5))] {

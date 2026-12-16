@@ -40,6 +40,9 @@ const labels = {
     matchAgain: ["重新选择", "Choose again"],
     matched: ["已为 {count} 张卡片定位", "Located {count} shortcuts"],
     matchOffer: ["有 {count} 张卡片在本机尚未定位。", "{count} shortcuts have nothing to open on this device."],
+    // Said on a board with nothing on it yet: the ways in are the menu of the place the
+    // pointer is on, and a drop from elsewhere.
+    emptyBoard: ["右键空白处添加快捷方式，也可以把应用、文件直接拖进来", "Right-click an empty spot to add a shortcut, or drop apps and files here"],
     workspaces: ["工作区", "Workspaces"],
     workspaceDefault: ["工作区 {index}", "Workspace {index}"],
     newWorkspace: ["新建工作区", "New workspace"],

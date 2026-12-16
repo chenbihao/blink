@@ -2,6 +2,7 @@ import {cancelQuickPanelSearch, searchQuickPanel} from "../shared/api.js";
 import {renderIcon} from "../shared/icon.js";
 import {iconUrl} from "./targets.js";
 import {button} from "./view.js";
+import {setLabel} from "./name-label.js";
 import {tr} from "./strings.js";
 
 let generation = 0;
@@ -83,7 +84,8 @@ export function mountSearch({container, epoch, choose, initial = "", allowPlace 
             const location = document.createElement("small");
             title.textContent = item.title;
             location.textContent = item.location;
-            location.title = item.location;
+            // Cut to the row's width; the label has the whole path.
+            setLabel(location, item.location);
             content.append(title, location);
             row.append(art, content);
             // How sure a suggested candidate is says why it is listed first.

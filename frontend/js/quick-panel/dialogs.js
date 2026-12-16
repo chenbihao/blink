@@ -8,6 +8,7 @@ import {
 import {placeLabel} from "./labels.js";
 import {groupForm, placeForm} from "./place-form.js";
 import {closePopover, keepClear, openPopover} from "./popover.js";
+import {setLabel} from "./name-label.js";
 import {eachLimit, needsMatch, suggestedChoice} from "./match.js";
 import {tr} from "./strings.js";
 import {sameTarget, targetLocation} from "./targets.js";
@@ -263,7 +264,7 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
                     details.className = "qp-drop-details";
                     const title = document.createElement("strong");
                     title.textContent = row.title ?? row.source;
-                    title.title = row.source;
+                    setLabel(title, row.source);
                     const location = document.createElement("small");
                     location.textContent = row.status === "ready" ? placeLabel(layout, row.place) : tr(status[row.status]);
                     details.append(title, location);
@@ -326,7 +327,8 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
     function resizeCard(card, at) {
         const node = nodeOf(card.id);
         openPopover({
-            anchor: at ?? (node && view.overflow.contains(node) ? view.more : node) ?? view.byId("add"),
+            // Asked for from the keyboard with no card to anchor to: the toolbar's own button.
+            anchor: at ?? (node && view.overflow.contains(node) ? view.more : node) ?? view.optionsButton,
             avoid: node ? [node] : [],
             cancel: false,
             build({body, message}) {
@@ -528,7 +530,8 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
                 const name = document.createElement("span");
                 name.className = "qp-match-chosen";
                 name.textContent = picked.title;
-                path.textContent = path.title = picked.location;
+                path.textContent = picked.location;
+                setLabel(path, picked.location);
                 const again = action(tr("matchAgain"), () => { picked = null; draw(); onChange(); }, choice);
                 choice.append(name, path, again, byHand);
             } else if (!suggestions.length) {
@@ -548,7 +551,8 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
                 select.value = selected < 0 ? "" : String(selected);
                 const show = () => {
                     const chosen = selected < 0 ? undefined : suggestions[selected];
-                    path.textContent = path.title = chosen?.location ?? "";
+                    path.textContent = chosen?.location ?? "";
+                    setLabel(path, chosen?.location ?? "");
                 };
                 select.addEventListener("change", () => {
                     // Skipping is the option without a value, which is not the first candidate.

@@ -12,6 +12,7 @@ import {
     runContentActionOn,
 } from "../shared/content-menu.js";
 import {button, byId, feedback, narrow as windowIsNarrow} from "./view.js";
+import {setLabel} from "./name-label.js";
 import {confirmPanelAction, error as dialogError, isOpen} from "./dialogs.js";
 import {createImagePreview, imageTitle} from "./image-preview.js";
 import {createNotePreview, noteKey, noteRevision} from "./note-preview.js";
@@ -81,6 +82,8 @@ function cardText(card, title, detail) {
         card.setAttribute("aria-label", `${title} · ${detail}`);
     }
     card.append(text);
+    // The row says what it is, and resting on it shows a preview of it: no name is owed over it.
+    setLabel(card, "");
 }
 
 export function createSidebar({epoch}) {

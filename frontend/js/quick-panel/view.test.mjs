@@ -4,6 +4,13 @@ import {installPanel} from "./panel-test-support.mjs";
 
 installPanel();
 const view = await import("./view.js");
+const {tr} = await import("./strings.js");
+
+const byId = id => document.getElementById(id);
+const empty = {columns: 10, rows: 7, groups: [], cards: [], bindings: {}, workspaces: [{id: 1, title: "默认", columns: 10, rows: 7}]};
+const draw = (layout, locked = false) => view.render(layout, locked, new Set(), new Set(), null);
+const card = (id, place) => ({id, title: "微信", span: {w: 1, h: 1}, place});
+const cell = (x, y) => ({kind: "grid", workspace: 1, group: null, x, y});
 
 test("extending the canvas gives a placement room beyond the viewport, until it is reset", () => {
     // The panel shows a 13×9 viewport.
@@ -12,7 +19,58 @@ test("extending the canvas gives a placement room beyond the viewport, until it 
     view.expandCanvas("rows", 20);
     assert.deepEqual(view.visibleLayout(layout), {...layout, rows: 20});
     view.expandCanvas("columns", 26);
-    assert.deepEqual(view.visibleLayout(layout), {...layout, columns: 26, rows: 20});
+    assert.deepEqual(view.visibleLayout(layout), {...layout, rows: 20, columns: 26});
     view.resetCanvasExpansion();
     assert.equal(view.visibleLayout(layout), layout);
+});
+
+test("the toolbar has no Add of its own: adding is the options menu's, and shut where the board takes nothing", () => {
+    assert.equal(byId("add"), null);
+    draw(empty);
+    const add = byId("options-add");
+    assert.deepEqual([add.lastElementChild.textContent, add.disabled, add.getAttribute("aria-label")], ["添加", false, "添加"]);
+    // A locked board takes nothing, and with none read there is nothing to add to.
+    view.render({...empty, locked: true}, true, new Set(), new Set(), null);
+    assert.equal(add.disabled, true);
+    view.render(null, true, new Set(), new Set(), null);
+    assert.deepEqual([add.disabled, byId("options-button").disabled], [true, true]);
+});
+
+test("a board with nothing on it says how the first thing gets there, and only then", () => {
+    const hint = () => byId("grid").querySelector(".qp-empty");
+    draw(empty);
+    assert.deepEqual([hint()?.textContent, hint()?.getAttribute("aria-hidden"), byId("grid").querySelector("[data-object]")],
+        [tr("emptyBoard"), "true", null], "said on the board, and no control of it");
+    // A locked board takes nothing, so it does not tell of ways in.
+    view.render({...empty, locked: true}, true, new Set(), new Set(), null);
+    assert.equal(hint(), null);
+    // Something on it, in the grid or in the Dock, and the board needs no telling.
+    draw({...empty, cards: [card(1, cell(0, 0))]});
+    assert.equal(hint(), null);
+    draw({...empty, cards: [card(1, {kind: "dock", index: 0})]});
+    assert.equal(hint(), null);
+    // An area with nothing in it yet is something on the board too.
+    draw({...empty, groups: [{id: 1, workspace: 1, title: "办公", rect: {x: 0, y: 0, w: 3, h: 2}, display_mode: "expanded"}]});
+    assert.equal(hint(), null);
+});
+
+test("with nothing to land on, the keyboard goes to what comes first on the board, or to the board itself", () => {
+    draw(empty);
+    view.focusObject();
+    assert.equal(document.activeElement, byId("workspace"), "an empty board takes the keyboard itself");
+
+    draw({...empty, cards: [card(1, cell(0, 0)), card(2, cell(1, 0))]});
+    view.focusObject(99);
+    assert.equal(document.activeElement.dataset.object, "1", "what comes first is where the arrow keys start");
+    // What had the keyboard is gone, and nothing is left on the board: the board takes it.
+    draw(empty);
+    view.focusObject(1);
+    assert.equal(document.activeElement, byId("workspace"));
+
+    // An area's name comes first on the board but opens nothing: the first card is where Enter works.
+    draw({...empty, groups: [{id: 5, workspace: 1, title: "办公", rect: {x: 0, y: 0, w: 4, h: 2}, display_mode: "expanded"}],
+        cards: [card(3, {...cell(0, 0), group: 5}), card(1, cell(5, 0))]});
+    byId("grid").querySelector('[data-object="5"]').focus();
+    view.focusObject(null);
+    assert.equal(document.activeElement.dataset.object, "3");
 });

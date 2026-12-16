@@ -1,4 +1,5 @@
 import {getStickyNote} from "../shared/api.js";
+import {STICKY_COLORS} from "../sticky/palette.js";
 import {button, byId} from "./view.js";
 import {tr} from "./strings.js";
 
@@ -66,6 +67,9 @@ export function createNotePreview({epoch, focus, reread, isDialogOpen}) {
     function show(note, locked, keep = false) {
         const token = shown = {note, locked, serial: ++serial, epoch: epoch()};
         hover = null;
+        // The pane is drawn in the note's colour, as the note's card in the list is: the palette
+        // sets those colours on the colour class, which only a card carried until now.
+        pane.className = `qp-note-preview qp-preview-pane color-${STICKY_COLORS.includes(note.color) ? note.color : "theme"}`;
         // The context menu reads the preview as the note it shows, with the identity
         // and the revision a card in the list carries.
         pane.dataset.sidebarItem = noteKey(note);

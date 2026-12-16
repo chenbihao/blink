@@ -30,7 +30,8 @@ export function placeForm({state, busy}, {
     group = null, title, span, card = null, preferred = null, itemName, apply, notice, at,
 }) {
     openPopover({
-        anchor: at ?? view.byId("add"),
+        // Asked for from the options menu: it opens from the button the menu opened from.
+        anchor: at ?? view.optionsButton,
         avoid: view.previewNodes(),
         title,
         onClose: clearPlacementPreview,

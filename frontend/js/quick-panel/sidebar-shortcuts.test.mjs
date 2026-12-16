@@ -83,8 +83,8 @@ test("Alt+1 and Alt+2 choose a column as clicking its tab does: the same switch,
     await settle();
     assert.equal(imagePane.hidden, false, "an image's preview is on show");
     // The keyboard is in the layout, as it is between cards.
-    panel.byId.get("add").focus();
-    assert.deepEqual([alt("2", panel.byId.get("add")), tab(), focused(), imagePane.hidden, notesListed()],
+    panel.byId.get("workspace").focus();
+    assert.deepEqual([alt("2", panel.byId.get("workspace")), tab(), focused(), imagePane.hidden, notesListed()],
         [[true, true], "notes", "sidebar-notes", true, 1]);
     // The workbench's own way of switching workspace is not involved.
     assert.deepEqual(calls.filter(call => call.command === "quick_panel_set_active_workspace"), []);
@@ -97,8 +97,8 @@ test("Alt+1 and Alt+2 choose a column as clicking its tab does: the same switch,
 
     // The column already chosen: the tab still takes the keyboard, and nothing is written.
     calls.length = 0;
-    panel.byId.get("add").focus();
-    assert.deepEqual([alt("1", panel.byId.get("add")), focused(), persisted()], [[true, true], "sidebar-images", []]);
+    panel.byId.get("workspace").focus();
+    assert.deepEqual([alt("1", panel.byId.get("workspace")), focused(), persisted()], [[true, true], "sidebar-images", []]);
 });
 
 test("too narrow for the column beside the grid, the chosen column opens in the drawer, on its tab", async () => {

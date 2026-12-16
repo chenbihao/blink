@@ -107,7 +107,7 @@ test("the options menu marks the tier in force", () => {
     view.render(empty, false, new Set(), new Set(), null);
     assert.deepEqual(pressed(), {small: "false", medium: "true", large: "false"});
     const medium = document.getElementById("density-medium");
-    assert.deepEqual([medium.textContent, medium.title, document.getElementById("density-label").textContent],
+    assert.deepEqual([medium.textContent, medium.dataset.label, document.getElementById("density-label").textContent],
         [tr("density_medium"), tr("density_mediumTitle"), tr("iconSize")]);
     assert.deepEqual([tr("density_small"), tr("density_medium"), tr("density_large"), tr("iconSize")],
         ["小", "中", "大", "图标大小"]);
@@ -125,6 +125,12 @@ test("the CSS draws each tier as the layout and the icon choice measure it", () 
     // The card's art is 36px at the smallest tier, the share of a cell the icon choice assumes.
     const art = Number(rule(panel, ":root {").text.match(/--qp-card-art:\s*calc\((\d+(?:\.\d+)?)px\s*\*\s*var\(--qp-scale\)\)/)?.[1]);
     assert.equal(art, CARD_ART * 64);
+    // A card's name is one size at every tier, so a larger cell holds more of it. Were it to
+    // grow with the cell, all three would hold the same few characters.
+    assert.match(rule(panel, ":root {").text, /--qp-card-name:\s*var\(--text-xs\)/);
+    for (const block of [':root[data-density="medium"] {', ':root[data-density="large"] {']) {
+        assert.ok(!rule(panel, block).text.includes("--qp-card-name"), `${block} leaves the name's size alone`);
+    }
     // The window's padding is the gutter on either side, as the narrow threshold counts it.
     assert.equal(rule(stylesheet("tokens/space.css"), ":root {").px("--space-lg:"), 16);
 });
