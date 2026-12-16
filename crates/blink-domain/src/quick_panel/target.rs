@@ -92,6 +92,50 @@ impl Target {
             _ => self.valid(),
         }
     }
+
+    /// The file this target is a shortcut in, if it is one. A shortcut stands for
+    /// what it points to, and what that is has to be read from the file each
+    /// time: the card keeps only the file.
+    pub fn shortcut_path(&self) -> Option<&str> {
+        let path = match self {
+            Self::Application { path } | Self::File { path } => path,
+            _ => return None,
+        };
+        Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            .then_some(path)
+    }
+
+    /// What this target's shortcut points to. `read` is what the shortcut file
+    /// says, which is nothing when it points to a web address or a shell object
+    /// rather than a path.
+    ///
+    /// `None` leaves the opening to the system: the target is not a shortcut, it
+    /// names no path, or whether the path is there could not be told.
+    pub fn shortcut_target(
+        &self,
+        read: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<ShortcutTarget> {
+        let path = read(self.shortcut_path()?)?;
+        match Path::new(&path).try_exists() {
+            Ok(true) => Some(ShortcutTarget::Present(path)),
+            Ok(false) => Some(ShortcutTarget::Missing(path)),
+            Err(error) => {
+                tracing::debug!(%path, kind = ?error.kind(), "快捷方式目标在不在无法判断");
+                None
+            }
+        }
+    }
+}
+
+/// What a shortcut points to on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutTarget {
+    /// A file or folder that is on this device, by its path.
+    Present(String),
+    /// The path the shortcut names, which is not on this device now.
+    Missing(String),
 }
 
 fn valid_path(value: &str) -> bool {
@@ -320,6 +364,48 @@ mod tests {
         );
         std::fs::write(&url, "[InternetShortcut]\nURL=file:///example\n").unwrap();
         assert_eq!(Target::from_path(&url), Err(LayoutError::InvalidTarget));
+    }
+
+    #[test]
+    fn only_a_shortcut_file_stands_for_something_else() {
+        for (target, shortcut) in [
+            (Target::Application { path: "C:\\a\\Tool.lnk".into() }, true),
+            (Target::Application { path: "C:\\a\\tool.LNK".into() }, true),
+            // A shortcut kept as a plain file is opened the same way, so it stands for its target too.
+            (Target::File { path: "C:\\a\\old.lnk".into() }, true),
+            (Target::Application { path: "C:\\a\\tool.exe".into() }, false),
+            (Target::Directory { path: "C:\\a\\folder.lnk".into() }, false),
+            (Target::ShellApplication { app_id: "P_p!App".into() }, false),
+            (Target::Web { url: "https://b.test/tool.lnk".into() }, false),
+        ] {
+            assert_eq!(target.shortcut_path().is_some(), shortcut, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_whose_target_is_gone_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept.txt");
+        std::fs::write(&kept, b"").unwrap();
+        let gone = dir.path().join("gone.txt");
+        let shortcut = Target::Application {
+            path: dir.path().join("Tool.lnk").to_string_lossy().into_owned(),
+        };
+        assert_eq!(
+            shortcut.shortcut_target(|_| Some(kept.to_string_lossy().into_owned())),
+            Some(ShortcutTarget::Present(kept.to_string_lossy().into_owned()))
+        );
+        assert_eq!(
+            shortcut.shortcut_target(|_| Some(gone.to_string_lossy().into_owned())),
+            Some(ShortcutTarget::Missing(gone.to_string_lossy().into_owned()))
+        );
+        // A shortcut that names no path is left to the system, and anything that is
+        // not a shortcut is not read at all.
+        assert_eq!(shortcut.shortcut_target(|_| None), None);
+        let program = Target::Application {
+            path: "C:\\a\\tool.exe".into(),
+        };
+        assert_eq!(program.shortcut_target(|_| panic!("不是快捷方式就不读")), None);
     }
 
     #[test]

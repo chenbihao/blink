@@ -1,8 +1,9 @@
 import {
     copyToClipboard, editQuickPanel, getQuickPanel, hideQuickPanel, invoke, openQuickPanelTarget,
-    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, resetQuickPanelSize, setQuickPanelActiveWorkspace,
-    setQuickPanelDensity, setQuickPanelSortMode, undoQuickPanel, updateQuickPanelViewport, approveQuickPanelTarget,
-    commitQuickPanelDrop, receiveQuickPanelDrop, rebindQuickPanelBatch,
+    pickQuickPanelTarget, quickPanelFocused, quickPanelReady, quickPanelShortcutTarget, resetQuickPanelSize,
+    setQuickPanelActiveWorkspace, setQuickPanelDensity, setQuickPanelSortMode, undoQuickPanel,
+    updateQuickPanelViewport, approveQuickPanelTarget, commitQuickPanelDrop, receiveQuickPanelDrop,
+    rebindQuickPanelBatch,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
@@ -28,7 +29,8 @@ import {matchable, needsMatch} from "./match.js";
 import {followAnchor, closePopover, error as popoverError, isPopoverOpen} from "./popover.js";
 import {createSidebar} from "./sidebar.js";
 import {tr} from "./strings.js";
-import {targetLocation} from "./targets.js";
+import {targetItems} from "./target-menu.js";
+import {isShortcut, targetLocation} from "./targets.js";
 import * as view from "./view.js";
 
 let epoch = 0;
@@ -348,7 +350,9 @@ async function undo() {
     await commitLayout((epoch, revision) => undoQuickPanel(epoch, revision), {kind: "undo"});
 }
 
-async function activate(card, reveal = false) {
+// `intent` is what to do with the card's target: "open", "reveal" (show the bound
+// file in File Explorer) or "reveal_target" (show what a bound shortcut points to).
+async function activate(card, intent = "open") {
     if (!epoch || recovery || opening.has(card.id)) return;
     if (layout.sync?.targets?.[card.id]?.pending) {
         reviewSharedTarget(card);
@@ -364,20 +368,23 @@ async function activate(card, reveal = false) {
     const shown = () => document.querySelectorAll(`[data-object="${card.id}"]`);
     shown().forEach(node => node.setAttribute("aria-busy", "true"));
     try {
-        await openQuickPanelTarget(request, layout.revision, card.id, reveal);
+        await openQuickPanelTarget(request, layout.revision, card.id, intent);
         if (!current(request)) return;
         failed.delete(card.id);
     } catch (error) {
         if (!current(request)) return;
         const reason = normalizeError(error).message;
         if (reason === "old_session") return;
+        // A shortcut to a web address or a shell object has no target to show. That is
+        // not the card failing to open: it is not marked, and opening it goes as before.
+        if (reason === "no_target_path") { showError(error, "shortcutNoTarget"); return; }
         if (reason !== "invalid_target" && reason !== "open_failed") { showError(error, "openFailed"); return; }
         failed.add(card.id);
         render();
         if (folders.isOpen()) folders.restore(card.id);
         else view.focusObject(card.id);
         view.feedback(tr(reason === "invalid_target" ? "invalidTarget" : "openFailed"), [
-            [tr("retry"), () => activate(card, reveal)], [tr("rebind"), () => dialogs.pickTarget({card})],
+            [tr("retry"), () => activate(card, intent)], [tr("rebind"), () => dialogs.pickTarget({card})],
         ], true);
     } finally {
         if (current(request)) {
@@ -394,6 +401,34 @@ function reviewSharedTarget(card) {
     confirmPanelAction(tr("reviewShared"), description, tr("approveShared"), () =>
         commitLayout((epoch, revision) => approveQuickPanelTarget(epoch, revision, card.id),
             {kind: "approve_target", id: card.id}));
+}
+
+/** Put text on the clipboard and say which it was, while this is still the session that asked. */
+async function copyText(text, done) {
+    const request = epoch;
+    try {
+        await copyToClipboard(text);
+        if (current(request)) view.feedback(tr(done));
+    } catch {
+        if (current(request)) view.feedback(tr("copyFailed"), [], true);
+    }
+}
+
+const copyLocation = target => copyText(targetLocation(target),
+    target.kind === "web" ? "urlCopied" : isShortcut(target) ? "shortcutCopied" : "copied");
+
+/** Where a card's shortcut points, as the host reads it from the file. */
+async function copyShortcutTarget(card) {
+    const request = epoch;
+    try {
+        const path = await quickPanelShortcutTarget(request, layout.revision, card.id);
+        if (!current(request)) return;
+        // A shortcut to a web address or a shell object has no path to copy.
+        if (path) await copyText(path, "copied");
+        else view.feedback(tr("shortcutNoTarget"), [], true);
+    } catch (error) {
+        if (current(request)) showError(error, "copyFailed");
+    }
 }
 
 const item = (key, run, danger = false) => ({label: tr(key), run, danger});
@@ -441,27 +476,18 @@ function menuItems(id, event) {
         const owner = card.place.kind === "grid" ? groupOf(layout, card.place.group) : null;
         const filed = isFolder(owner);
         // A card with nothing to open opens on what it could be bound to.
-        const locate = needsMatch(layout, failed, card) ? "smartMatch" : "rebind";
-        const launchItems = !target ? [
-            ...(shared?.pending ? [item("reviewShared", () => reviewSharedTarget(card))] : []),
-            item(locate, () => dialogs.pickTarget({card})),
-        ] : [
-            item(failed.has(id) ? "retry" : "open", () => activate(card)),
-            ...(failed.has(id) ? [item(locate, () => dialogs.pickTarget({card})),
-                item("viewSource", () => dialogs.showSource(target))]
-                : [...(target.path ? [item("reveal", () => activate(card, true))] : []),
-                    item(target.kind === "web" ? "editUrl" : "rebind",
-                        () => dialogs.pickTarget({card, initial: target.url}))]),
-            item(target.kind === "web" ? "copyUrl" : "copy", async () => {
-                const request = epoch;
-                try {
-                    await copyToClipboard(targetLocation(target));
-                    if (current(request)) view.feedback(tr(target.kind === "web" ? "urlCopied" : "copied"));
-                } catch {
-                    if (current(request)) view.feedback(tr("copyFailed"), [], true);
-                }
-            }),
-        ];
+        const launchItems = targetItems({
+            target, pending: !!shared?.pending, failed: failed.has(id),
+            locate: needsMatch(layout, failed, card) ? "smartMatch" : "rebind",
+        }, {
+            open: intent => activate(card, intent),
+            locate: () => dialogs.pickTarget({card}),
+            rebind: () => dialogs.pickTarget({card, initial: target.url}),
+            review: () => reviewSharedTarget(card),
+            showSource: () => dialogs.showSource(target),
+            copyPath: () => copyLocation(target),
+            copyTarget: () => copyShortcutTarget(card),
+        });
         return [
             ...launchItems,
             ...(!shared?.pending && (target?.kind === "web" || shared?.shared.kind === "web")

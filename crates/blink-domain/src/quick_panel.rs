@@ -11,7 +11,7 @@ mod undo;
 pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
 pub use folder::DisplayMode;
 pub use matching::{Confidence, confidence, same_kind};
-pub use target::{PinCandidate, PinResult, Target, display_title, shell_app_path};
+pub use target::{PinCandidate, PinResult, ShortcutTarget, Target, display_title, shell_app_path};
 pub use undo::{Undo, UndoInfo, UndoKind};
 
 /// Version 5 added named workspaces with independent grids sharing one Dock.

@@ -10,8 +10,9 @@ pub(crate) mod sync;
 mod usage;
 
 use blink_domain::quick_panel::{
-    Confidence, Edit, PinCandidate, Target, display_title, same_kind, shell_app_path,
+    Confidence, Edit, PinCandidate, ShortcutTarget, Target, display_title, same_kind, shell_app_path,
 };
+use blink_infra::platform::shell::read_shortcut_target;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},
@@ -993,13 +994,25 @@ fn resolve_path(path: &std::path::Path) -> Result<(Target, String), String> {
     Ok((target, title))
 }
 
+/// What a card does with what it is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenIntent {
+    /// Open it.
+    Open,
+    /// Show the bound file or folder in File Explorer.
+    Reveal,
+    /// Show what a bound shortcut points to in File Explorer.
+    RevealTarget,
+}
+
 #[tauri::command]
 pub async fn quick_panel_open(
     window: WebviewWindow,
     epoch: u64,
     revision: u64,
     id: u32,
-    reveal: bool,
+    intent: OpenIntent,
 ) -> Result<(), String> {
     let state = require_panel(&window)?;
     {
@@ -1024,35 +1037,14 @@ pub async fn quick_panel_open(
         if !in_flight.shown(epoch) {
             return Err("old_session".into());
         }
-        let (capability, args) = match (&target, reveal) {
-            (_, true) => (
-                "reveal_in_explorer",
-                serde_json::json!({"path": target.path().ok_or("invalid_target")?}),
-            ),
-            (Target::Web { url }, false) => ("open_url", serde_json::json!({"url": url})),
-            (Target::ShellApplication { app_id }, false) => (
-                "open_path",
-                serde_json::json!({"path": shell_app_path(app_id)}),
-            ),
-            (Target::File { path }, false)
-                if std::path::Path::new(path)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("url")) =>
-            {
-                // Layouts from 0.30.0 could contain .url files saved by the picker.
-                let Target::Web { url } = Target::from_path(std::path::Path::new(path))
-                    .map_err(|error| error.to_string())?
-                else {
-                    return Err("invalid_target".into());
-                };
-                ("open_url", serde_json::json!({"url": url}))
-            }
-            _ => ("open_path", serde_json::json!({"path": target.path()})),
-        };
+        let (capability, args) = launch(&target, intent, read_shortcut_target).map_err(|reason| {
+            tracing::debug!(id, %reason, "quick panel target not opened");
+            reason
+        })?;
         let opened = tauri::async_runtime::block_on(invoke_local(&handle, capability, args));
         // Showing a file in Explorer is not using it. Only a launch counts,
         // and it counts once the target has actually opened.
-        if opened.is_ok() && !reveal {
+        if opened.is_ok() && intent == OpenIntent::Open {
             in_flight.store.record_launch(id);
         }
         opened.map_err(|_| {
@@ -1061,7 +1053,7 @@ pub async fn quick_panel_open(
         })
     })
     .await;
-    if result.is_ok() && !reveal {
+    if result.is_ok() && intent == OpenIntent::Open {
         on_ui(window.app_handle(), move |app| hide_now(app, Some(epoch))).await?;
     }
     let mut session = state.session.lock().unwrap();
@@ -1069,6 +1061,92 @@ pub async fn quick_panel_open(
         session.opening.remove(&id);
     }
     result
+}
+
+/// What is asked of the Registry for a card's target, and with what. `read` says
+/// where a shortcut file points, or nothing when it names no path. What the
+/// panel is to be told comes back in `Err`.
+fn launch(
+    target: &Target,
+    intent: OpenIntent,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<(&'static str, serde_json::Value), String> {
+    // A card keeps only the shortcut file, so what it points to is read now. A
+    // shortcut whose target is gone would only bring up the system's own dialog
+    // for a broken shortcut: the card hears of it here instead. Showing the
+    // shortcut itself in Explorer does not look into it.
+    if intent == OpenIntent::Open
+        && let Some(ShortcutTarget::Missing(path)) = target.shortcut_target(&read)
+    {
+        tracing::debug!(%path, "quick panel shortcut target is gone");
+        return Err("invalid_target".into());
+    }
+    let (capability, args) = match intent {
+        OpenIntent::RevealTarget => match target.shortcut_target(&read) {
+            Some(ShortcutTarget::Present(path)) => {
+                ("reveal_in_explorer", serde_json::json!({"path": path}))
+            }
+            // It names a path that is not there.
+            Some(ShortcutTarget::Missing(_)) => return Err("invalid_target".into()),
+            // It names no path (a web address or a shell object), so there is nothing
+            // to show. The card itself opens as well as ever.
+            None => return Err("no_target_path".into()),
+        },
+        OpenIntent::Reveal => (
+            "reveal_in_explorer",
+            serde_json::json!({"path": target.path().ok_or("invalid_target")?}),
+        ),
+        OpenIntent::Open => match target {
+            Target::Web { url } => ("open_url", serde_json::json!({"url": url})),
+            Target::ShellApplication { app_id } => (
+                "open_path",
+                serde_json::json!({"path": shell_app_path(app_id)}),
+            ),
+            // Layouts from 0.30.0 could contain .url files saved by the picker.
+            Target::File { path }
+                if std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("url")) =>
+            {
+                let Target::Web { url } = Target::from_path(std::path::Path::new(path))
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Err("invalid_target".into());
+                };
+                ("open_url", serde_json::json!({"url": url}))
+            }
+            _ => ("open_path", serde_json::json!({"path": target.path()})),
+        },
+    };
+    Ok((capability, args))
+}
+
+/// The path a card's shortcut points to. It is what the shortcut says, whether
+/// or not the file is still there; `None` when the shortcut does not point to a
+/// path (a web address or a shell object).
+#[tauri::command]
+pub async fn quick_panel_shortcut_target(
+    window: WebviewWindow,
+    epoch: u64,
+    revision: u64,
+    id: u32,
+) -> Result<Option<String>, String> {
+    let state = require_panel(&window)?;
+    blocking(move || {
+        {
+            let session = state.session.lock().unwrap();
+            if session.epoch != epoch || session.stage != Stage::Shown {
+                return Err("old_session".into());
+            }
+        }
+        let target = state
+            .store
+            .target(revision, id)
+            .map_err(|error| error.to_string())?;
+        let shortcut = target.shortcut_path().ok_or("invalid_target")?;
+        Ok(read_shortcut_target(shortcut))
+    })
+    .await
 }
 
 /// Choose whether a folder orders its members by hand or by how often they open.
@@ -1168,5 +1246,97 @@ mod tests {
         assert!(panel.shown(second));
         assert!(panel.end(Some(second)).is_some());
         assert!(!panel.shown(second));
+    }
+
+    /// Where a shortcut file points is told to `launch`. Only whether what it
+    /// names is on the disk is looked at, in a directory of the test's own.
+    #[test]
+    fn a_shortcut_whose_target_is_gone_is_not_opened() {
+        fn ask(
+            target: &Target,
+            intent: OpenIntent,
+            read: &dyn Fn(&str) -> Option<String>,
+        ) -> Result<(&'static str, serde_json::Value), String> {
+            launch(target, intent, read)
+        }
+        let path = |args: &serde_json::Value| args["path"].as_str().map(str::to_owned);
+
+        let kept = tempfile::tempdir().unwrap();
+        let program = kept.path().join("tool.exe");
+        std::fs::write(&program, b"").unwrap();
+        let program = program.to_string_lossy().into_owned();
+        // A place that was, and is no more.
+        let removed = tempfile::tempdir().unwrap();
+        let gone = removed.path().join("tool.exe");
+        drop(removed);
+        let gone = gone.to_string_lossy().into_owned();
+
+        let shortcut = Target::Application {
+            path: "C:\\Tools\\Tool.lnk".into(),
+        };
+        let there = |_: &str| Some(program.clone());
+        let not_there = |_: &str| Some(gone.clone());
+        let no_path = |_: &str| None;
+        let unread = |_: &str| -> Option<String> { panic!("the shortcut file was read") };
+        let file = "C:\\Tools\\Tool.lnk";
+
+        // Opening it asks for nothing: the panel is told the target is unavailable.
+        assert_eq!(
+            ask(&shortcut, OpenIntent::Open, &not_there).unwrap_err(),
+            "invalid_target"
+        );
+        // With the target there, and with no path to check, the file itself is opened.
+        assert_eq!(
+            ask(&shortcut, OpenIntent::Open, &there).map(|(asked, args)| (asked, path(&args))),
+            Ok(("open_path", Some(file.into())))
+        );
+        assert_eq!(
+            ask(&shortcut, OpenIntent::Open, &no_path).map(|(_, args)| path(&args)),
+            Ok(Some(file.into()))
+        );
+        // Showing the shortcut itself in Explorer does not look into it.
+        assert_eq!(
+            ask(&shortcut, OpenIntent::Reveal, &unread).map(|(asked, args)| (asked, path(&args))),
+            Ok(("reveal_in_explorer", Some(file.into())))
+        );
+        // Showing what it points to needs that to be there, and needs it to be a path:
+        // a shortcut to a web address has nothing to show, and is not failing to open.
+        assert_eq!(
+            ask(&shortcut, OpenIntent::RevealTarget, &there).map(|(_, args)| path(&args)),
+            Ok(Some(program.clone()))
+        );
+        assert_eq!(
+            ask(&shortcut, OpenIntent::RevealTarget, &not_there).unwrap_err(),
+            "invalid_target"
+        );
+        assert_eq!(
+            ask(&shortcut, OpenIntent::RevealTarget, &no_path).unwrap_err(),
+            "no_target_path"
+        );
+
+        // Everything else opens, and is shown, as it was.
+        let web = Target::Web {
+            url: "https://example.com/".into(),
+        };
+        assert_eq!(
+            ask(&web, OpenIntent::Open, &no_path)
+                .map(|(asked, args)| (asked, args["url"].as_str().map(str::to_owned))),
+            Ok(("open_url", Some("https://example.com/".into())))
+        );
+        assert_eq!(ask(&web, OpenIntent::Reveal, &no_path).unwrap_err(), "invalid_target");
+        let packaged = Target::ShellApplication {
+            app_id: "P_p!App".into(),
+        };
+        assert_eq!(
+            ask(&packaged, OpenIntent::Open, &no_path).map(|(_, args)| path(&args)),
+            Ok(Some("shell:AppsFolder\\P_p!App".into()))
+        );
+        let document = Target::File {
+            path: "C:\\Users\\me\\report.docx".into(),
+        };
+        assert_eq!(
+            ask(&document, OpenIntent::Open, &unread).map(|(_, args)| path(&args)),
+            Ok(Some("C:\\Users\\me\\report.docx".into()))
+        );
     }
 }

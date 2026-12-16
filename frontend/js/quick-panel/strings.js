@@ -83,6 +83,11 @@ const labels = {
     dissolved: ["已解散分组", "Group dissolved"],
     removed: ["已移除快捷方式", "Shortcut removed"], placed: ["已放到 {place}", "Placed in {place}"],
     copied: ["已复制目标路径", "Target path copied"], copyFailed: ["复制失败，请重试", "Copy failed. Try again."],
+    // A shortcut file stands for something else; where that is, the host reads from the file.
+    revealTarget: ["打开目标所在位置", "Show target in File Explorer"],
+    copyShortcut: ["复制快捷方式路径", "Copy shortcut path"],
+    shortcutCopied: ["已复制快捷方式路径", "Shortcut path copied"],
+    shortcutNoTarget: ["这个快捷方式指向的不是文件路径。", "This shortcut does not point to a file path."],
     copyUrl: ["复制网址", "Copy URL"], urlCopied: ["已复制网址", "URL copied"],
     editUrl: ["编辑网址", "Edit URL"],
     syncUrl: ["同步此网址", "Sync this URL"],

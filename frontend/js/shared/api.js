@@ -888,8 +888,14 @@ export const planQuickPanelDrop = (epoch, id, revision, viewport, anchor) =>
 // `duplicates` adds rows already pinned, after the rows the user kept checked.
 export const commitQuickPanelDrop = (epoch, id, selected, duplicates = false) =>
     invoke("quick_panel_commit_drop", {epoch, id, selected, duplicates});
-export const openQuickPanelTarget = (epoch, revision, id, reveal) =>
-    invoke("quick_panel_open", {epoch, revision, id, reveal});
+// `intent` is what to do with the card's target: open it, show it in File Explorer,
+// or show what it points to when it is a shortcut file (`open` / `reveal` / `reveal_target`).
+export const openQuickPanelTarget = (epoch, revision, id, intent = "open") =>
+    invoke("quick_panel_open", {epoch, revision, id, intent});
+// Where a card's shortcut file points, read from the file. Null when it points to
+// something that is not a path, such as a web address.
+export const quickPanelShortcutTarget = (epoch, revision, id) =>
+    invoke("quick_panel_shortcut_target", {epoch, revision, id});
 export const setQuickPanelSortMode = (epoch, group, mode) =>
     invoke("quick_panel_set_sort_mode", {epoch, group, mode});
 export const setQuickPanelActiveWorkspace = (epoch, workspace) =>

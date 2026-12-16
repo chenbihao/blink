@@ -1051,63 +1051,16 @@ pub async fn open_containing_folder(path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn open_lnk_target(lnk_path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
-        use windows::Win32::System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize, IPersistFile,
-        };
-        use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW};
+        use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::{GUID, Interface, PCWSTR, w};
+        use windows::core::{PCWSTR, w};
 
-        // CLSID_ShellLink（00021401-0000-0000-C000-000000000046）
-        const CLSID_SHELLLINK: GUID = GUID::from_u128(0x00021401_0000_0000_C000_000000000046);
-
-        // COM 初始化（与 icon.rs 同模式：APARTMENTTHREADED，已初始化则跳过）
-        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let should_uninit = com_hr.is_ok();
-        struct ComUninit(bool);
-        impl Drop for ComUninit {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-        let _com = ComUninit(should_uninit);
+        // 快捷方式指向哪里从 infra 读（0.31.14），工作台的卡片也从那里读。
+        let target = crate::infra::platform::shell::read_shortcut_target(&lnk_path).ok_or(
+            "读不到快捷方式指向的文件路径（快捷方式已不存在，或它指向的是 URL 或 UWP 应用）",
+        )?;
 
         unsafe {
-            // 创建 ShellLink COM 对象
-            let link: IShellLinkW = CoCreateInstance(&CLSID_SHELLLINK, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("创建 ShellLink 失败: {e}"))?;
-
-            // 加载 .lnk 文件
-            let persist: IPersistFile = link
-                .cast()
-                .map_err(|e| format!("获取 IPersistFile 失败: {e}"))?;
-            let lnk_wide: Vec<u16> = lnk_path.encode_utf16().chain(std::iter::once(0)).collect();
-            persist
-                .Load(
-                    PCWSTR(lnk_wide.as_ptr()),
-                    windows::Win32::System::Com::STGM_READ,
-                )
-                .map_err(|e| format!("加载 .lnk 失败: {e}"))?;
-
-            // 解析目标路径
-            let mut buf = [0u16; 1024];
-            let mut find_data: WIN32_FIND_DATAW = std::mem::zeroed();
-            link.GetPath(&mut buf, &mut find_data as *mut _, 0)
-                .map_err(|e| format!("获取目标路径失败: {e}"))?;
-
-            let target = PCWSTR(buf.as_ptr())
-                .to_string()
-                .map_err(|e| format!("路径转换失败: {e}"))?;
-            let target = target.trim();
-
-            if target.is_empty() {
-                return Err("快捷方式未指向文件路径（可能是 URL 或 UWP 应用）".into());
-            }
-
             // 用 explorer /select 定位到目标文件
             let normalized = target.replace('/', "\\");
             let arg = format!("/select,{normalized}");

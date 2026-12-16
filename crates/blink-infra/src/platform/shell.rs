@@ -1,8 +1,42 @@
-//! Windows Shell API——UWP/MSIX 应用枚举（0.14.6 §2.3 从 domain/search/windows.rs 迁入）。
+//! Windows Shell API——UWP/MSIX 应用枚举（0.14.6 §2.3 从 domain/search/windows.rs 迁入），
+//! 以及读取 `.lnk` 快捷方式指向哪里（0.31.14）。
 //!
-//! 把 Win32 Shell API 调用（COM init / SHCreateItemFromParsingName / IPropertyStore）
-//! 收进 infra，返回原始数据 `(display_name, shell_path)`。domain 层用这些数据
-//! 构造 `AppEntry`，不直接 `use windows::`。
+//! 把 Win32 Shell API 调用（COM init / SHCreateItemFromParsingName / IPropertyStore /
+//! IShellLinkW）收进 infra，返回原始数据。domain 层用这些数据构造 `AppEntry` 和
+//! 工作台的判定，不直接 `use windows::`。
+
+/// 本线程的 COM 已按 STA 初始化，离开作用域时释放。线程原本是别的模型时
+/// （`RPC_E_CHANGED_MODE`）这里没有初始化成功，也就不释放：那不是这里初始化的。
+#[cfg(target_os = "windows")]
+struct ComApartment(bool);
+
+#[cfg(target_os = "windows")]
+impl ComApartment {
+    fn enter() -> Self {
+        let initialized = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        }
+        .is_ok();
+        Self(initialized)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// `CLSID_ShellLink`：系统的快捷方式对象。
+#[cfg(target_os = "windows")]
+const SHELL_LINK: windows::core::GUID =
+    windows::core::GUID::from_u128(0x00021401_0000_0000_C000_000000000046);
 
 /// 扫描 shell:AppsFolder 中的 UWP/MSIX 应用，返回 `(display_name, shell_path)` 列表。
 ///
@@ -10,7 +44,6 @@
 #[cfg(target_os = "windows")]
 pub fn scan_uwp_apps() -> Vec<(String, String)> {
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::UI::Shell::{
@@ -21,18 +54,7 @@ pub fn scan_uwp_apps() -> Vec<(String, String)> {
     let start = std::time::Instant::now();
     let mut results = Vec::new();
 
-    // COM 初始化 RAII guard
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let should_uninit = com_hr.is_ok();
-    struct ComUninit(bool);
-    impl Drop for ComUninit {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    let _com = ComUninit(should_uninit);
+    let _com = ComApartment::enter();
 
     let result = (|| -> Result<(), windows::core::Error> {
         unsafe {
@@ -127,6 +149,55 @@ pub fn scan_uwp_apps() -> Vec<(String, String)> {
 #[cfg(not(target_os = "windows"))]
 pub fn scan_uwp_apps() -> Vec<(String, String)> {
     Vec::new()
+}
+
+/// `.lnk` 指向的文件系统路径（0.31.14）。
+///
+/// 路径里的环境变量已由 Shell 展开。目标还在不在由调用方到磁盘上判断：
+/// 快捷方式指向哪里，和它现在打不打得开，是两件事。
+///
+/// 返回 `None`：文件读不成快捷方式，或者它指向的不是文件系统路径
+/// （网址，或控制面板、打包应用这类 Shell 命名空间里的对象）。
+#[cfg(target_os = "windows")]
+pub fn read_shortcut_target(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::IShellLinkW;
+    use windows::core::{Interface, PCWSTR};
+
+    // Shell 给快捷方式目标留的缓冲（INFOTIPSIZE）。
+    const MAX_TARGET: usize = 1024;
+
+    let _com = ComApartment::enter();
+    let read = || -> windows::core::Result<String> {
+        unsafe {
+            let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let link: IShellLinkW = CoCreateInstance(&SHELL_LINK, None, CLSCTX_INPROC_SERVER)?;
+            let file: IPersistFile = link.cast()?;
+            file.Load(PCWSTR(path.as_ptr()), STGM_READ)?;
+            let mut buffer = vec![0u16; MAX_TARGET];
+            let mut found = WIN32_FIND_DATAW::default();
+            link.GetPath(&mut buffer, &mut found, 0)?;
+            Ok(PCWSTR(buffer.as_ptr()).to_string()?)
+        }
+    };
+    match read() {
+        Ok(target) => {
+            let target = target.trim();
+            (!target.is_empty()).then(|| target.to_owned())
+        }
+        Err(error) => {
+            tracing::debug!(%path, error = %error, "读取快捷方式目标失败");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_shortcut_target(_path: &str) -> Option<String> {
+    None
 }
 
 /// 以管理员权限运行指定程序（UAC 提权，0.26.14）。
@@ -265,4 +336,80 @@ pub fn run_elevated_wait(exe: &std::path::Path, args: &str) -> Result<(), String
 #[cfg(not(target_os = "windows"))]
 pub fn run_elevated_wait(_exe: &std::path::Path, _args: &str) -> Result<(), String> {
     Err("服务管理仅支持 Windows".to_string())
+}
+
+/// 快捷文件的读法。每份都在进程自己的临时目录里写一个真实的 `.lnk`，不碰用户的文件。
+/// 指向网址或 Shell 命名空间对象的 `.lnk` 在这里造不出来，那两种留待实机复验。
+#[cfg(all(test, target_os = "windows"))]
+mod shortcut_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::IShellLinkW;
+    use windows::core::{Interface, PCWSTR};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// `directory` 里名为 `name` 的快捷方式，指向 `target`，由 Shell 自己写下。
+    fn write_shortcut(directory: &Path, name: &str, target: &Path) -> PathBuf {
+        let _com = ComApartment::enter();
+        let shortcut = directory.join(name);
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&SHELL_LINK, None, CLSCTX_INPROC_SERVER)
+                .expect("系统的快捷方式对象可以创建");
+            link.SetPath(PCWSTR(wide(&target.to_string_lossy()).as_ptr()))
+                .expect("可以设置快捷方式的目标");
+            let file: IPersistFile = link.cast().expect("快捷方式对象也是 IPersistFile");
+            file.Save(PCWSTR(wide(&shortcut.to_string_lossy()).as_ptr()), true)
+                .expect("快捷方式可以保存");
+        }
+        shortcut
+    }
+
+    /// Shell 回报路径时大小写与分隔符可能与写入时不同，比的是同一个位置。
+    fn same_place(read: &str, expected: &Path) -> bool {
+        read.replace('/', "\\").eq_ignore_ascii_case(&expected.to_string_lossy().replace('/', "\\"))
+    }
+
+    #[test]
+    fn a_shortcut_says_what_it_points_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("tool.exe");
+        std::fs::write(&program, b"").unwrap();
+        let folder = directory.path().join("projects");
+        std::fs::create_dir(&folder).unwrap();
+
+        let to_program = write_shortcut(directory.path(), "Tool.lnk", &program);
+        let to_folder = write_shortcut(directory.path(), "Projects.lnk", &folder);
+        let program = read_shortcut_target(&to_program.to_string_lossy()).unwrap();
+        let folder = read_shortcut_target(&to_folder.to_string_lossy()).unwrap();
+        assert!(same_place(&program, &directory.path().join("tool.exe")), "{program}");
+        assert!(same_place(&folder, &directory.path().join("projects")), "{folder}");
+    }
+
+    #[test]
+    fn a_shortcut_keeps_saying_where_it_pointed_once_the_target_is_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("tool.exe");
+        std::fs::write(&program, b"").unwrap();
+        let shortcut = write_shortcut(directory.path(), "Tool.lnk", &program);
+        std::fs::remove_file(&program).unwrap();
+
+        let read = read_shortcut_target(&shortcut.to_string_lossy()).unwrap();
+        assert!(same_place(&read, &program), "目标没了，快捷方式仍说出它指向哪里：{read}");
+    }
+
+    #[test]
+    fn what_is_not_a_shortcut_points_nowhere() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("notes.txt");
+        std::fs::write(&plain, b"").unwrap();
+        assert_eq!(read_shortcut_target(&plain.to_string_lossy()), None);
+        assert_eq!(
+            read_shortcut_target(&directory.path().join("missing.lnk").to_string_lossy()),
+            None
+        );
+    }
 }
