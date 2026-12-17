@@ -171,7 +171,9 @@ export const TOOL_GROUPS = {
     select: 'direct',
     rect: 'shape', ellipse: 'shape',
     spotlight: 'shape', 'spotlight-multi': 'shape', magnifier: 'shape',
-    pencil: 'stroke', line: 'stroke', arrow: 'stroke',
+    // 0.31.15：箭头/线段（两点定形直线类）从画笔组拆出独立成组
+    arrow: 'line', line: 'line',
+    pencil: 'stroke',
     'highlight-multiply': 'stroke', 'highlight-translucent': 'stroke',
     text: 'text', watermark: 'text',
     number: 'text',
@@ -184,6 +186,7 @@ export const TOOL_GROUPS = {
 // selectTool / bindToolbar 通过 mainId/iconId 按 id 查找 DOM，不在模块加载时强求 DOM 就绪。
 const GROUP_META = {
     shape: {mainId: 'shape-main', iconId: 'shape-main-icon', dropdown: '#shape-dropdown'},
+    line: {mainId: 'line-main', iconId: 'line-main-icon', dropdown: '#line-dropdown'},
     stroke: {mainId: 'stroke-main', iconId: 'stroke-main-icon', dropdown: '#stroke-dropdown'},
     text: {mainId: 'text-main', iconId: 'text-main-icon', dropdown: '#text-dropdown'},
     blur: {mainId: 'blur-main', iconId: 'blur-main-icon', dropdown: '#blur-dropdown'},
@@ -192,7 +195,7 @@ const GROUP_META = {
 
 /**
  * 快捷键组内循环切换：重复按同一组快捷键时，切换到组内下一个工具。
- * @param {string} groupName — 'shape' | 'stroke' | 'text' | 'blur' | 'eraser'
+ * @param {string} groupName — 'shape' | 'line' | 'stroke' | 'text' | 'blur' | 'eraser'
  * @returns {string|null} 切换后的工具名（null 表示组不存在或无可切换工具）
  */
 export function cycleToolInGroup(groupName) {
@@ -796,12 +799,13 @@ export function bindToolbar() {
 
     // 0.15.0：GROUP_META 已是模块级常量，不再在 bindToolbar 里赋值
     const shapeMain = document.getElementById('shape-main');
+    const lineMain = document.getElementById('line-main');
     const strokeMain = document.getElementById('stroke-main');
     const textMain = document.getElementById('text-main');
     const blurMain = document.getElementById('blur-main');
     const eraserMain = document.getElementById('eraser-main');
 
-    [shapeMain, strokeMain, textMain, blurMain, eraserMain].forEach((btn) => {
+    [shapeMain, lineMain, strokeMain, textMain, blurMain, eraserMain].forEach((btn) => {
         if (!btn) return;
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -829,7 +833,7 @@ export function bindToolbar() {
         }, {passive: false});
     });
 
-    document.querySelectorAll('#shape-dropdown .dropdown-item, #stroke-dropdown .dropdown-item, #text-dropdown .dropdown-item, #blur-dropdown .dropdown-item').forEach((item) => {
+    document.querySelectorAll('#shape-dropdown .dropdown-item, #line-dropdown .dropdown-item, #stroke-dropdown .dropdown-item, #text-dropdown .dropdown-item, #blur-dropdown .dropdown-item').forEach((item) => {
         item.addEventListener('click', () => selectTool(item.dataset.tool));
     });
     // 0.15.9：放大镜倍率子菜单按钮

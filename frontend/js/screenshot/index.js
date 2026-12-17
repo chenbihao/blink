@@ -2648,7 +2648,7 @@ document.addEventListener('keydown', (e) => {
         return;
     }
     // ── Alt 快捷键：工具切换（仅标注模式生效）──────────
-    // Alt+` → 选取工具；Alt+1~5 → 图形/画笔/文字/马赛克/橡皮；重复按循环组内下一个
+    // Alt+` → 选取工具；Alt+1~6 → 图形/线段/画笔/文字/马赛克/橡皮；重复按循环组内下一个
     if (e.altKey && !e.ctrlKey && !e.metaKey && ss.isAnnotating) {
         // IME 组合中的按键不属于快捷键
         if (e.isComposing || e.keyCode === 229) return;
@@ -2686,26 +2686,34 @@ document.addEventListener('keydown', (e) => {
         }
         if (key === '2') {
             e.preventDefault();
+            // 0.31.15：线段组（箭头/线段）从画笔组拆出，Alt+2 归线段组
+            if (TOOL_GROUPS[annot.getTool()] === 'line') cycleToolInGroup('line');
+            else selectTool('arrow');
+            flashToolDropdown(annot.getTool());
+            return;
+        }
+        if (key === '3') {
+            e.preventDefault();
             if (TOOL_GROUPS[annot.getTool()] === 'stroke') cycleToolInGroup('stroke');
             else selectTool('pencil');
             flashToolDropdown(annot.getTool());
             return;
         }
-        if (key === '3') {
+        if (key === '4') {
             e.preventDefault();
             if (TOOL_GROUPS[annot.getTool()] === 'text') cycleToolInGroup('text');
             else selectTool('text');
             flashToolDropdown(annot.getTool());
             return;
         }
-        if (key === '4') {
+        if (key === '5') {
             e.preventDefault();
             if (TOOL_GROUPS[annot.getTool()] === 'blur') cycleToolInGroup('blur');
             else selectTool('pixelate');
             flashToolDropdown(annot.getTool());
             return;
         }
-        if (key === '5') {
+        if (key === '6') {
             e.preventDefault();
             if (TOOL_GROUPS[annot.getTool()] === 'eraser') cycleToolInGroup('eraser');
             else selectTool('eraser');

@@ -239,24 +239,37 @@
         </div>
     </div>
 
-    <!-- 画笔分组：铅笔/箭头/荧光笔（正片叠底/半透明）
-         0.15.0：箭头从一级默认降为下拉子项，画笔（pencil）作组默认
-         0.15.8-fix：hover 自动展开 -->
+    <!-- 线段分组：箭头/线段（两点定形的直线类）
+         0.31.15：从画笔组拆出独立成组（图形=几何拖拽、画笔=自由墨迹，直线类居中独立），
+         首选箭头作组默认；hover 自动展开同 0.15.8-fix -->
     <div class="dropdown-wrap" data-toolbar-part="drawing">
-        <button class="tool-btn split-main" data-tool="pencil" id="stroke-main" title="画笔 Alt+2">
-            <span id="stroke-main-icon"><svg aria-hidden="true" class="icon"><use href="#icon-pencil"/></svg></span>
+        <button class="tool-btn split-main" data-tool="arrow" id="line-main" title="箭头 Alt+2">
+            <span id="line-main-icon"><svg aria-hidden="true" class="icon"><use href="#icon-move-up-right"/></svg></span>
             <span class="kbd-hint">2</span>
+        </button>
+        <div class="dropdown" data-open="false" id="line-dropdown">
+            <button class="dropdown-item active" data-tool="arrow"><span class="item-icon"><svg aria-hidden="true"
+                                                                                                class="icon"><use
+                    href="#icon-move-up-right"/></svg></span><span class="item-label">箭头</span></button>
+            <button class="dropdown-item" data-tool="line"><span class="item-icon"><svg aria-hidden="true"
+                                                                                        class="icon"><use
+                    href="#icon-slash"/></svg></span><span class="item-label">线段</span></button>
+        </div>
+    </div>
+
+    <!-- 画笔分组：铅笔/荧光笔（正片叠底/半透明），纯自由墨迹
+         0.15.0：箭头从一级默认降为下拉子项，画笔（pencil）作组默认
+         0.15.8-fix：hover 自动展开
+         0.31.15：线段/箭头拆到线段组（Alt+2），画笔组顺延为 Alt+3 -->
+    <div class="dropdown-wrap" data-toolbar-part="drawing">
+        <button class="tool-btn split-main" data-tool="pencil" id="stroke-main" title="画笔 Alt+3">
+            <span id="stroke-main-icon"><svg aria-hidden="true" class="icon"><use href="#icon-pencil"/></svg></span>
+            <span class="kbd-hint">3</span>
         </button>
         <div class="dropdown" data-open="false" id="stroke-dropdown">
             <button class="dropdown-item active" data-tool="pencil"><span class="item-icon"><svg aria-hidden="true"
                                                                                                  class="icon"><use
                     href="#icon-pencil"/></svg></span><span class="item-label">铅笔</span></button>
-            <button class="dropdown-item" data-tool="line"><span class="item-icon"><svg aria-hidden="true"
-                                                                                        class="icon"><use
-                    href="#icon-slash"/></svg></span><span class="item-label">线段</span></button>
-            <button class="dropdown-item" data-tool="arrow"><span class="item-icon"><svg aria-hidden="true"
-                                                                                         class="icon"><use
-                    href="#icon-move-up-right"/></svg></span><span class="item-label">箭头</span></button>
             <button class="dropdown-item" data-tool="highlight-multiply"><span class="item-icon"><svg aria-hidden="true"
                                                                                                       class="icon"><use
                     href="#icon-ticket-slash"/></svg></span><span class="item-label">荧光笔・正片叠底</span></button>
@@ -271,9 +284,9 @@
          0.15.11：二级菜单内容移至工具栏下方 sub-panel，hover dropdown 只保留工具选择
          0.15.8-fix：hover 自动展开 -->
     <div class="dropdown-wrap" data-toolbar-part="drawing">
-        <button class="tool-btn split-main" data-tool="text" id="text-main" title="文字 Alt+3">
+        <button class="tool-btn split-main" data-tool="text" id="text-main" title="文字 Alt+4">
             <span id="text-main-icon">A</span>
-            <span class="kbd-hint">3</span>
+            <span class="kbd-hint">4</span>
         </button>
         <div class="dropdown dropdown-text" data-open="false" id="text-dropdown">
             <!-- 0.15.14：移除多余的 dropdown-view 包裹，与其他 dropdown 结构一致 -->
@@ -290,9 +303,9 @@
     <!-- 马赛克分组：马赛克/高斯模糊（框选与画笔均使用像素块马赛克，覆盖形状不同）
          0.15.8-fix：hover 自动展开 -->
     <div class="dropdown-wrap" data-toolbar-part="drawing">
-        <button class="tool-btn split-main" data-tool="pixelate" id="blur-main" title="马赛克 Alt+4">
+        <button class="tool-btn split-main" data-tool="pixelate" id="blur-main" title="马赛克 Alt+5">
             <span id="blur-main-icon"><span aria-hidden="true" class="icon-mask icon-mask-mosaic"></span></span>
-            <span class="kbd-hint">4</span>
+            <span class="kbd-hint">5</span>
         </button>
         <div class="dropdown" data-open="false" id="blur-dropdown">
             <div class="mode-switcher">
@@ -316,11 +329,11 @@
 
     <!-- 橡皮（0.15.1：转 dropdown，含模式切换器。0.15.8-fix：hover 自动展开） -->
     <div class="dropdown-wrap" data-toolbar-part="drawing">
-        <button class="tool-btn split-main" data-tool="eraser" id="eraser-main" title="橡皮 Alt+5">
+        <button class="tool-btn split-main" data-tool="eraser" id="eraser-main" title="橡皮 Alt+6">
             <svg aria-hidden="true" class="icon">
                 <use href="#icon-eraser"/>
             </svg>
-            <span class="kbd-hint">5</span></button>
+            <span class="kbd-hint">6</span></button>
         <div class="dropdown" data-open="false" id="eraser-dropdown">
             <div class="mode-switcher">
                 <button class="mode-btn active" data-mode="brush">画笔</button>

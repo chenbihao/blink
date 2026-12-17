@@ -127,7 +127,7 @@ Summon: `Alt+A` in the main window (empty input; can be promoted to a global hot
 | Smart pre-selection | Hover over a window / control, then click | Adopt the highlighted region; click near a window edge to select the whole window |
 | Free-form selection | Left-button drag | Live `(x, y) w × h` size label |
 | Adjust region | Drag the 8 edge handles / drag inside the region | Resize / move (clamped to the monitor) |
-| Toolbar | Appears automatically after selection | Shapes (rectangle/ellipse/spotlight/magnifier), pens (pencil/arrow/highlighter), text (text/numbered badge/watermark), mosaic/Gaussian blur, eraser |
+| Toolbar | Appears automatically after selection | Shapes (rectangle/ellipse/spotlight/magnifier), lines (arrow/line segment), pens (pencil/highlighter), text (text/numbered badge/watermark), mosaic/Gaussian blur, eraser |
 | Undo / redo / reset | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) / `Ctrl+R` | Annotation-command-level undo; while editing text, undo/redo applies to the text |
 | Output | Copy / save / pin / OCR / translate / translate & pin / stash in Workbench (see §5) | Double-click inside the region to confirm copying the screenshot, including over OCR text; after OCR, translate on the image or drag-select text to copy; "Stash in Workbench" lives under "More" and only appears while the Workbench is enabled |
 | Scrolling capture | Toolbar "Scrolling capture" | Scrolls the target window and stitches frames; supports "auto scroll"; enters annotation mode when done |
@@ -138,11 +138,11 @@ Summon: `Alt+A` in the main window (empty input; can be promoted to a global hot
 | Trick | Trigger | Notes |
 |---|---|---|
 | Shortcut badges | **Hold `Alt` / `Ctrl`** | `Alt` shows tool-switching badges; `Ctrl` shows Z/Y/R badges for undo / redo / reset |
-| Cycle within group | Repeat `Alt+1`~`Alt+5` | Cycles tools within the group and briefly expands the dropdown to show the current item |
+| Cycle within group | Repeat `Alt+1`~`Alt+6` | Cycles tools within the group and briefly expands the dropdown to show the current item |
 | Wheel tunes everything | Wheel over a tool group button / thickness step / intensity·font-size slider / hue·opacity bar / preset swatches or the color dot / color format | Switches tools, adjusts thickness, steps sliders, tunes color, switches formats respectively; when the current color is a preset, the wheel steps through the hue ring |
 | Brush size on the canvas | Select a brush tool, then scroll inside the region | Scroll up for thicker strokes, down for thinner; the cursor shows the brush width |
 | Square constraint | Hold `Shift` while selecting / drawing rectangles or ellipses | Ratio constraint, applied live on press and release |
-| Line segment | Stroke-group dropdown → "Line": click to set the start (preview follows the cursor), click again to commit; or drag from press to release | Each segment undoes on its own; `Esc` cancels the pending segment first; hold `Shift` and keep clicking to chain a polyline |
+| Line segment | Lines-group dropdown → "Line segment": click to set the start (preview follows the cursor), click again to commit; or drag from press to release | Each segment undoes on its own; `Esc` cancels the pending segment first; hold `Shift` and keep clicking to chain a polyline |
 | Continuous lines (pencil) | Pencil tool: click to drop an anchor, hold `Shift` to preview, click to commit | Clicks chain into a polyline, each segment undoes on its own; release `Shift` or press `Esc` to end the line |
 | Double-click full-screen copy | Double-click the dim overlay without a selection | Copies the whole screen |
 | Right-click has three meanings | No selection = cancel / annotating = copy region / selecting text = text menu | One right-click, three semantics |
@@ -415,7 +415,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 
 | Keys | Action |
 |---|---|
-| `Alt+1` ~ `Alt+5` | Switch tool groups (repeat to cycle within the group) |
+| `Alt+1` ~ `Alt+6` | Switch tool groups (repeat to cycle within the group) |
 | Hold `Alt` | Show shortcut badges |
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) / `Ctrl+R` | Undo / redo / reset annotations |
 | `Shift` (while selecting / drawing) | Square / ratio constraint |

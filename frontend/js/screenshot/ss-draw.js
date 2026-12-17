@@ -349,7 +349,8 @@ export function redrawAnnotPreview() {
             const h = Math.abs(annotCurrentY - annotStartY);
             annotCtx.strokeStyle = annot.getColor();
             annotCtx.lineWidth = annot.getWidthForTool('rect');
-            if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash([8, 4]);
+            // 0.31.15：虚线段长随线宽自适应（annot.dashPattern），与成品 executeCommand 一致
+            if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash(annot.dashPattern(annot.getWidthForTool('rect')));
             annotCtx.strokeRect(x, y, w, h);
             annotCtx.setLineDash([]);
             break;
@@ -361,7 +362,8 @@ export function redrawAnnotPreview() {
             const ry = Math.abs(annotCurrentY - annotStartY) / 2;
             annotCtx.strokeStyle = annot.getColor();
             annotCtx.lineWidth = annot.getWidthForTool('ellipse');
-            if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash([8, 4]);
+            // 0.31.15：虚线段长随线宽自适应（annot.dashPattern），与成品 executeCommand 一致
+            if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash(annot.dashPattern(annot.getWidthForTool('ellipse')));
             annotCtx.beginPath();
             annotCtx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
             annotCtx.stroke();
@@ -385,7 +387,8 @@ export function redrawAnnotPreview() {
                 annotCtx.lineWidth = annot.getWidthForTool('pencil');
                 annotCtx.lineCap = 'round';
                 annotCtx.lineJoin = 'round';
-                if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash([8, 4]);
+                // 0.31.15：虚线段长随线宽自适应（annot.dashPattern），与成品 executeCommand 一致
+                if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash(annot.dashPattern(annot.getWidthForTool('pencil')));
                 annotCtx.beginPath();
                 annotCtx.moveTo(pts[0].x, pts[0].y);
                 for (let i = 1; i < pts.length; i++) {
@@ -637,7 +640,8 @@ export function redrawAnnotLinePreview() {
         annotCtx.lineWidth = annot.getStrokeWidth();
         annotCtx.lineCap = 'round';
         annotCtx.lineJoin = 'round';
-        if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash([8, 4]);
+        // 0.31.15：虚线段长随线宽自适应（annot.dashPattern），与成品 pencil 一致
+        if (annot.getStrokeStyle() === 'dashed') annotCtx.setLineDash(annot.dashPattern(annot.getStrokeWidth()));
         annotCtx.beginPath();
         annotCtx.moveTo(anchor.x, anchor.y);
         annotCtx.lineTo(end.x, end.y);

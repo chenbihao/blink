@@ -279,6 +279,18 @@ export function commitLineSegment(p) {
 }
 
 /**
+ * 0.31.15：虚线段长随线宽自适应——dash≈2×宽、gap≈1×宽（默认宽 4 时维持旧固定 [8,4] 观感）；
+ * 窄线给最小段长，避免 1-2px 时 dash/gap 小到糊成实线。
+ * 箭头/矩形/椭圆/铅笔（两点连线）的成品绘制与 ss-draw 拖拽预览共用，export 供后者引用。
+ * @param {number} width 线宽（bitmap px）
+ * @returns {number[]} canvas setLineDash 段长模式
+ */
+export function dashPattern(width) {
+    const w = width > 0 ? width : 4;
+    return [Math.max(w * 2, 6), Math.max(w, 3)];
+}
+
+/**
  * 0.28.26：箭头几何与绘制（预览与最终命令共用的唯一实现）。
  *
  * 实心三角头部替代旧"两翼独立粗线拼接"——独立子路径的端帽无法连续成尖角，
@@ -319,7 +331,7 @@ export function drawArrowShape(c, p1, p2, opts) {
     // 箭杆止于头部底边附近并少量重叠（重叠 1/4 头长）；极短箭头无箭杆
     const shaftLen = len - headLen * 0.75;
     if (shaftLen > 0) {
-        if (opts && opts.dashed) c.setLineDash([8, 4]);
+        if (opts && opts.dashed) c.setLineDash(dashPattern(width));
         c.beginPath();
         c.moveTo(p1.x, p1.y);
         c.lineTo(p1.x + Math.cos(angle) * shaftLen, p1.y + Math.sin(angle) * shaftLen);
@@ -674,7 +686,7 @@ export function executeCommand(cmd, targetCtx) {
                 const h = Math.abs(p2.y - p1.y);
                 c.strokeStyle = cmd.color || currentColor;
                 c.lineWidth = cmd.width || getWidthForTool(cmd.type);
-                if (cmd.style === 'dashed' || (cmd.style === undefined && config.stroke.style === 'dashed')) c.setLineDash([8, 4]);
+                if (cmd.style === 'dashed' || (cmd.style === undefined && config.stroke.style === 'dashed')) c.setLineDash(dashPattern(cmd.width || getWidthForTool(cmd.type)));
                 c.strokeRect(x, y, w, h);
                 c.setLineDash([]);
                 if (cmd.fill) {
@@ -693,7 +705,7 @@ export function executeCommand(cmd, targetCtx) {
                 const ry = Math.abs(p2.y - p1.y) / 2;
                 c.strokeStyle = cmd.color || currentColor;
                 c.lineWidth = cmd.width || getWidthForTool(cmd.type);
-                if (cmd.style === 'dashed' || (cmd.style === undefined && config.stroke.style === 'dashed')) c.setLineDash([8, 4]);
+                if (cmd.style === 'dashed' || (cmd.style === undefined && config.stroke.style === 'dashed')) c.setLineDash(dashPattern(cmd.width || getWidthForTool(cmd.type)));
                 c.beginPath();
                 c.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
                 c.stroke();
@@ -722,7 +734,7 @@ export function executeCommand(cmd, targetCtx) {
                 c.lineWidth = cmd.width || getWidthForTool(cmd.type);
                 c.lineCap = 'round';
                 c.lineJoin = 'round';
-                if (cmd.style === 'dashed' || (cmd.style === undefined && config.stroke.style === 'dashed')) c.setLineDash([8, 4]);
+                if (cmd.style === 'dashed' || (cmd.style === undefined && config.stroke.style === 'dashed')) c.setLineDash(dashPattern(cmd.width || getWidthForTool(cmd.type)));
                 c.beginPath();
                 c.moveTo(cmd.points[0].x, cmd.points[0].y);
                 for (let i = 1; i < cmd.points.length; i++) {
