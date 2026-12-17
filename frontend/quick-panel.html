@@ -33,6 +33,7 @@
             <button type="button" id="group"></button>
             <button type="button" id="lock"></button>
             <button type="button" id="keep-on-top"></button>
+            <button type="button" id="hide-on-blur"></button>
         </div>
         <button type="button" id="close"></button>
     </header>
@@ -81,6 +82,13 @@
         <button type="button" class="qp-more" id="more" popovertarget="overflow" hidden></button>
         <div class="qp-overflow" id="overflow" popover="auto"></div>
     </footer>
+    <!-- Gutter drag strips: the padding band around the content moves the
+         window, like the toolbar's empty middle does. Nothing interactive sits
+         in the band, so the strips block no click. -->
+    <div class="qp-edge qp-edge-top" data-tauri-drag-region></div>
+    <div class="qp-edge qp-edge-bottom" data-tauri-drag-region></div>
+    <div class="qp-edge qp-edge-left" data-tauri-drag-region></div>
+    <div class="qp-edge qp-edge-right" data-tauri-drag-region></div>
 </div>
 <!-- The name of what is rested on or reached by the keyboard, placed by name-label.js. A manual
      popover: in the top layer, over a dialog or a flyout too, and closed by nothing but us. -->

@@ -4,7 +4,7 @@ import {
     activeWorkspace, canvasSize, CELL, dockCards, groupHead, inFolder, isFolder, MAX_WORKSPACES,
     positionRect, setGroupHead, shownMembers, workspaceView,
 } from "./layout.js";
-import {CARD_ART, density, iconSize, narrowBelow, setDensity} from "./density.js";
+import {CARD_ART, density, DOCK_ICON_GAP, iconSize, narrowBelow, setDensity} from "./density.js";
 import {matchable} from "./match.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
@@ -278,7 +278,12 @@ function renderWorkspaces(rawLayout, activeId, locked) {
     workspaceAdd.disabled = locked || !rawLayout || list.length >= MAX_WORKSPACES;
 }
 
-export function render(rawLayout, locked, failed, opening, usage, activeWorkspaceId = null) {
+/**
+ * Draw the board. `skipDock` leaves the dock row alone: dock cards belong to
+ * every workspace, so a workspace switch redraws the grid without touching
+ * the dock (0.31.17 — rebuilding it flashed the row for a frame).
+ */
+export function render(rawLayout, locked, failed, opening, usage, activeWorkspaceId = null, skipDock = false) {
     const layout = workspaceView(rawLayout, activeWorkspaceId);
     renderedLayout = layout;
     const active = document.activeElement;
@@ -354,7 +359,7 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
         }
     }
     capacity = -1;
-    renderDock(layout, failed, opening);
+    if (!skipDock) renderDock(layout, failed, opening);
     setRoving();
     updateOverflow();
     if (restore) focusObject(restore, home);
@@ -494,7 +499,8 @@ export const groupNode = id => grid.querySelector(`[data-object="${id}"]`);
 
 export function renderDock(layout, failed, opening) {
     const cards = layout ? dockCards(layout) : [];
-    const available = Math.max(1, Math.floor((row.clientWidth - 2) / CELL));
+    const slotWidth = CELL * CARD_ART + DOCK_ICON_GAP;
+    const available = Math.max(1, Math.floor((row.clientWidth - 2) / slotWidth));
     const next = cards.length > available ? Math.max(0, available - 1) : available;
     if (next === capacity) return;
     capacity = next;

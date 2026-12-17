@@ -180,6 +180,13 @@ async fn set_config_value(
             crate::infra::platform::window::update_grace_period(period);
             tracing::debug!(period, "grace period 已更新");
         }
+        // 0.31.16：工作台失焦隐藏开关。设置页与工作台选项菜单双入口共用本 key。
+        "quick_panel_hide_on_blur" => {
+            let enabled: bool = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            crate::app::config::update_quick_panel_hide_on_blur(pool, enabled).await?;
+            crate::infra::platform::window::set_quick_panel_hide_on_blur(enabled);
+            tracing::debug!(enabled, "工作台失焦隐藏开关已更新");
+        }
         "clipboard_enabled" => {
             let enabled: bool = serde_json::from_value(value).map_err(|e| e.to_string())?;
             crate::app::setting_service::apply_clipboard(

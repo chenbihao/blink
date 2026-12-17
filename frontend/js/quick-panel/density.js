@@ -22,6 +22,9 @@ export const density = () => current;
 /** A card's icon is this share of a cell (36px of 64), as the panel's CSS draws it. */
 export const CARD_ART = 0.5625;
 
+/** The gap between icon boxes in the Dock, set by --space-lg in the panel's CSS. */
+export const DOCK_ICON_GAP = 16;
+
 /**
  * Draw the layout at another tier. Returns how much every size scales by, or 1
  * when it is already this tier and nothing moved.

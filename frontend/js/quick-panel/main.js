@@ -6,6 +6,7 @@ import {
     rebindQuickPanelBatch,
 } from "../shared/api.js";
 import {listen, normalizeError} from "../shared/tauri.js";
+import {saveConfig} from "../shared/config-keys.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
 import {EVENTS} from "../shared/event-names.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
@@ -41,6 +42,8 @@ let busy = false;
 let inFlight = null;
 let onTop = false;
 let settingOnTop = false;
+let hideOnBlur = true;
+let settingOnBlur = false;
 let appearanceRevision = 0;
 let layoutRead = 0;
 // Launch counts as they stood when the panel opened. Launching a tile raises
@@ -114,6 +117,7 @@ function render() {
     }
     view.render(layout, !editable(), failed, opening, usage, activeWorkspaceId);
     renderOnTop();
+    renderHideOnBlur();
     sidebar.render();
     // The grid is new nodes, and so is the anchor a flyout hangs from.
     folders.rendered();
@@ -127,7 +131,9 @@ function switchWorkspace(id, {persist = true, focusTab = false} = {}) {
     if (folders.isOpen()) closePopover();
     cancelEdit();
     activeWorkspaceId = id;
-    render();
+    // The dock belongs to every workspace: switching redraws the grid only,
+    // leaving the dock's DOM (and its focus) in place.
+    view.render(layout, !editable(), failed, opening, usage, activeWorkspaceId, true);
     const saved = scrollMemory.get(id) ?? {left: 0, top: 0};
     view.workspace.scrollTo(saved.left, saved.top);
     if (persist && epoch) {
@@ -154,6 +160,33 @@ function renderOnTop() {
     view.optionsButton.toggleAttribute("data-on-top", onTop);
 }
 
+/** The "hide on blur" toggle in the options menu: pressed state follows the
+ *  config, and changing it writes the same key the settings page writes.
+ *  Same shape as "keep on top": icon + label, pressed state on accent. */
+function renderHideOnBlur() {
+    const button = view.button(tr("hideOnBlur"), "eye-off", true, view.byId("hide-on-blur"));
+    button.setAttribute("aria-pressed", String(hideOnBlur));
+    button.disabled = !editable();
+}
+
+async function setHideOnBlur(enabled) {
+    if (settingOnBlur || !epoch) return;
+    const request = epoch;
+    settingOnBlur = true;
+    renderHideOnBlur();
+    try {
+        await saveConfig("quick_panel_hide_on_blur", enabled);
+        if (current(request)) hideOnBlur = enabled;
+    } catch (error) {
+        if (current(request)) showError(error);
+    } finally {
+        if (current(request)) {
+            settingOnBlur = false;
+            renderHideOnBlur();
+        }
+    }
+}
+
 async function appearance() {
     const revision = ++appearanceRevision;
     try {
@@ -161,6 +194,7 @@ async function appearance() {
         if (revision !== appearanceRevision) return;
         applyThemeFromConfigData(config);
         applyI18n(config?.language);
+        hideOnBlur = config?.quick_panel_hide_on_blur !== false;
         document.title = tr("title");
         if (!isOpen()) render();
     } catch (error) { console.warn("quick panel appearance:", error); }
@@ -433,7 +467,12 @@ async function copyShortcutTarget(card) {
 
 const item = (key, run, danger = false) => ({label: tr(key), run, danger});
 const reset = () => resetQuickPanelSize(epoch).catch(error => showError(error));
-const lock = () => layout && commit({kind: "lock", locked: !layout.locked});
+const lock = () => {
+    // Nothing to lock or unlock without a board read: say so instead of clicking
+    // away silently (0.31.17).
+    if (!layout) { view.feedback(tr("loadFailed"), [], true); return; }
+    commit({kind: "lock", locked: !layout.locked});
+};
 // Whether a folder shows its members as they were laid out, which is the only order the user can change.
 const byHand = group => usage?.folders?.[group.id] !== "frequent";
 
@@ -699,7 +738,9 @@ function removeWorkspace(ws) {
 }
 
 async function toggleOnTop() {
-    if (!epoch || settingOnTop) return;
+    // No session to act on: say so instead of a click that does nothing (0.31.17).
+    if (!epoch) { view.feedback(tr("workbenchNotReady"), [], true); return; }
+    if (settingOnTop) return;
     const request = epoch;
     const next = !onTop;
     settingOnTop = true;
@@ -739,7 +780,11 @@ async function setDensity(name) {
         view.workspace.scrollTo(shown.left * ratio, shown.top * ratio);
         sidebar.measure();
         render();
-        // The same window now reports a different number of cells.
+        // Snap the window to whole cells of the new tier so the board keeps
+        // the same cell count at every density (0.31.17). The viewport note
+        // must follow the resize: measured before it, the old window size is
+        // divided by the new cell and reports too many cells.
+        await resetQuickPanelSize(request, name).catch(() => {});
         noteViewport();
     } catch (error) {
         if (current(request)) showError(error);
@@ -765,17 +810,26 @@ view.workspaceTabs?.addEventListener("wheel", event => {
     }
 }, {passive: false});
 view.options.addEventListener("click", event => {
+    const button = event.target.closest("button");
     // A tier takes effect at once. The menu stays open to try the others.
-    const tier = event.target.closest("[data-density]")?.dataset.density;
+    const tier = button?.dataset.density;
     if (tier) { void setDensity(tier); return; }
-    const action = event.target.closest("button")?.id;
+    const action = button?.id;
     if (!action) return;
+    // "New group" opens a form anchored on this button: closing the menu first
+    // let some WebView2 builds close the form with it (0.31.17). The form
+    // opens, then the menu closes behind it.
+    if (action === "group") {
+        dialogs.groupRect(null, "create");
+        view.options.hidePopover();
+        return;
+    }
     view.options.hidePopover();
     view.optionsButton.focus({preventScroll: true});
     if (action === "options-add") dialogs.pickTarget();
-    else if (action === "group") dialogs.groupRect(null, "create");
     else if (action === "lock") void lock();
     else if (action === "keep-on-top") void toggleOnTop();
+    else if (action === "hide-on-blur") void setHideOnBlur(!hideOnBlur);
     else if (action === "match") dialogs.matchAll(matchable(layout, failed));
 });
 view.byId("close").addEventListener("click", () => hideQuickPanel(epoch).catch(error => showError(error)));
@@ -836,11 +890,15 @@ document.addEventListener("keydown", event => {
         if (cancelDrag()) { event.preventDefault(); return; }
         const multi = (layout?.workspaces?.length ?? 0) > 1;
         if (multi && !layerOpen() && !typing(event)) {
-            const inGridOrTabs = !!event.target.closest?.("#workspace, #workspaces")
+            // The keyboard switches whatever it is resting on: the column's
+            // own tabs under the grid, or the sidebar's tabs once the pointer
+            // moved there. Ctrl+Tab keeps the grid's columns for itself.
+            const inGridOrTabs = !!event.target.closest?.("#workspace, #workspaces, #sidebar, #sidebar-tabs, #sidebar-scroll")
                 || event.target === document.body;
             if (event.ctrlKey || inGridOrTabs) {
                 event.preventDefault();
-                stepWorkspace(event.shiftKey ? -1 : 1, !!event.target.closest?.("#workspaces"));
+                if (event.target.closest?.("#sidebar")) sidebar.stepTab(event.shiftKey ? -1 : 1);
+                else stepWorkspace(event.shiftKey ? -1 : 1, !!event.target.closest?.("#workspaces"));
                 return;
             }
         }

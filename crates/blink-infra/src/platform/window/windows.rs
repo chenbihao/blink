@@ -400,6 +400,13 @@ static IMAGE_EDITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 隐藏；录制停止/取消时清除并走正常隐藏链。
 static OVERLAY_RECORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// 0.31.16：工作台失焦隐藏开关（看门狗据此决定是否收工作台）。
+///
+/// 默认开启（同主窗口失焦隐藏行为）。bin 侧在配置加载与 `set_config`
+/// 写入 `quick_panel.hide_on_blur` 时同步本标志；关闭后工作台成为常驻窗口，
+/// 切走前台应用不收起。
+static QUICK_PANEL_HIDE_ON_BLUR: AtomicBool = AtomicBool::new(true);
+
 // ── 0.19：chat prefill 暂存（infra 层，带 revision） ──────────────────────
 //
 // show_chat_window 先 set_chat_prefill(data) 拿到 revision R，再 emit {R, ...data}。
@@ -1170,6 +1177,25 @@ pub fn start_watchdog(app: AppHandle) {
                 }
             }
 
+            // ── 工作台失焦检测（0.31.16）──────────────────────────────────
+            // 工作台可见 + 前台非本进程 + 「失焦隐藏」开关开启 → 收起。
+            // 开关默认开启，与主窗口失焦隐藏同行为；关闭后工作台成为常驻窗口。
+            // 收起动作经回调进 app 层（infra 不反向依赖），bin 侧注册指向
+            // quick_panel::hide_now。
+            if !MAIN_WINDOW_AI_ACTIVE.load(Ordering::Relaxed)
+                && quick_panel_hide_on_blur()
+                && let Some(qp_win) = app.get_webview_window("quick-panel")
+                && qp_win.is_visible().unwrap_or(false)
+            {
+                let fg = unsafe { GetForegroundWindow() };
+                if !fg.0.is_null() && !is_self_foreground(&app, fg) {
+                    tracing::debug!("watchdog: quick-panel hide on blur");
+                    if let Some(cb) = app.try_state::<QuickPanelHideCallback>() {
+                        (cb.0)(&app);
+                    }
+                }
+            }
+
             // ── 截图 overlay 失焦检测（0.15 hotfix）─────────────────
             // overlay 可见 + 前台非本进程 → 自动隐藏。
             // 覆盖场景：用户 Ctrl+Shift+Esc 唤起任务管理器、Alt+Tab 切窗口、
@@ -1201,6 +1227,16 @@ pub fn start_watchdog(app: AppHandle) {
 /// 更新 grace period（线程安全）。
 pub fn update_grace_period(period: u64) {
     GRACE_MS.store(period, Ordering::SeqCst);
+}
+
+/// 0.31.16：设置工作台失焦隐藏开关（bin 侧在配置加载与 set_config 写入时同步）。
+pub fn set_quick_panel_hide_on_blur(enabled: bool) {
+    QUICK_PANEL_HIDE_ON_BLUR.store(enabled, Ordering::SeqCst);
+}
+
+/// 0.31.16：是否开启工作台失焦隐藏（默认开启）。
+pub fn quick_panel_hide_on_blur() -> bool {
+    QUICK_PANEL_HIDE_ON_BLUR.load(Ordering::Relaxed)
 }
 
 /// 主窗口当前是否处于可见态（供快捷键 toggle 判断）。
@@ -2148,6 +2184,10 @@ pub struct ChatCloseCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync
 
 /// welcome 窗口关闭回调：`(app) -> ()`（async spawn 中调用）。
 pub struct WelcomeCloseCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync>);
+
+/// 0.31.16：工作台失焦回调——看门狗检出工作台失焦且「失焦隐藏」开启时调用。
+/// bin 侧注册指向 `quick_panel::hide_now`，infra 不反向依赖 app。
+pub struct QuickPanelHideCallback(pub std::sync::Arc<dyn Fn(&AppHandle) + Send + Sync>);
 
 /// 系统关闭也由便签页面保存并收起，保存未确认时保留原窗口。
 fn request_sticky_close(

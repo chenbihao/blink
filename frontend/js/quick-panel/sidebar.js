@@ -537,6 +537,17 @@ export function createSidebar({epoch}) {
     }
 
     /**
+     * Tab steps between the two columns while the keyboard rests on one of
+     * them: the same switch as clicking a tab, and the keyboard lands on the
+     * one it moved to. There are only two, so Shift+Tab walks back.
+     */
+    function stepTab(delta) {
+        const next = tab === "images" ? (delta > 0 ? "notes" : "images") : (delta > 0 ? "images" : "notes");
+        switchTab(next);
+        tabs[next].focus({preventScroll: true});
+    }
+
+    /**
      * The menu for a card in the list or for the preview, in words only: what
      * the panel does with the item itself, then what can be done with its
      * content, then the one that takes it out of the panel.
@@ -633,6 +644,7 @@ export function createSidebar({epoch}) {
         render,
         menuItems,
         shortcut,
+        stepTab,
         unlockPreview: () => {
             preview.unlock();
             notePreview.unlock();

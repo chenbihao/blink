@@ -237,6 +237,29 @@ impl ConfigKey for ChordConfig {
     const KEY: &'static str = "app.chord";
 }
 
+// ── QuickPanelConfig（0.31.16）───────────────────────────────────────────────
+
+/// 工作台配置分片——key = `"app.quick_panel"`。
+///
+/// `hide_on_blur`（0.31.16）：工作台失焦隐藏开关。默认开启，与主窗口失焦
+/// 隐藏同行为；关闭后工作台成为常驻窗口，切走前台应用不收起。chord 设置页
+/// 与工作台选项菜单双入口读写本字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickPanelConfig {
+    #[serde(default = "default_true")]
+    pub hide_on_blur: bool,
+}
+
+impl Default for QuickPanelConfig {
+    fn default() -> Self {
+        Self { hide_on_blur: default_true() }
+    }
+}
+
+impl ConfigKey for QuickPanelConfig {
+    const KEY: &'static str = "app.quick_panel";
+}
+
 // ── DisableConfig ─────────────────────────────────────────────────────────────
 
 /// 三类 disable 黑名单聚合分片。

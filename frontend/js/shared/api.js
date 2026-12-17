@@ -877,7 +877,7 @@ export const showQuickPanel = () => invoke("quick_panel_show");
 export const quickPanelReady = () => invoke("quick_panel_ready");
 export const quickPanelFocused = epoch => invoke("quick_panel_focused", {epoch});
 export const hideQuickPanel = epoch => invoke("quick_panel_hide", {epoch});
-export const resetQuickPanelSize = epoch => invoke("quick_panel_reset_size", {epoch});
+export const resetQuickPanelSize = (epoch, density = null) => invoke("quick_panel_reset_size", {epoch, density});
 export const getQuickPanel = (recover = false, epoch = null) => invoke("quick_panel_snapshot", {recover, epoch});
 export const editQuickPanel = (epoch, revision, edit) => invoke("quick_panel_edit", {epoch, revision, edit});
 export const undoQuickPanel = (epoch, revision) => invoke("quick_panel_undo", {epoch, revision});

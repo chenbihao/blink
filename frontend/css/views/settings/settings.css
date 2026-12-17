@@ -1700,6 +1700,25 @@ input[type="number"]::-webkit-outer-spin-button {
     gap: 4px;
 }
 
+/* 0.31.17：截图详情区「自定义工具栏」按钮——与区块内其它控件同一规格
+   （32px 高 / --radius-md / 主题变量），此前裸用 .btn-small 浮在 detail 顶部，
+   无 label 对齐、与下拉等控件高度不一致，视觉格格不入。 */
+.chord-screenshot-detail .screenshot-customize {
+    height: 32px;
+    padding: 0 14px;
+    white-space: nowrap;
+}
+
+/* 0.31.17：工作台详细配置与剪贴板/截图同构：同一条虚线边界 */
+.chord-workbench-detail {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--surface);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
 /* 0.29.4：截图详情区的下拉（翻译图层颜色渲染）。与插件配置项下拉同规格
    （.plugin-field-row select），控件左缘对齐同区块其它字段；颜色全走主题变量。 */
 .chord-screenshot-detail select.screenshot-field {

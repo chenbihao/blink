@@ -73,6 +73,7 @@ pub use windows::{
     show_image_editor_window, show_main_window, show_pin_window, show_screenshot_overlay,
     show_sticky_window, show_theme_debug_window, show_voice_overlay,
     show_welcome_window, start_watchdog, take_chat_prefill,
+    quick_panel_hide_on_blur, set_quick_panel_hide_on_blur, QuickPanelHideCallback,
     take_context_menu_payload, unhide_after_screenshot, update_grace_period, update_sticky_taskbar,
     wait_frame_after_hide,
 };

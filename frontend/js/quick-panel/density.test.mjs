@@ -5,7 +5,7 @@ import {installPanel} from "./panel-test-support.mjs";
 
 installPanel();
 const layout = await import("./layout.js");
-const {DENSITIES, CARD_ART} = await import("./density.js");
+const {DENSITIES, CARD_ART, DOCK_ICON_GAP} = await import("./density.js");
 const density = await import("./density.js");
 const view = await import("./view.js");
 const {tr} = await import("./strings.js");
@@ -131,8 +131,35 @@ test("the CSS draws each tier as the layout and the icon choice measure it", () 
     for (const block of [':root[data-density="medium"] {', ':root[data-density="large"] {']) {
         assert.ok(!rule(panel, block).text.includes("--qp-card-name"), `${block} leaves the name's size alone`);
     }
+    const largeSpace = rule(stylesheet("tokens/space.css"), ":root {").px("--space-lg:");
     // The window's padding is the gutter on either side, as the narrow threshold counts it.
-    assert.equal(rule(stylesheet("tokens/space.css"), ":root {").px("--space-lg:"), 16);
+    assert.equal(largeSpace, 16);
+    assert.match(rule(panel, ".qp-dock-row {").text, /--qp-dock-slot-width:\s*calc\(var\(--qp-card-art\) \+ var\(--space-lg\)\)/);
+    assert.equal(largeSpace, DOCK_ICON_GAP);
+});
+
+test("Dock overflow follows the icon pitch when changing density", () => {
+    const cards = Array.from({length: 5}, (_, index) => ({
+        id: index + 1, title: `Card ${index + 1}`, span: {w: 1, h: 1}, place: {kind: "dock", index},
+    }));
+    const layout = {columns: 10, rows: 7, groups: [], cards, bindings: {}};
+    const row = view.dock.parentElement;
+    const originalWidth = row.clientWidth;
+    row.clientWidth = 270;
+    const draw = () => view.render(layout, false, new Set(), new Set(), null);
+    try {
+        view.applyDensity("small");
+        draw();
+        assert.equal(view.dock.children.length, 5);
+        assert.equal(view.overflow.children.length, 0);
+        view.applyDensity("large");
+        draw();
+        assert.deepEqual(view.dock.children.map(slot => slot.dataset.index), ["0", "1", "2"]);
+        assert.deepEqual(view.overflow.children.map(slot => slot.dataset.index), ["3", "4"]);
+    } finally {
+        row.clientWidth = originalWidth;
+        view.applyDensity("small");
+    }
 });
 
 test("the drawer follows the root at the tier's own width, not a fixed one", () => {

@@ -98,6 +98,20 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     user-select: none;
 }
 
+/* Gutter drag strips: the padding band around the content is pure margin,
+   so the whole border of the window moves it, like the toolbar's empty
+   middle does. Nothing interactive sits in the band, so the strips block
+   no click; popovers and notices keep to the top layer above them. */
+.qp-edge {
+    position: absolute;
+}
+.qp-edge-top, .qp-edge-bottom { left: 0; right: 0; height: var(--qp-gutter); }
+.qp-edge-top { top: 0; }
+.qp-edge-bottom { bottom: 0; }
+.qp-edge-left, .qp-edge-right { top: 0; bottom: 0; width: var(--qp-gutter); }
+.qp-edge-left { left: 0; }
+.qp-edge-right { right: 0; }
+
 .qp-title {
     flex: 0 0 auto;
     align-self: stretch;
@@ -195,7 +209,9 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 
 .qp-window button:hover, :is(.qp-dialog, .qp-popover) button:hover { background: var(--surface); }
-.qp-window button:focus-visible, :is(.qp-dialog, .qp-popover) :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* No focus ring on buttons: an active tab already says where the keyboard is,
+   and a card's art carries the ring instead (see .qp-card-art below). */
+.qp-window button:focus-visible, :is(.qp-dialog, .qp-popover) button:focus-visible { outline: none; }
 .qp-window button:disabled, :is(.qp-dialog, .qp-popover) button:disabled { opacity: var(--opacity-disabled); cursor: default; }
 .qp-window .qp-primary, :is(.qp-dialog, .qp-popover) .qp-primary { color: var(--accent); background: var(--accent-bg); }
 
@@ -242,6 +258,8 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     overscroll-behavior: contain;
     position: relative;
 }
+
+.qp-workspace:focus-visible { outline: none; }
 
 .qp-workspace.qp-overflow-x { box-shadow: inset -12px 0 12px -12px var(--shadow); }
 .qp-workspace.qp-overflow-y { box-shadow: inset 0 -12px 12px -12px var(--shadow); }
@@ -375,12 +393,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 
 .qp-window .qp-workspace .qp-card:hover { background: transparent; }
-.qp-window .qp-workspace .qp-card:focus-visible { outline: none; }
 .qp-workspace .qp-card:hover .qp-card-art { box-shadow: 0 0 0 var(--space-xs) var(--accent-bg); }
-.qp-workspace .qp-card:focus-visible .qp-card-art {
-    outline: 2px solid var(--accent);
-    outline-offset: var(--space-2xs);
-}
 .qp-card[aria-busy="true"] { opacity: .75; }
 .qp-card-art {
     display: grid;
@@ -476,10 +489,6 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-window .qp-workspace .qp-folder-tile:hover .qp-micro {
     box-shadow: inset 0 0 0 1px var(--qp-line), 0 0 0 var(--space-xs) var(--accent-bg);
 }
-.qp-workspace .qp-folder-tile:focus-visible .qp-micro {
-    outline: 2px solid var(--accent);
-    outline-offset: var(--space-2xs);
-}
 
 .qp-folder-box {
     position: absolute;
@@ -544,6 +553,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-folder-cell .qp-card.qp-target { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--accent); }
 
 .qp-dock-row {
+    --qp-dock-slot-width: calc(var(--qp-card-art) + var(--space-lg));
     display: flex;
     align-items: stretch;
     justify-content: center;
@@ -558,7 +568,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     justify-content: center;
     align-items: center;
     background: color-mix(in srgb, var(--surface) 33%, var(--bg-glass));
-    min-width: var(--qp-cell);
+    min-width: var(--qp-dock-slot-width);
     border: 1px solid color-mix(in srgb, var(--qp-line) 65%, transparent);
     border-radius: var(--radius-pill);
     box-shadow: inset 0 1px var(--border-glow), 0 6px 16px -9px var(--shadow);
@@ -575,7 +585,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-dock:empty::after { content: 'Dock'; color: var(--text-sub); font-size: var(--text-sm); }
 
 .qp-dock-slot {
-    width: var(--qp-cell);
+    width: var(--qp-dock-slot-width);
     height: 100%;
     position: relative;
     flex: none;
@@ -780,9 +790,8 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     touch-action: none;
 }
 .qp-popover .qp-folder-view .qp-card:hover { background: var(--surface); }
-.qp-popover .qp-folder-view .qp-card:focus-visible { outline: none; }
 .qp-folder-view .qp-card-art { width: var(--qp-tile-art); height: var(--qp-tile-art); }
-.qp-folder-view .qp-card:is(:hover, :focus-visible) .qp-card-art { box-shadow: 0 0 0 var(--space-xs) var(--accent-bg); }
+.qp-folder-view .qp-card:hover .qp-card-art { box-shadow: 0 0 0 var(--space-xs) var(--accent-bg); }
 .qp-folder-view .qp-card .qp-card-name { font-size: var(--qp-card-small); text-align: center; }
 .qp-popover .qp-folder-view .qp-card.qp-target { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--accent); }
 .qp-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-xs); }

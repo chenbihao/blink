@@ -102,11 +102,14 @@ async function readChordActions() {
     // 0.22.12：chord bindings（含 global 字段）+ 全局快捷键注册状态
     let chordBindings = {};
     let disabledChordActions = [];
+    let workbenchCfg = true;
     try {
         const fullCfg = await invoke("get_config");
         if (fullCfg?.clipboard) clipboardCfg = fullCfg.clipboard;
         if (fullCfg?.chord_bindings) chordBindings = fullCfg.chord_bindings;
         disabledChordActions = fullCfg?.disabled_chord_actions ?? [];
+        // 0.31.17：工作台失焦隐藏开关（默认开）——仅 quick_panel 动作展开时用
+        workbenchCfg = fullCfg?.quick_panel_hide_on_blur !== false;
     } catch (e) {
         console.warn("load clipboard config failed:", e);
         throw e;
@@ -144,7 +147,7 @@ async function readChordActions() {
 
     // 后端配置是已确认状态的真源。每次完整加载时重建快照，确保首次保存
     // 失败也能恢复用户原有的 global binding，而不是错误回退为 disabled。
-    return {actions, clipboardCfg, chordBindings, screenshotCfg, statuses, statusRevision, disabledChordActions};
+    return {actions, clipboardCfg, chordBindings, screenshotCfg, workbenchCfg, statuses, statusRevision, disabledChordActions};
 }
 
 function renderChordActions(data) {
@@ -171,11 +174,12 @@ function renderChordActions(data) {
         clipboard_history: t("chord.action.clipboard_history.subtitle"),
         edit: t("chord.action.edit.subtitle"),
         sticky: t("chord.action.sticky.subtitle"),
+        quick_panel: t("chord.action.quick_panel.subtitle"),
     };
 
     container.innerHTML = actions
         .map((a) =>
-            renderActionRow(a, CHORD_SUBTITLE[a.id], clipboardCfg, screenshotCfg, chordBindings[a.id]),
+            renderActionRow(a, CHORD_SUBTITLE[a.id], clipboardCfg, screenshotCfg, workbenchCfg, chordBindings[a.id]),
         )
         .join("");
 
@@ -187,7 +191,7 @@ function renderChordActions(data) {
  *
  * 0.22.12：非 voice_input 动作的展开体追加「全局快捷键」块（binding.global + 注册状态）。
  */
-function renderActionRow(a, subtitle, clipboardCfg, screenshotCfg, binding) {
+function renderActionRow(a, subtitle, clipboardCfg, screenshotCfg, workbenchCfg, binding) {
     subtitle = a.binding_conflict ? t("chord.binding.quickPanelConflict") : (subtitle || "");
     binding = binding || {};
     // 使用共享 kbd.js 规范渲染组合键（不再手拼 "Alt + X"）
@@ -212,6 +216,9 @@ function renderActionRow(a, subtitle, clipboardCfg, screenshotCfg, binding) {
     // 截图详细配置（仅 screenshot 展开;0.11.10-b 起承载 prewarm_ocr）
     const screenshotDetailHtml =
         a.id === "screenshot" ? renderScreenshotDetail(screenshotCfg) : "";
+    // 0.31.17：工作台详细配置（仅 quick_panel 展开；失焦隐藏开关）
+    const workbenchDetailHtml =
+        a.id === "quick_panel" ? renderWorkbenchDetail(workbenchCfg) : "";
     // 0.22.12：全局快捷键块（voice_input 除外——Hold 语义不走 RegisterHotKey）
     const globalBlockHtml = keyLocked
         ? `<div class="chord-locked-note">${t("chord.global.voice_input.locked")}</div>`
@@ -221,12 +228,13 @@ function renderActionRow(a, subtitle, clipboardCfg, screenshotCfg, binding) {
     // 0.25.29（用户裁决）：功能设置（clipboard/screenshot detail）在前，
     // 触发键绑定与全局快捷键是一组（chord-field + chord-global-block）沉底，
     // 功能区与键区之间加分割线，见 spec-frontend §5.9。
-    const hasFunctionalBlock = !!(clipboardDetailHtml || screenshotDetailHtml);
+    const hasFunctionalBlock = !!(clipboardDetailHtml || screenshotDetailHtml || workbenchDetailHtml);
     const bodyInnerHtml = keyLocked
         ? `<div class="chord-locked-note">${lockedMsg}</div>
        ${globalBlockHtml}`
         : `${clipboardDetailHtml}
        ${screenshotDetailHtml}
+       ${workbenchDetailHtml}
        ${hasFunctionalBlock ? '<div class="chord-row-divider"></div>' : ""}
        <div class="chord-field">
          <label class="setting-label chord-field-label">${t("chord.binding.key.label")}
@@ -752,6 +760,28 @@ function renderClipboardDetail(cfg) {
 }
 
 /**
+ * 渲染工作台详细配置区块（quick_panel 动作展开体内，0.31.17）。
+ *
+ * 承载工作台失焦隐藏开关（此前误放在「启用 Chord」总控卡内，现归入对应动作行，
+ * 与截图/剪贴板 detail 同构：功能区在前、键区沉底，中间虚分隔线）。
+ * 带 `.workbench-field` 的控件由 bindRowEvents 统一接 change → saveWorkbenchDetail。
+ */
+function renderWorkbenchDetail(cfg) {
+    cfg = cfg !== false;
+    return `<div class="chord-workbench-detail">
+<div class="chord-field">
+<label class="setting-label chord-field-label">${t("workbench.hide_on_blur.label")}
+<span class="field-hint-icon" title="${escapeAttr(t("workbench.hide_on_blur.hint"))}">ⓘ</span>
+</label>
+<label class="switch switch-sm">
+<input type="checkbox" class="workbench-field" data-field="hide_on_blur" ${cfg ? "checked" : ""} />
+<span class="slider"></span>
+</label>
+</div>
+</div>`;
+}
+
+/**
  * 渲染截图详细配置区块（screenshot 动作展开体内，0.11.10-b）。
  *
  * 承载截图行为开关与参数，自上而下：预热 OCR、预选区提亮、（仅开发者可见的）诊断
@@ -773,7 +803,12 @@ function renderScreenshotDetail(cfg) {
     };
     const sampled = normalizeTranslateOverlayStyle(cfg.translateOverlayStyle) === "sampled";
     return `<div class="chord-screenshot-detail">
+<div class="chord-field">
+<label class="setting-label chord-field-label">${t("chord.screenshot.customize.label")}
+<span class="field-hint-icon" title="${escapeAttr(t("chord.screenshot.customize.hint"))}">ⓘ</span>
+</label>
 <button class="btn-small screenshot-customize" type="button">${t("ss.customize")}</button>
+</div>
 <div class="chord-field">
 <label class="setting-label chord-field-label">${t("chord.screenshot.prewarm_ocr.label")}
 <span class="field-hint-icon" title="${escapeAttr(t("chord.screenshot.prewarm_ocr.hint"))}">ⓘ</span>
@@ -1128,6 +1163,15 @@ function bindRowEvents(container) {
             });
         });
     }
+
+    // ── 工作台字段自动保存（0.31.17）──
+    const wbDetail = container.querySelector(".chord-workbench-detail");
+    if (wbDetail) {
+        wbDetail.querySelectorAll(".workbench-field").forEach((el) => {
+            el.addEventListener("change", () => saveWorkbenchDetail(container));
+            el.addEventListener("click", (e) => e.stopPropagation());
+        });
+    }
 }
 
 /**
@@ -1250,6 +1294,18 @@ async function saveScreenshotDetail(container) {
     }
 }
 
+/** 0.31.17：保存工作台失焦隐藏开关（配置小项，直接写顶层 key）。 */
+async function saveWorkbenchDetail(container) {
+    const detail = container.querySelector(".chord-workbench-detail");
+    if (!detail) return;
+    const enabled = detail.querySelector('[data-field="hide_on_blur"]')?.checked !== false;
+    try {
+        await saveConfig("quick_panel_hide_on_blur", enabled);
+    } catch (e) {
+        console.error("save workbench detail failed:", e);
+    }
+}
+
 /** 错误提示放在列表外，权威重读重建行后仍可见。 */
 function showChordSaveError(message) {
     const container = document.getElementById("chord-actions-container");
@@ -1284,6 +1340,8 @@ export const __test__ = {
     bindRowEvents,
     renderScreenshotDetail,
     saveScreenshotDetail,
+    renderWorkbenchDetail,
+    saveWorkbenchDetail,
     retryGlobalBinding,
     globalStatusBlockHtml,
     globalRetries,

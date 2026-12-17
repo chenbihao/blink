@@ -590,10 +590,11 @@ fn hide_window(app: &AppHandle) {
     }
 }
 
-fn hide_now(app: &AppHandle, epoch: Option<u64>) -> Result<bool, String> {
+pub(crate) fn hide_now(app: &AppHandle, epoch: Option<u64>) -> Result<bool, String> {
     if panel(app).end(epoch).is_none() {
         return Ok(false);
     }
+    tracing::debug!(?epoch, "quick panel hide_now");
     hide_window(app);
     Ok(true)
 }
@@ -686,12 +687,24 @@ pub async fn quick_panel_hide(window: WebviewWindow, epoch: u64) -> Result<(), S
 }
 
 #[tauri::command]
-pub async fn quick_panel_reset_size(window: WebviewWindow, epoch: u64) -> Result<(), String> {
+pub async fn quick_panel_reset_size(
+    window: WebviewWindow,
+    epoch: u64,
+    density: Option<String>,
+) -> Result<(), String> {
     require_panel(&window)?;
     on_ui(&window.app_handle().clone(), move |app| {
         let state = panel(app);
         if state.shown(epoch) {
-            state.positions.reset_size(&window);
+            // A density change keeps the saved cell count and only follows the
+            // tier's cell; a bare reset returns to the default grid (0.31.17).
+            let reset = density.is_none();
+            if state.positions.reset_size(&window, reset) {
+                // The window now reports the new tier's cells: settle against
+                // that size so what is saved matches the board on screen.
+                // Settling here also snaps to whole cells of the new tier.
+                persist_geometry(state, &window, true);
+            }
         }
         Ok(())
     })
@@ -729,6 +742,10 @@ pub async fn quick_panel_edit(
     blocking(move || {
         let session = state.session.lock().unwrap();
         if session.epoch != epoch || session.stage != Stage::Shown {
+            tracing::debug!(
+                epoch, revision, ?edit,
+                "quick panel edit rejected: stale session or not shown"
+            );
             return Err("old_session".into());
         }
         let selection_id = match edit {
@@ -1194,10 +1211,12 @@ pub async fn quick_panel_set_density(
     on_ui(&window.app_handle().clone(), move |app| {
         let state = panel(app);
         if state.shown(epoch) {
-            // What is saved is counted in the new cells, then the window snaps
-            // to whole ones: it keeps about the size it had.
+            // What is saved keeps its cell count and only follows the tier's
+            // cell. The window is not resized yet here, so nothing may be
+            // settled against the old size: that would measure the pre-switch
+            // rect in the new tier's cells and rewrite the saved count (the
+            // window snaps in `quick_panel_reset_size`, which persists then).
             state.positions.retier(density);
-            persist_geometry(state, &window, true);
         }
         Ok(())
     })

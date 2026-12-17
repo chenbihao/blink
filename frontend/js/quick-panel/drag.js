@@ -58,9 +58,20 @@ export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}, card = null) {
     if (group && isFolder(group)) {
         const tile = Number(over?.closest(`.qp-folder [data-object]`)?.dataset.object);
         const index = members(layout, group).findIndex(member => member.id === tile);
-        return index < 0 ? folderPlace(layout, group, card) : gridPlace(group.id, index, 0);
+        // A folder's place carries the workspace it stands in, so a drop on it
+        // lands in the workspace on show rather than the first one (0.31.17).
+        return index < 0
+            ? folderPlace(layout, group, card)
+            : gridPlace(group.id, index, 0, layout.activeWorkspaceId ?? null);
     }
-    return areaPlace(group, col, row, y - view.grid.getBoundingClientRect().top, offset);
+    const place = areaPlace(group, col, row, y - view.grid.getBoundingClientRect().top, offset,
+        layout.activeWorkspaceId ?? null);
+    // A grid place without a workspace would land in the first workspace on
+    // commit; carry the one on show instead (0.31.17).
+    if (place && place.kind === "grid" && place.workspace == null) {
+        place.workspace = layout.activeWorkspaceId ?? null;
+    }
+    return place;
 }
 
 export function attachDrag({state, commit, busy, feedback, switchWorkspace = () => false}) {

@@ -8,8 +8,8 @@ use sqlx::SqlitePool;
 
 use super::shards::{
     AiPermissionConfig, AppearanceConfig, CalcConfig, ChordConfig, ContextConfig, DisableConfig,
-    FileSearchConfig, HotkeyConfig, SearchConfig, StartMenuConfig, SuggestionConfig, WheelMode,
-    default_window_opacity,
+    FileSearchConfig, HotkeyConfig, QuickPanelConfig, SearchConfig, StartMenuConfig, SuggestionConfig,
+    WheelMode, default_window_opacity,
 };
 use super::store::ConfigStore;
 
@@ -85,6 +85,11 @@ pub struct AppConfig {
     /// `< ONBOARDING_VERSION` 即弹引导窗口。
     #[serde(default)]
     pub onboarding_version: u32,
+    /// 0.31.16：工作台失焦隐藏开关（默认开启，同主窗口失焦隐藏行为）。
+    /// 关闭后工作台成为常驻窗口，切走前台应用不收起；chord 设置页与
+    /// 工作台选项菜单双入口读写本字段。
+    #[serde(default = "default_true")]
+    pub quick_panel_hide_on_blur: bool,
 }
 
 impl Default for AppConfig {
@@ -124,6 +129,7 @@ impl Default for AppConfig {
             window_acrylic: true,
             ai_http_body_log: false,
             onboarding_version: 0,
+            quick_panel_hide_on_blur: default_true(),
         }
     }
 }
@@ -374,6 +380,7 @@ pub async fn get_config(pool: &SqlitePool) -> AppConfig {
     let suggestion = ConfigStore::get::<SuggestionConfig>(pool).await;
     let chord = ConfigStore::get::<ChordConfig>(pool).await;
     let disable = ConfigStore::get::<DisableConfig>(pool).await;
+    let quick_panel = ConfigStore::get::<QuickPanelConfig>(pool).await;
 
     // 0.20.1：clipboard display_count → display_pages 启动迁移。
     // 0.20.7 修订：typed deserialize 失败时绝不写回默认值（会覆盖有效用户配置）。
@@ -523,6 +530,7 @@ pub async fn get_config(pool: &SqlitePool) -> AppConfig {
         disabled_builtin_actions: disable.disabled_builtin_actions,
         disabled_context_bindings: disable.disabled_context_bindings,
         disabled_chord_actions: disable.disabled_chord_actions,
+        quick_panel_hide_on_blur: quick_panel.hide_on_blur,
         clipboard,
     }
 }
@@ -584,6 +592,10 @@ pub async fn save_config(pool: &SqlitePool, config: &AppConfig) -> Result<(), St
         disabled_builtin_actions: config.disabled_builtin_actions.clone(),
         disabled_context_bindings: config.disabled_context_bindings.clone(),
         disabled_chord_actions: config.disabled_chord_actions.clone(),
+    })?);
+
+    shards.push(encoded(&QuickPanelConfig {
+        hide_on_blur: config.quick_panel_hide_on_blur,
     })?);
 
     shards.push(encoded(&config.clipboard)?);
@@ -672,6 +684,16 @@ pub async fn update_log_level(pool: &SqlitePool, level: String) -> Result<(), St
 pub async fn update_ai_http_body_log(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
     ConfigStore::update(pool, |config: &mut AppearanceConfig| {
         config.ai_http_body_log = enabled;
+        Ok(())
+    })
+    .await
+    .map(|_| ())
+}
+
+/// 0.31.16：更新工作台失焦隐藏开关（chord 设置页与工作台选项菜单双入口共用）。
+pub async fn update_quick_panel_hide_on_blur(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
+    ConfigStore::update(pool, |config: &mut QuickPanelConfig| {
+        config.hide_on_blur = enabled;
         Ok(())
     })
     .await

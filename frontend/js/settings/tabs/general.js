@@ -439,6 +439,8 @@ function initChordToggles() {
     if (chordEnabledEl) chordEnabledEl.addEventListener("change", saveChordToggles);
     const chordHintVisibleEl = document.getElementById("chord-hint-visible");
     if (chordHintVisibleEl) chordHintVisibleEl.addEventListener("change", saveChordToggles);
+    // 0.31.17：工作台失焦隐藏开关已迁入 chord 设置页 quick_panel 动作展开体
+    // （renderWorkbenchDetail + saveWorkbenchDetail），此处不再维护。
 }
 
 // 〔日志设置归 debug.js、存储设置归 storage.js。此 4 函数原为 0.9.5 拆分时误塞进
@@ -524,6 +526,7 @@ export function applyGeneralConfig(cfg) {
     if (chordEnabled) chordEnabled.checked = cfg.chord_enabled === true;
     const chordHint = document.getElementById("chord-hint-visible");
     if (chordHint) chordHint.checked = cfg.chord_hint_visible !== false;
+    // 0.31.17：工作台失焦隐藏已迁入 chord 设置页 quick_panel 动作展开体，此处不再回填
 }
 
 function showAutoStartStatus(message, error = false) {

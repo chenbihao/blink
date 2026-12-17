@@ -2047,6 +2047,13 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
             });
         },
     )));
+    // 0.31.16：看门狗检出工作台失焦且「失焦隐藏」开启 → 收起工作台。
+    // hide_now 内部已按 epoch/session 双检，重复触发安全。
+    app.manage(crate::infra::platform::window::QuickPanelHideCallback(
+        std::sync::Arc::new(|app: &tauri::AppHandle| {
+            let _ = app::quick_panel::hide_now(app, None);
+        }),
+    ));
 
     // 0.16.13：便签恢复逻辑已提取为 StickyRecoveryService，纳入 all_services() 编排。
     // 见 src/app/service.rs::StickyRecoveryService。

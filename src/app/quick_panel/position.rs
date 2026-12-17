@@ -174,17 +174,23 @@ struct WindowPreferences {
 }
 
 impl WindowPreferences {
-    /// Count the cells in `to`'s cell, so that the board keeps the extent it
-    /// had, to the nearest cell.
+    /// Adopt `to`'s cell. A file without `cell` predates the tiers, which
+    /// counted the frame as cells too: its size is recarried once, on the
+    /// first read. After that the cell count is kept and only the tier it is
+    /// counted in moves, so the board reads identically at every density
+    /// (0.31.17).
     fn recount(&mut self, to: Metrics) {
         if self.cell == Some(to.cell) {
             return;
         }
         let from = self.cell.map_or(LEGACY, Metrics::for_saved_cell);
-        self.size = self.size.recarried(from, to);
-        self.last_viewport = self
-            .last_viewport
-            .map(|viewport| viewport_recarried(viewport, from, to));
+        if self.cell.is_none() {
+            // Legacy file: the frame was counted as cells; recarries once.
+            self.size = self.size.recarried(from, to);
+            self.last_viewport = self
+                .last_viewport
+                .map(|viewport| viewport_recarried(viewport, from, to));
+        }
         self.cell = Some(to.cell);
     }
 }
@@ -217,19 +223,20 @@ impl Positions {
         let _saved = self.preferences();
     }
 
-    /// The tier changed: what is saved is counted in its cells from now on, and
-    /// the viewport with it. Call before the window is snapped to the new cells.
+    /// The tier changed: the cells stay the same count and the window follows
+    /// the tier's cell size, so the board reads identically at every density
+    /// (0.31.17). The viewport keeps its cell count too.
     pub(super) fn retier(&self, density: Density) {
         let to = Metrics::for_density(density);
         let mut metrics = self.metrics.lock().unwrap();
-        let from = *metrics;
         let mut entries = self.entries.lock().unwrap();
         if let Some(preferences) = entries.as_mut() {
+            // Keep the saved cell count; only the tier it is counted in moves.
             preferences.recount(to);
         }
         drop(entries);
         let mut viewport = self.viewport.lock().unwrap();
-        *viewport = viewport.map(|rect| viewport_recarried(rect, from, to));
+        *viewport = viewport.map(|rect| Rect {x: rect.x, y: rect.y, w: rect.w, h: rect.h});
         drop(viewport);
         *metrics = to;
     }
@@ -288,8 +295,9 @@ impl Positions {
         self.place_on_monitor(window, &screen, false)
     }
 
-    /// 重置面板为默认网格尺寸，保持留在面板当前所在显示器。
-    pub(super) fn reset_size(&self, window: &WebviewWindow) -> bool {
+    /// 重置面板尺寸并保持留在当前显示器。`reset` 用默认网格；密度切换传 false
+    /// 以保留用户保存的格数，只让窗口跟随新档位的 cell 尺寸（0.31.17）。
+    pub(super) fn reset_size(&self, window: &WebviewWindow, reset: bool) -> bool {
         let screen = window
             .hwnd()
             .ok()
@@ -298,7 +306,7 @@ impl Positions {
         let Some(screen) = screen else {
             return false;
         };
-        self.place_on_monitor(window, &screen, true)
+        self.place_on_monitor(window, &screen, reset)
     }
 
     fn place_on_monitor(
@@ -883,35 +891,65 @@ mod tests {
             h: 7,
         });
         positions.retier(Density::Medium);
-        // 864 DIP across is 8 cells of 76, 592 down is 6.
-        assert_eq!(positions.size(), size(8, 6));
+        // The cell count is kept at every tier; the window follows the tier's
+        // cell, so the board reads identically (0.31.17).
+        assert_eq!(positions.size(), size(10, 7));
         assert_eq!(
             positions.last_viewport(),
             Rect {
                 x: 3,
                 y: 2,
-                w: 8,
-                h: 5
+                w: 10,
+                h: 7
             }
         );
         // What is saved now says which cell it is counted in.
-        positions.save(size(8, 6), 1);
+        positions.save(size(10, 7), 1);
         let saved = read(&path, Density::Medium);
         assert_eq!(saved.cell, Some(76));
-        assert_eq!(saved.size, size(8, 6));
+        assert_eq!(saved.size, size(10, 7));
         assert_eq!(
             saved.last_viewport,
             Some(Rect {
                 x: 3,
                 y: 2,
-                w: 8,
-                h: 5
+                w: 10,
+                h: 7
             })
         );
 
         // Back again, the board has its own cells.
         positions.retier(Density::Small);
         assert_eq!(positions.size(), size(10, 7));
+    }
+
+    /// What a density switch measures, in the order it happens: retier first,
+    /// then the window snaps to the new tier's cells and only then may
+    /// anything be settled. Settling in between — the old rect measured in the
+    /// new tier's cells — reads 6×8 as 7×9 at medium, and the drift is saved.
+    /// The ordering lives in `quick_panel_set_density` / `quick_panel_reset_size`;
+    /// these are the numbers that make it matter.
+    #[test]
+    fn settling_the_old_rect_in_the_new_cells_rewrites_the_count() {
+        let screen = monitor(r"\\.\DISPLAY1", 0, 0, 2560, 1400, 96);
+        // A 6×8 board at large: 776 × 860 DIP.
+        let old_rect = PhysicalRect::new(
+            0,
+            0,
+            extent(6, LARGE, LARGE.sidebar) as i32,
+            extent(8, LARGE, LARGE.toolbar + LARGE.dock) as i32,
+        );
+        // The hazard: the old window measured in medium's cells.
+        let (_, hazard) = settle_geometry(&screen, old_rect, (6, 8), MEDIUM);
+        assert_eq!((hazard.columns, hazard.rows), (7, 9));
+
+        // After the snap, the window is 6×8 in medium's cells; settling then
+        // keeps the count.
+        let (cols, rows) = dimensions(&screen, MEDIUM, 6, 8);
+        let new_rect = PhysicalRect::new(0, 0, cols as i32, rows as i32);
+        let (snapped, saved) = settle_geometry(&screen, new_rect, (6, 8), MEDIUM);
+        assert_eq!(saved, size(6, 8));
+        assert_eq!(snapped, (0, 0, cols as i32, rows as i32));
     }
 
     #[test]
@@ -954,8 +992,8 @@ mod tests {
         )
         .unwrap();
         let saved = read(&path, Density::Small).size;
-        // 7 × 104 DIP of grid is about 11 cells of 64.
-        assert_eq!((saved.columns, saved.rows), (11, 8));
+        // A size saved at a cell this build does not draw keeps its cell count.
+        assert_eq!((saved.columns, saved.rows), (7, 5));
     }
 
     /// A number the panel's CSS sets for `token` in the rule that begins with `block`, in px.

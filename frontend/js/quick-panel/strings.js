@@ -111,6 +111,8 @@ const labels = {
     useTarget: ["使用此路径或网址", "Use this path or URL"], choosePosition: ["选择位置", "Choose location"],
     searchPlacement: ["回车固定到 {place}", "Enter to pin in {place}"],
     keepOnTop: ["临时置顶", "Keep on top"],
+    hideOnBlur: ["失焦隐藏", "Hide on blur"],
+    workbenchNotReady: ["工作台未就绪，请稍后再试", "Workbench not ready. Try again."],
     confirmDrop: ["确认拖入", "Confirm drop"], addSelected: ["添加所选", "Add selected"],
     dropInPanel: ["请拖到网格、分组或 Dock。", "Drop onto the grid, a group, or the Dock."],
     dropPaste: ["无法识别拖入的网页。可在「添加」中粘贴网址。", "This web drop could not be read. Paste the URL in Add."],

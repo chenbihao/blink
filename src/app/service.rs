@@ -137,6 +137,10 @@ impl Service for WindowService {
         "window"
     }
     async fn start(&self, ctx: &AppContext) -> Result<(), String> {
+        // 0.31.16：工作台失焦隐藏开关同步给看门狗（配置快照在 AppContext）。
+        crate::infra::platform::window::set_quick_panel_hide_on_blur(
+            ctx.config.quick_panel_hide_on_blur,
+        );
         crate::infra::platform::window::start_watchdog(ctx.app.clone());
         Ok(())
     }
