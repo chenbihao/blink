@@ -325,3 +325,52 @@ pub fn confirm_content_handoff(window: WebviewWindow, ticket: u64, current: bool
         window.state::<HandoffConfirmation>().resolve(ticket, current);
     }
 }
+
+/// 截图 overlay「更多」里的「暂存到工作台」（0.31.15）：选区合成好的 PNG 直接进
+/// 工作台右栏，不必先钉到桌面、再从贴图右键暂存。
+///
+/// 这是目录条目 `image.stage_quick_panel` 的另一个协议入口：图片此刻才合成出来，
+/// 不在任何可按句柄取料的地方，所以内容不经 [`ContentSource`] 解析；可用性与桌面
+/// 便签的「收纳进工作台」同一个门禁（Chord 总开关与工作台条目），签发引用、调用
+/// 与结果投影和右键菜单里的同一条目是同一段。
+pub(crate) async fn stage_image_bytes(app: &AppHandle, png: Vec<u8>) -> Result<(), CommandError> {
+    if !crate::app::sticky_host::stash_enabled(app).await {
+        return Err(CommandError::new(
+            "stash_unavailable",
+            "暂存到工作台当前不可用：Chord 或工作台已关闭",
+            false,
+        ));
+    }
+    let Some(action) = find_action("image.stage_quick_panel") else {
+        return Err(CommandError::new(
+            "internal_error",
+            "目录里没有「暂存到工作台」条目",
+            false,
+        ));
+    };
+    let env = app.state::<Arc<TauriDomainEnv>>().inner().clone();
+    let registry = app.state::<Arc<CapabilityRegistry>>().inner().clone();
+    let chords = chord_registry(app);
+    let executor = Executor {
+        evaluator: Evaluator {
+            registry: registry.as_ref(),
+            chords: chords.as_ref(),
+            plugins: &[],
+            plugin_settings: None,
+        },
+        env: env.as_ref(),
+        surface: Some(env.as_ref()),
+        // 截图 overlay 不是主窗，这一步也不启动任何交互。
+        main_window: None,
+        editor: None,
+        image_editor: None,
+        stt: None,
+        pin_host: None,
+        confirmer: None,
+    };
+    let language = ui_language(app).await;
+    executor
+        .run_image_bytes(action, png, "截图.png", &language)
+        .await?;
+    Ok(())
+}

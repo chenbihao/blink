@@ -16,7 +16,8 @@ const outside = panel.byId.get("options-button");
 const note = (id, fields = {}) => ({id, title: "", summary: "", color: "theme", visible: false, revision: 1, ...fields});
 const first = note("a", {title: "买菜", visible: true});
 const second = note("b", {title: "周会"});
-const text = id => ({id, content: `${id} 的全文\n第二行\n第三行`, updated_at: 1});
+// A note as the command gives it over IPC: the entity is serialized in camelCase.
+const text = id => ({id, content: `${id} 的全文\n第二行\n第三行`, updatedAt: 1});
 
 // What the host answers each read with, in order; an unanswered queue gives the note's text.
 const DEFAULT = Symbol("default");
@@ -267,7 +268,7 @@ test("drawn again in another language, what is said that is not the text is in i
         preview.open(second);
         await settle();
         assert.deepEqual([says()[1], title.textContent], ["This note could not be read.", "周会"]);
-        answers.push(() => Promise.resolve({id: "c", content: "  \n", updated_at: 1}));
+        answers.push(() => Promise.resolve({id: "c", content: "  \n", updatedAt: 1}));
         preview.open(note("c"));
         await settle();
         assert.deepEqual([says()[1], title.textContent], ["Blank note", "Blank note"], "a note that never got text, and one without so much as a title");

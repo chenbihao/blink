@@ -56,10 +56,10 @@ test('actual menu layout keeps canonical nodes, default order and fixed completi
     const {nodes,group,module}=await harness();
     const ids=element=>element.children.map(node=>node.id);
     assert.deepEqual(ids(group),['btn-ocr-diag','btn-translate','btn-scroll','btn-gif','btn-save','btn-ask-ai','btn-pin','ss-more-divider','btn-more','btn-copy','btn-cancel']);
-    assert.deepEqual(ids(nodes['ss-action-menu']),['btn-ocr','btn-qr','btn-translate-pin','ss-customize']);
+    assert.deepEqual(ids(nodes['ss-action-menu']),['btn-ocr','btn-qr','btn-translate-pin','btn-stage','ss-customize']);
     module.refreshActionLayout(288);
     assert.deepEqual(ids(group).slice(-6),['btn-translate','btn-scroll','ss-more-divider','btn-more','btn-copy','btn-cancel']);
-    assert.deepEqual(ids(nodes['ss-action-menu']),['btn-gif','btn-save','btn-ask-ai','btn-pin','btn-ocr','btn-qr','btn-translate-pin','ss-customize']);
+    assert.deepEqual(ids(nodes['ss-action-menu']),['btn-gif','btn-save','btn-ask-ai','btn-pin','btn-ocr','btn-qr','btn-translate-pin','btn-stage','ss-customize']);
     assert.equal(nodes['btn-ocr'],nodes['ss-action-menu'].children[4]);
     module.refreshActionLayout(1000);
     assert.equal(group.children.length,11);

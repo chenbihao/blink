@@ -25,11 +25,11 @@ const notes = [
     note("b", {title: "周会", summary: "看板过一遍", color: "blue"}),
     note("c"),
 ];
-// What each note holds, as `get_sticky_note` would answer for it.
+// What each note holds, as `get_sticky_note` would answer for it: the entity is serialized in camelCase.
 const bodies = {
-    a: {id: "a", content: "买菜\n鸡蛋\n牛奶\n韭菜\n酱油\n虾仁\n韭菜洗净", visible: true, updated_at: 1},
-    b: {id: "b", content: "周会\n看板过一遍", visible: false, updated_at: 1},
-    c: {id: "c", content: "", visible: false, updated_at: 1},
+    a: {id: "a", content: "买菜\n鸡蛋\n牛奶\n韭菜\n酱油\n虾仁\n韭菜洗净", visible: true, updatedAt: 1},
+    b: {id: "b", content: "周会\n看板过一遍", visible: false, updatedAt: 1},
+    c: {id: "c", content: "", visible: false, updatedAt: 1},
 };
 const calls = [];
 const listeners = new Map();
@@ -475,7 +475,7 @@ test("a note that changed while its text was on show is followed to the text it 
     await settle();
     assert.equal(noteBody.textContent, bodies.a.content);
     // Edited on the desktop: the list says so, and the preview follows.
-    host.bodies = {...bodies, a: {...bodies.a, content: bodies.a.content + "\n再买点葱", updated_at: 2}};
+    host.bodies = {...bodies, a: {...bodies.a, content: bodies.a.content + "\n再买点葱", updatedAt: 2}};
     host.notes = [{...notes[0], revision: 2}, ...notes.slice(1)];
     const changed = () => new Promise(resolve => setTimeout(resolve, 60));
     listeners.get(EVENTS.STICKY_CONTENT_CHANGED)({payload: {id: "a"}});
@@ -495,7 +495,7 @@ test("a note that changed while its text was on show is followed to the text it 
 test("a text that is not what the list says is there is not shown: the list is read again", async () => {
     await toNotes();
     // The note moved on since the list was read.
-    host.bodies = {...bodies, b: {...bodies.b, content: "周会\n看板过一遍\n下周再说", updated_at: 9}};
+    host.bodies = {...bodies, b: {...bodies.b, content: "周会\n看板过一遍\n下周再说", updatedAt: 9}};
     card("b").focus();
     await choose(await rightClick(card("b")), "预览");
     await settle();

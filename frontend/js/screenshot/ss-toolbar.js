@@ -15,7 +15,7 @@ import {bindSizeControls, syncSizeControls} from './ss-brush-controls.js';
 import {applyFloatingUiScale, findDisplayCssAt} from './ss-display.js';
 import {drawFinalSelection, redrawAnnotFull} from './ss-draw.js';
 import {updateSelectionCursor} from './ss-interaction.js';
-import {doAskAiSelection, doCancel, doCopySelection, doCopyToClipboard, doGifRecord, doPinSelection, doSaveSelection} from './ss-output.js';
+import {doAskAiSelection, doCancel, doCopySelection, doCopyToClipboard, doGifRecord, doPinSelection, doSaveSelection, doStageSelection} from './ss-output.js';
 // 0.15.7：长截图
 import {enterScrollCapture} from './scroll/index.js';
 import {doPanelToggle, doTranslateAndPin, doTranslateSelection} from './ss-ocr.js';
@@ -1127,6 +1127,7 @@ export function bindToolbar() {
     const handlers = {
         cancel: doCancel, copy: doCopySelection, 'copy-clipboard': doCopyToClipboard,
         pin: doPinSelection, save: doSaveSelection, 'ask-ai': doAskAiSelection,
+        stage: doStageSelection,
         ocr: doPanelToggle, qr: doQrSelection,
         translate: doTranslateSelection, 'translate-pin': doTranslateAndPin,
         'ocr-diag': doOcrDiagnostics,

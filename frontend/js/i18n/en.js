@@ -30,6 +30,7 @@ export const en = {
     "ss.action.ocr": "Extract text",
     "ss.action.qr": "Read QR codes",
     "ss.action.translate-pin": "Translate and pin",
+    "ss.action.stage": "Stash in Workbench",
     "ss.editor.confirm.clipboard": "Copy to clipboard",
     "ss.editor.confirm.pin": "Apply to pin",
     "ss.editor.confirm.panel_image": "Update Workbench image",

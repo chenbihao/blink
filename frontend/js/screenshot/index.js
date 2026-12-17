@@ -624,6 +624,9 @@ function resetState() {
     // 0.20.x：恢复 pin 来源编辑时隐藏的「钉图」按钮
     const pinButton = document.getElementById('btn-pin');
     if (pinButton) pinButton.hidden = false;
+    // 0.31.15：恢复写回原处会话里隐藏的「暂存到工作台」按钮
+    const stageButton = document.getElementById('btn-stage');
+    if (stageButton) stageButton.hidden = false;
     // 0.31.8：确认按钮与显式「复制到剪贴板」入口回到截图会话的样子
     syncCommitControls(null);
     if (ss.singleClickTimeout) {
@@ -794,6 +797,8 @@ async function loadScreenshot() {
     // 0.28.9：「问 AI」工具栏按钮随 ai.enabled 显隐——每次截图会话读取，
     // 预热窗常驻也能拿到最新开关（与 chord chat 动作后端门禁同语义）
     refreshAskAiVisibility();
+    // 0.31.15：「暂存到工作台」随工作台门禁显隐，同一节奏
+    refreshStageVisibility();
 
     // 加载代际守卫
     const gen = ++ss._loadGen;
@@ -1043,6 +1048,20 @@ function refreshAskAiVisibility() {
             if (btn) btn.classList.toggle('hidden', cfg?.enabled === false);
         })
         .catch((e) => console.debug('[screenshot] app.ai read failed', e));
+}
+
+/**
+ * 0.31.15：「暂存到工作台」随工作台门禁显隐——Chord 总开关与工作台条目都开着
+ * 才有去处（与桌面便签的「收纳进工作台」同一门禁）。读取失败保持当前显示，
+ * 不吞入口；每次截图会话调用（loadScreenshot），执行时宿主还会再核一次。
+ */
+function refreshStageVisibility() {
+    invoke('screenshot_stage_available')
+        .then((available) => {
+            const btn = document.getElementById('btn-stage');
+            if (btn) btn.classList.toggle('hidden', available !== true);
+        })
+        .catch((e) => console.debug('[screenshot] stage availability read failed', e));
 }
 
 let editorConfigRevision = 0;
@@ -1334,6 +1353,9 @@ function enterCanvasImageEditor(cropData, pw, ph, source = IMAGE_SOURCE.LONG_SCR
     // 会制造第二份，隐藏掉。
     const pinButton = document.getElementById('btn-pin');
     if (pinButton) pinButton.hidden = writesBackInPlace(ss.editorSession.commitTarget);
+    // 0.31.15：同理，「暂存到工作台」在写回原处的会话里也是重复去处。
+    const stageButton = document.getElementById('btn-stage');
+    if (stageButton) stageButton.hidden = writesBackInPlace(ss.editorSession.commitTarget);
     // 0.31.8：确认按钮的文案与显式「复制到剪贴板」入口随提交目标。
     syncCommitControls(ss.editorSession.commitTarget);
 

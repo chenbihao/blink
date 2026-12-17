@@ -30,6 +30,7 @@ export const zh = {
     "ss.action.ocr": "提取文字",
     "ss.action.qr": "识别二维码",
     "ss.action.translate-pin": "翻译并钉图",
+    "ss.action.stage": "暂存到工作台",
     "ss.editor.confirm.clipboard": "复制到剪贴板",
     "ss.editor.confirm.pin": "应用到贴图",
     "ss.editor.confirm.panel_image": "更新工作台图片",

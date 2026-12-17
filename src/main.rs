@@ -2196,6 +2196,8 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         app::commands::screenshot_pin_refresh,
         app::commands::screenshot_pin_refresh_by_label,
         app::commands::screenshot_pin_get_rect,
+        app::commands::screenshot_stage_to_panel,
+        app::commands::screenshot_stage_available,
         app::commands::pin_work_area,
         app::commands::win32_left_button_down,
         // 多 Pin N+1（贴图的保存 / 另存为 / 编辑自 0.31.3 起走内容动作集）

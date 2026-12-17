@@ -378,6 +378,41 @@ pub fn screenshot_pin_refresh_by_label(
     Ok(())
 }
 
+/// 截图 overlay「更多」里的「暂存到工作台」（0.31.15）：选区合成 PNG 直接进工作台
+/// 右栏，成功后结束截图会话。raw IPC：body = PNG bytes，与 `screenshot_pin` 同通道。
+///
+/// 工作台关着时按 `stash_unavailable` 拒绝，截图会话不动——选区留在屏上，可以改走
+/// 复制或钉图。只有截图 overlay 可以调用。
+#[tauri::command]
+pub async fn screenshot_stage_to_panel(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), crate::app::command_error::CommandError> {
+    use crate::app::command_error::CommandError;
+    if window.label() != "chord-screenshot" {
+        return Err(CommandError::new(
+            "wrong_window",
+            "只有截图窗口可以暂存截图",
+            false,
+        ));
+    }
+    let png = extract_png_from_request(&request)
+        .map_err(|detail| CommandError::new("invalid_args", detail, false))?;
+    let bytes = png.len();
+    crate::app::content_action::stage_image_bytes(&app, png).await?;
+    finish_screenshot_session(&app);
+    tracing::info!(bytes, "截图已暂存到工作台");
+    Ok(())
+}
+
+/// 截图工具栏的「暂存到工作台」此刻是否出：工作台（Chord 总开关与工作台条目）开着
+/// 才有去处，与桌面便签的「收纳进工作台」同一个门禁。只读查询，无副作用。
+#[tauri::command]
+pub async fn screenshot_stage_available(app: tauri::AppHandle) -> bool {
+    crate::app::sticky_host::stash_enabled(&app).await
+}
+
 /// 0.11.7-f：保存截图选区为文件（PNG/JPEG）。
 ///
 /// `path=None` 弹出保存对话框；用户取消时返回 Err，前端应识别 "用户取消了保存"

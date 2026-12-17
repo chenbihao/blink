@@ -29,6 +29,7 @@
 - ❌ **Win32/GUI/Shell/Tauri 集成层免自动化**：这类调用难以稳定 mock，靠 `cargo run` 手动验证主链路
 - ⚠️ **依赖系统资源的测试要可跳过**：用 `Path::exists` 守卫，缺失则跳过（不依赖 CI 桌面环境）
 - ✅ **验证产物正确性**：例如断言 PNG 魔数，而不只是 `!is_empty()`
+- ✅ **前端测试夹具按真实 wire 格式书写**：IPC 实体的前端测试夹具按序列化后的字段名（如 serde rename 成 camelCase 的 `updatedAt`）书写，不按 Rust 结构体字段名（`updated_at`）抄。夹具与被测代码一起写错时测试全绿，序列化契约只有按线上真实格式写夹具才守得住。0.31.15 教训——便签全文预览按 `updated_at` 核对 revision 恒不成立，预览停在「正在读取…」
 - 🚫 **单测绝不修改真实系统状态**：Credential Manager / 注册表 / 用户文件系统等共享系统资源，单测必须用 mock store 或 `Path::exists` 守卫，**禁止直接打真实 CM**。0.17.11 教训——`cargo test` 的 `enumerate_and_delete_all_blink_secrets` 曾直接清空用户真实密钥，改用 `keyring` mock store 后才根治。secret 相关单测优先 `#[ignore]` + 独立 store，绝不依赖"开发者机器上没数据"这种假设
 - **跨 crate 存储隔离**：依赖库在上层单测中不带 `cfg(test)`。测试目录分支使用跨 crate 可见的 `runtime_mode` 或显式注入根目录，不能只靠编译条件；沿用应用入口激活生产模式的约定，测试写入进程独立临时根，禁止落入真实 AppData。
 - **异步测试必须有界且验证结果**：等待测试桩信号时同时检测任务提前失败及超时；用通知/屏障推进状态，不把超时当成功。耗时超时路径可注入短测试参数，生产默认值不变。

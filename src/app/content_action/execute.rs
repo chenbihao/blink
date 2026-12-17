@@ -43,6 +43,7 @@ use crate::domain::capability::{
 };
 use crate::domain::chord::ChordRegistry;
 use crate::domain::event::CapabilityEnv;
+use crate::domain::resource::DefaultResourceStore;
 // 转写错误分类的真源在 blink-domain-stt：按分类匹配引用同一份常量，不各抄字面量。
 use crate::domain::stt::transcribe::category as stt_category;
 
@@ -672,14 +673,60 @@ impl Executor<'_> {
         yielded: Option<&YieldSurface<'_>>,
     ) -> Result<ContentActionOutcome, CommandError> {
         self.prime_stt(action, language).await?;
-        let resources = self
-            .env
+        let resources = self.resources()?;
+        // 守卫随绑参调用那段返回（`?` 提前返回或末尾析构）撤销签出的引用；只有附件
+        // 随草稿交给对话窗之后才解除（见 `invoke_prepared`）。
+        let prepared = resolve::prepare(store, &resources, action, resolved).await?;
+        self.invoke_prepared(action, capability_id, prepared, language, yielded)
+            .await
+    }
+
+    /// 调用方自己带来图片字节的条目（0.31.15 截图 overlay 的「暂存到工作台」）：内容
+    /// 此刻才合成出来，不在任何可按句柄取料的地方，没有 [`Resolved`] 可解析，也没有
+    /// 贴图可收起。签发引用之后的绑参、调用与投影和 [`Self::invoke`] 是同一段——同一条目
+    /// 的另一个协议入口，不是另一套实现。条目的前置条件（工作台是否开着）由入口在
+    /// 发起前问过；能力拿到的端口不带主窗让位，截图不是从主窗发起的。
+    pub(crate) async fn run_image_bytes(
+        &self,
+        action: &'static ContentActionDef,
+        png: Vec<u8>,
+        display: &str,
+        language: &str,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        let resources = self.resources()?;
+        let (image_ref, revoke_on_drop) =
+            resolve::issue_image_ref(&resources, action, png, display)?;
+        let prepared = resolve::PreparedAction::image(image_ref, display, revoke_on_drop);
+        let ContentTarget::Capability(capability_id) = action.target else {
+            return Err(CommandError::new(
+                "invalid_args",
+                "这条内容动作不以图片引用为输入",
+                false,
+            ));
+        };
+        let yielded = self
+            .surface
+            .map(|inner| YieldSurface::new(inner, None));
+        self.invoke_prepared(action, capability_id, prepared, language, yielded.as_ref())
+            .await
+    }
+
+    fn resources(&self) -> Result<Arc<DefaultResourceStore>, CommandError> {
+        self.env
             .resource_store()
-            .ok_or_else(|| CommandError::new("internal_error", "资源库不可用", false))?
-            .clone();
-        // 守卫随本函数返回（`?` 提前返回或末尾析构）撤销签出的引用；只有附件随
-        // 草稿交给对话窗之后才解除（见下）。
-        let mut prepared = resolve::prepare(store, &resources, action, resolved).await?;
+            .map(Arc::clone)
+            .ok_or_else(|| CommandError::new("internal_error", "资源库不可用", false))
+    }
+
+    /// 绑参 → Registry 调用 → 按条目的结果策略投影；`prepared` 离开本函数时引用撤销。
+    async fn invoke_prepared(
+        &self,
+        action: &'static ContentActionDef,
+        capability_id: &'static str,
+        mut prepared: resolve::PreparedAction,
+        language: &str,
+        yielded: Option<&YieldSurface<'_>>,
+    ) -> Result<ContentActionOutcome, CommandError> {
         let Some(bind) = action.bind else {
             return Err(CommandError::new(
                 "internal_error",

@@ -870,6 +870,37 @@ impl Harness {
         .await
     }
 
+    /// 调用方自带图片字节的条目（0.31.15 截图 overlay 的「暂存到工作台」）：字节
+    /// 直接进执行器，不经句柄解析。
+    async fn run_bytes(
+        &self,
+        action_id: &str,
+        png: Vec<u8>,
+        display: &str,
+    ) -> Result<ContentActionOutcome, CommandError> {
+        let _io = file_channel().await;
+        let env = FakeDomainEnv::in_memory(Some(self.store.clone())).await;
+        let evaluator = Evaluator {
+            registry: &self.registry,
+            chords: &self.chords,
+            plugins: &[],
+            plugin_settings: None,
+        };
+        Executor {
+            evaluator,
+            env: &env,
+            surface: Some(&self.surface),
+            main_window: None,
+            editor: None,
+            image_editor: None,
+            stt: None,
+            pin_host: None,
+            confirmer: None,
+        }
+        .run_image_bytes(find_action(action_id).unwrap(), png, display, "zh")
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
@@ -1398,6 +1429,35 @@ async fn transient_ref_carries_only_its_use_and_is_revoked_after_the_run() {
         args["image_ref"]
             .as_str()
             .is_some_and(|r| r.starts_with("rref_")),
+        "绑参只带引用，不带图片字节: {args}"
+    );
+    assert_eq!(args.as_object().map(|map| map.len()), Some(1));
+    assert_eq!(harness.refs(), 0, "能力返回后引用必须撤销");
+}
+
+/// 截图 overlay 的「暂存到工作台」（0.31.15）：合成好的 PNG 字节直接进执行器。
+/// 引用只授 `DecodeImage`，绑参只带引用，能力返回后撤销——与右键菜单里
+/// 同一条目的句柄路径是同一段，不另立一套。
+#[tokio::test]
+async fn screenshot_bytes_stage_through_the_same_catalog_entry() {
+    let harness =
+        Harness::new(vec![("stage_quick_panel_image", ResourceUse::DecodeImage, done)]).await;
+    let outcome = harness
+        .run_bytes("image.stage_quick_panel", png_bytes(2, 2), "截图.png")
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ContentActionOutcome::Done {
+            message: "已暂存到工作台".into()
+        }
+    );
+    let calls = harness.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "stage_quick_panel_image");
+    let args = &calls[0].1;
+    assert!(
+        args["image_ref"].as_str().is_some_and(|r| r.starts_with("rref_")),
         "绑参只带引用，不带图片字节: {args}"
     );
     assert_eq!(args.as_object().map(|map| map.len()), Some(1));

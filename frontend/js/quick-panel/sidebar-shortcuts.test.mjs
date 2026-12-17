@@ -25,7 +25,7 @@ globalThis.__TAURI__ = {core: {async invoke(command, args) {
         case "quick_panel_sidebar":
             return {tab: "images", images: [image], visible_images: [], notes, revision: 1, blocked: false};
         case "quick_panel_image": return new Uint8Array([137, 80]);
-        case "get_sticky_note": return {id: "a", content: "买菜\n鸡蛋", updated_at: 1};
+        case "get_sticky_note": return {id: "a", content: "买菜\n鸡蛋", updatedAt: 1};
         default: return null;
     }
 }}, event: {listen() { return Promise.resolve(() => {}); }}};

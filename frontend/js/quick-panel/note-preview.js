@@ -94,7 +94,9 @@ export function createNotePreview({epoch, focus, reread, isDialogOpen}) {
         if (!note) return close();
         // The note is at another revision than the list showed it: this is not the text
         // the card says is there. The list is read again, and the preview follows.
-        if (note.updated_at !== token.note.revision) return reread();
+        // The entity comes as it is serialized, `updatedAt` in camelCase; read as anything
+        // else, every note is at "another" revision, and nothing is ever shown.
+        if (note.updatedAt !== token.note.revision) return reread();
         say(note.content.trim() ? "text" : "blank", note.content);
     }
 

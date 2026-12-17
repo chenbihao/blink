@@ -263,7 +263,7 @@ fn attachable_now(path: &Path) -> HeaderSniff {
 }
 
 /// 已签发引用的撤销材料：引用以 token 记，与能力收到的参数同形；撤销时还原。
-type RefToRevoke = (Arc<DefaultResourceStore>, String);
+pub(super) type RefToRevoke = (Arc<DefaultResourceStore>, String);
 
 /// 已签发引用并完成绑参的待执行输入；析构时撤销签出的引用，不留给别处的引用
 /// 留在资源库。留给对话窗的附件（问 AI）例外：草稿交接成功后由执行器调用
@@ -278,6 +278,18 @@ impl PreparedAction {
     /// 引用已随草稿交给别的窗口接管（对话窗采纳后转移归属）：解除守卫。
     pub(crate) fn hand_off(&mut self) {
         self.revoke_on_drop = None;
+    }
+
+    /// 调用方自己带来图片字节的条目（截图 overlay 的「暂存到工作台」）：引用已按
+    /// 条目的用途签出，守卫与 [`prepare`] 签出的一样。
+    pub(super) fn image(image_ref: String, display: &str, revoke_on_drop: RefToRevoke) -> Self {
+        Self {
+            bound: BoundContent::Image(BoundImage {
+                image_ref,
+                display: display.to_string(),
+            }),
+            revoke_on_drop: Some(revoke_on_drop),
+        }
     }
 }
 
@@ -601,7 +613,7 @@ pub(super) async fn load_image(
 /// 把图片字节签成为该动作定制的引用：只授予条目声明的唯一用途；问 AI 的
 /// 附件引用额外带展示名与 TTL，签给 `chat_prefill`。两种引用都带回撤销材料，
 /// 是否留给对话窗由执行器按交接结果决定。
-fn issue_image_ref(
+pub(super) fn issue_image_ref(
     store: &Arc<DefaultResourceStore>,
     action: &'static ContentActionDef,
     png: Vec<u8>,

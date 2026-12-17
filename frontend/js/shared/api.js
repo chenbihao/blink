@@ -361,6 +361,16 @@ export function screenshotPinRegion(x, y, w, h, screenX, screenY) {
     return invoke("screenshot_pin_region", {x, y, w, h, screenX, screenY});
 }
 
+/** 0.31.15：截图选区直接暂存到工作台右栏——经目录条目 `image.stage_quick_panel`
+ *  的截图入口（同一能力），成功后宿主结束截图会话。raw IPC：PNG 走 body。 */
+export function screenshotStageToPanel(pngData) {
+    return invoke("screenshot_stage_to_panel", pngData);
+}
+
+/** 0.31.15：工具栏「暂存到工作台」此刻是否出——工作台（Chord 总开关与工作台条目）
+ *  开着才有去处，与桌面便签的「收纳进工作台」同一门禁。执行时宿主还会再核一次。 */
+export const screenshotStageAvailable = () => invoke("screenshot_stage_available");
+
 /** 0.18.3：原地刷新钉图窗口的图片（不重定位、不重置缩放）。
  *  showTranslating=false 时同时隐藏「翻译中」指示器。
  *  0.19.14 raw IPC：PNG 直接传 Uint8Array，showTranslating 走 headers。 */

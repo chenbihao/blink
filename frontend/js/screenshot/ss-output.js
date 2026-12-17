@@ -21,10 +21,11 @@ import {
     screenshotPin,
     screenshotPinRegion,
     screenshotSave,
+    screenshotStageToPanel,
     runBuiltinAction,
     signPngBytesAttachment,
 } from '../shared/api.js';
-import {COMMIT_TARGET, IMAGE_SOURCE} from './image-editor-session.js';
+import {COMMIT_TARGET, IMAGE_SOURCE, writesBackInPlace} from './image-editor-session.js';
 import {commitFailureText, outputFailureText} from './ss-editor-commit.js';
 // 0.23.19-fix：取消路由纯函数 + 整体取消时收起 tooltip
 import {cancelIsImageEditorSession} from './ss-editor-policy.js';
@@ -340,6 +341,35 @@ export function doSaveSelection() {
                 if (err !== '用户取消了保存') {
                     console.error('[screenshot] save 失败', err);
                 }
+                ss.sent = false;
+            });
+    });
+}
+
+/**
+ * 0.31.15「暂存到工作台」：选区合成 PNG → 目录条目 `image.stage_quick_panel` 的
+ * 截图入口直接进工作台右栏，不必先钉到桌面再从贴图右键暂存。成功即结束截图
+ * 会话（宿主在命令里收尾）。入口显隐在会话开始时随工作台门禁问过宿主；开关在
+ * 此期间变了的话，宿主执行时再核一次并如实报错，会话不动。
+ */
+export function doStageSelection() {
+    if (!ss.selCss || ss.sent || !ensureOutputReady()) return;
+    // 写回原处的编辑会话（贴图 / 面板图片）再暂存一份是重复去处：入口已随会话
+    // 隐藏，这里兜底。
+    if (writesBackInPlace(ss.editorSession.commitTarget)) return;
+    ss.sent = true;
+    const stageEpoch = ss.editorSession.epoch;
+    compositeSelection((pngBytes) => {
+        if (ss.editorSession.epoch !== stageEpoch) return;
+        cleanupCanvasVisuals();
+        screenshotStageToPanel(pngBytes)
+            .then(() => {
+                if (ss.editorSession.epoch === stageEpoch) cleanupLongCapture();
+            })
+            .catch((err) => {
+                if (ss.editorSession.epoch !== stageEpoch) return;
+                console.error('[screenshot] 暂存到工作台失败', err);
+                showTransientHint(`暂存失败：${normalizeError(err).message}`, {isError: true, duration: 3000});
                 ss.sent = false;
             });
     });

@@ -1,7 +1,7 @@
 // Stable ids are shared with ScreenshotToolbarLayout in the domain config.
 export const DEFAULT_LAYOUT = Object.freeze({
     toolbar: Object.freeze(['translate', 'scroll', 'gif', 'save', 'ask-ai', 'pin']),
-    more: Object.freeze(['ocr', 'qr', 'translate-pin']),
+    more: Object.freeze(['ocr', 'qr', 'translate-pin', 'stage']),
 });
 export const ACTION_IDS = Object.freeze([...DEFAULT_LAYOUT.toolbar, ...DEFAULT_LAYOUT.more]);
 

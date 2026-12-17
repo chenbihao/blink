@@ -10,6 +10,8 @@ pub const TOOLBAR_ACTIONS: &[&str] = &[
     "ocr",
     "qr",
     "translate-pin",
+    // 0.31.15：「暂存到工作台」默认落在「更多」；旧布局读回时追加到「更多」末尾。
+    "stage",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,5 +79,20 @@ mod tests {
             .unwrap(),
             layout
         );
+    }
+
+    /// 「暂存到工作台」默认在「更多」里；它之前的版本存下的布局读回时，它排在「更多」末尾。
+    #[test]
+    fn staging_starts_in_more_and_joins_the_end_of_a_layout_saved_before_it() {
+        let layout = ScreenshotToolbarLayout::default();
+        assert!(!layout.toolbar.contains(&"stage".to_string()));
+        assert_eq!(layout.more.last().map(String::as_str), Some("stage"));
+        let saved_before: ScreenshotToolbarLayout = serde_json::from_value(
+            serde_json::json!({"toolbar": ["pin", "translate"], "more": ["ocr", "qr"]}),
+        )
+        .unwrap();
+        assert_eq!(saved_before.toolbar, ["pin", "translate"]);
+        assert_eq!(saved_before.more.first().map(String::as_str), Some("ocr"));
+        assert_eq!(saved_before.more.last().map(String::as_str), Some("stage"));
     }
 }
