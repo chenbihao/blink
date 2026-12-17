@@ -458,6 +458,18 @@ pub(crate) async fn restore_visible_note(app: &AppHandle, id: &str) -> Result<bo
             .is_some_and(|window| window.is_visible().unwrap_or(false))
         {
             show_at_note_geometry(app, &note, false)?;
+            // 临时诊断（0.31.15）：混合 DPI 多屏上恢复后的实际外框，用来与库里的几何对照。
+            // 在实机上确认定位后删除。
+            if let Some(window) = get_sticky_window(app, &note.id)
+                && let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size())
+            {
+                tracing::info!(
+                    sticky_id = %note.id,
+                    stored = ?(note.x, note.y, note.width, note.height),
+                    actual = ?(position.x, position.y, size.width, size.height),
+                    "便签启动恢复：库里的几何与恢复后的实际外框（物理像素）"
+                );
+            }
         }
         Ok(true)
     })

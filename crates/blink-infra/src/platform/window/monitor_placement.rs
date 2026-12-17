@@ -472,6 +472,30 @@ pub fn apply_window_geometry_for_dpi(
     })
 }
 
+/// 复核跨 DPI 摆放用的容差：隐形边框与客户区在两档 DPI 下各自取整。
+const DPI_RESCALE_TOLERANCE: i32 = 3;
+
+/// 判断窗口当前外框是不是「迟到的 `WM_DPICHANGED` 改写过的目标外框」（0.31.15）。
+///
+/// `target` 是两步定位提交的物理外框，`dpi` 是摆放前窗口所在屏与落点所在屏的 DPI。
+/// 隐藏的窗口跨 DPI 移动后，Windows 可能晚一些才发 `WM_DPICHANGED`，tao 收到后按
+/// 「保持逻辑尺寸」把外框放大或缩小到目标宽高 × `dpi.1 / dpi.0`，原点不动。只有原点仍在
+/// 目标位置、宽高恰好是这个换算结果（容差内）才算：用户拖动过的话原点对不上，缩放过的话
+/// 比例对不上。
+pub fn is_dpi_rescale(current: PhysicalRect, target: (i32, i32, i32, i32), dpi: (u32, u32)) -> bool {
+    let (x, y, w, h) = target;
+    if (current.left, current.top) != (x, y) || dpi.0 == 0 || dpi.0 == dpi.1 {
+        return false;
+    }
+    if (current.width(), current.height()) == (w, h) {
+        return false;
+    }
+    let scaled =
+        |value: i32| (f64::from(value) * f64::from(dpi.1) / f64::from(dpi.0)).round() as i32;
+    (current.width() - scaled(w)).abs() <= DPI_RESCALE_TOLERANCE
+        && (current.height() - scaled(h)).abs() <= DPI_RESCALE_TOLERANCE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,5 +670,57 @@ mod tests {
         raw[..text.len()].copy_from_slice(&text);
         assert_eq!(decode_device_name(&raw).as_deref(), Some(r"\\.\DISPLAY1"));
         assert_eq!(decode_device_name(&[0u16; 8]), None);
+    }
+
+    #[test]
+    fn dpi_rescale_recognizes_only_a_late_rescale_of_the_target() {
+        let target = (-1500, 200, 300, 200);
+        // 目标外框原样：没有迟到的改写
+        assert!(!is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1200, 400),
+            target,
+            (96, 144)
+        ));
+        // 96 → 144：外框被放大 1.5 倍，原点不动
+        assert!(is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1050, 500),
+            target,
+            (96, 144)
+        ));
+        // 144 → 96：缩小到三分之二（200 × 133，取整差 1 像素在容差内）
+        assert!(is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1300, 333),
+            target,
+            (144, 96)
+        ));
+        // 宽高不在换算结果附近
+        assert!(!is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1000, 500),
+            target,
+            (96, 144)
+        ));
+        // 用户拖走了：原点对不上
+        assert!(!is_dpi_rescale(
+            PhysicalRect::new(-1400, 260, -950, 560),
+            target,
+            (96, 144)
+        ));
+        // 用户改了大小：比例对不上
+        assert!(!is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1350, 300),
+            target,
+            (96, 144)
+        ));
+        // 两屏 DPI 相同就谈不上缩放改写；DPI 取不到（0）也不算
+        assert!(!is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1050, 500),
+            target,
+            (120, 120)
+        ));
+        assert!(!is_dpi_rescale(
+            PhysicalRect::new(-1500, 200, -1050, 500),
+            target,
+            (0, 96)
+        ));
     }
 }

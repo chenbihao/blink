@@ -6,6 +6,21 @@
     --sticky-text: var(--text);
     --sticky-border: var(--surface-2);
     --sticky-btn-hover: var(--accent-bg);
+    --sticky-danger-bg: var(--red-bg);
+    --sticky-danger-border: var(--red-border);
+    --sticky-danger-hover: var(--red-border);
+    --sticky-danger-fg: var(--red);
+}
+
+/* 危险色（0.31.15）。主题的危险色随调色板走，深色主题下是梅紫与粉，放到彩色便签上
+   成了紫色按钮；而浅色 tint 在黄色上偏土黄、在粉色上几乎看不出按钮。所以彩色便签
+   不跟主题也不按底色混色，用固定的深红实底配白字。 */
+:is(.sticky-root, .qp-note-card, .qp-note-preview):is(.color-yellow, .color-pink, .color-purple, .color-blue, .color-green, .color-gray) {
+    --sticky-danger: #b3261e;
+    --sticky-danger-bg: var(--sticky-danger);
+    --sticky-danger-border: var(--sticky-danger);
+    --sticky-danger-hover: color-mix(in srgb, var(--sticky-danger) 84%, #000);
+    --sticky-danger-fg: #fff;
 }
 
 :is(.sticky-root, .qp-note-card, .qp-note-preview).color-yellow {

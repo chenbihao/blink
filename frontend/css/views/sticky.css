@@ -252,14 +252,15 @@
     background: var(--sticky-btn-hover);
 }
 
+/* 危险色随便签色板走，变量定义在 sticky-palette.css；便签装载后总会带上一种颜色 */
 .sticky-confirm-danger {
-    background: var(--red-bg);
-    border-color: var(--red-border);
-    color: var(--red);
+    background: var(--sticky-danger-bg);
+    border-color: var(--sticky-danger-border);
+    color: var(--sticky-danger-fg);
 }
 
 .sticky-confirm-danger:hover {
-    background: var(--red-border);
+    background: var(--sticky-danger-hover);
 }
 
 /* ── 编辑区（Tiptap IR + textarea 降级）── */

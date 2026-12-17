@@ -223,6 +223,8 @@ async function init() {
     bindToolbar();
     bindMoreMenu();
     bindWindowControls();
+    // 宿主在页面加载前就把窗口摆好了；随后的 DPI 变更同样不是用户的位置
+    markGeometryRestored();
     bindGeometryTracking();
     bindKeyboard();
     bindContextMenu();
@@ -354,6 +356,10 @@ function exitEditorLease() {
 function registerStickyReload() {
     // 真正的实现存入 realStickyReload，供早期 stub 转发
     realStickyReload = (id) => {
+        // 宿主在调用这里之前已经把窗口摆到了新便签的几何上，那几次移动与缩放可能已经排了
+        // 一次保存：先丢弃，再从现在开始留出稳定期。
+        markGeometryRestored();
+
         // 窗口复用前先销毁旧编辑器实例，避免 DOM 争抢
         if (window.__stickyDestroyEditor) {
             window.__stickyDestroyEditor();
@@ -1270,11 +1276,33 @@ function showError(message) {
 
 // ── 窗口几何追踪与持久化 ──────────────────────────────
 
+/**
+ * 0.31.15：到这个时刻为止，窗口的移动与缩放不算用户做的，由事件触发的几何保存不落库。
+ *
+ * 便签装载或被重新装载时，宿主刚把窗口摆回库里的几何，随后还可能有迟到的 DPI 变更改写
+ * 尺寸；显示器没接回来时，宿主还会把便签钳到最近的屏。这些都不是用户的位置，写回库就把
+ * 一次性的偏移固化了。主动保存（收起、收纳、关闭、退出前 flush）不受它影响。
+ */
+let geometrySettleUntil = 0;
+
+/**
+ * 装载后留给宿主摆放与 DPI 变更的时间（ms）。
+ * 新便签出现在鼠标处就是为了马上拖走，所以不宜长。
+ */
+const GEOMETRY_SETTLE_MS = 500;
+
+/** 便签装载或重新装载时调用：丢弃装载前挂着的保存，重新开始计。 */
+function markGeometryRestored() {
+    if (geometryTimer) clearTimeout(geometryTimer);
+    geometryTimer = null;
+    geometrySettleUntil = performance.now() + GEOMETRY_SETTLE_MS;
+}
+
 function bindGeometryTracking() {
     const win = getCurrentWindow();
     if (!win) return;
 
-    // 监听窗口移动/缩放（Tauri 的 onResized / onMoved）
+    // 监听窗口移动/缩放（Tauri 的 onMoved / onResized）
     if (win.onResized) {
         win.onResized(() => scheduleGeometrySave());
     }
@@ -1283,8 +1311,9 @@ function bindGeometryTracking() {
     }
 }
 
-/** 安排几何保存防抖 */
+/** 安排几何保存防抖；装载后的稳定期内不安排 */
 function scheduleGeometrySave() {
+    if (performance.now() < geometrySettleUntil) return;
     if (geometryTimer) clearTimeout(geometryTimer);
     geometryTimer = setTimeout(() => {
         saveGeometry();

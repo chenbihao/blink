@@ -263,17 +263,23 @@ impl CapabilityEnv for TauriDomainEnv {
             .await
             .map_err(|e| e.to_string())?;
 
-        // 显示桌面窗口（focus=true：用户需能立即输入便签，与 chord 路径行为一致）
-        crate::infra::platform::window::show_sticky_window(
-            &self.app,
-            &note.id,
-            cx,
-            cy,
-            width,
-            height,
-            note.always_on_top,
-            true, // 0.16.11：用户操作需要聚焦
-        )?;
+        // 显示桌面窗口（focus=true：用户需能立即输入便签，与 chord 路径行为一致）。
+        // 0.31.15：摆放窗口是直接的 Win32 调用，和便签宿主一样排到主线程执行。
+        let sticky_id = note.id.clone();
+        let always_on_top = note.always_on_top;
+        crate::app::window_orchestrator::on_ui(&self.app, move |app| {
+            crate::infra::platform::window::show_sticky_window(
+                app,
+                &sticky_id,
+                cx,
+                cy,
+                width,
+                height,
+                always_on_top,
+                true, // 0.16.11：用户操作需要聚焦
+            )
+        })
+        .await?;
 
         Ok(note.id)
     }

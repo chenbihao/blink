@@ -62,3 +62,56 @@
 
   ${EndIf}
 !macroend
+
+; ── 手动升级默认不先卸载（0.31.15）──────────────────────────────────────────
+;
+; ## 现象
+;   手动运行新版本的安装包时，重装页默认选「安装前卸载」：旧版本的卸载器被调用时不带
+;   /UPDATE，于是删掉桌面与开始菜单的快捷方式并取消固定，完成页再新建一个。桌面图标的
+;   位置随文件存在，删了再建位置就丢了；升级前删掉的图标也会回来。应用内更新带 /UPDATE，
+;   不经过卸载器，没有这个问题。
+;
+; ## 做法
+;   重装页默认选哪一项由模板的 $ReinstallPageCheck 决定（pages\reinstall.nsh：等于 2 时选
+;   第二项，本意是在页面之间往返时记住选择）。向导初始化时（MUI 的 GUI init）预置它：
+;   已安装的是更旧的版本、且不是从 MSI 迁过来时，预置为 2，即「请勿卸载」——不运行旧
+;   卸载器，直接覆盖安装，与应用内更新的做法一致。其余情况不动模板的默认：
+;   - 同版本那一页的第二项是「卸载」，预置会让人点了下一步就卸载；
+;   - 降级由模板另行处理；
+;   - 从 WiX（MSI）迁过来时模板一律先卸载，预置没有意义。
+;
+; ## 版本耦合
+;   - $ReinstallPageCheck、重装页两个选项的顺序与含义：本机 tauri-cli 2.13.0 与 CI 的 2.11.x
+;     一致（2026-12-16 核对）。Tauri 升级时复核这几处。
+;   - .onGUIInit 是 MUI2 的（插入第一种语言时定义），这里经 MUI_CUSTOMFUNCTION_GUIINIT 挂进去。
+;     这个 define 必须早于第一条 !insertmacro MUI_LANGUAGE：NSIS_HOOK_PREFINISHPAGE 在页面
+;     之后、语言之前，下面的 !error 在插入点挪到语言之后时让编译失败，不会悄悄不生效。
+;     模板若开始自己定义 MUI_CUSTOMFUNCTION_GUIINIT，这里的 !define 会报已定义。
+;   - 模板以后若改了 $ReinstallPageCheck 的变量名，NSIS 只告警不报错，默认项会悄悄退回
+;     「安装前卸载」，不会弄坏安装；实机验收时看一眼重装页的默认项。
+
+!macro NSIS_HOOK_PREFINISHPAGE
+  ; 编译期的顶层插入点：模板的常量、变量与 pages\reinstall.nsh 在这之前都已定义。
+  !ifdef MUI_INSERT
+    !error "Blink 钩子：MUI 已初始化，这时定义 MUI_CUSTOMFUNCTION_GUIINIT 不会被调用"
+  !endif
+  !define MUI_CUSTOMFUNCTION_GUIINIT BlinkUpgradeGuiInit
+
+  Var BlinkInstalledVersion
+  Var BlinkVersionCompare
+
+  Function BlinkUpgradeGuiInit
+    Call FindWixInstall
+    ${If} $WixSearchResult == ""
+      ReadRegStr $BlinkInstalledVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+      ${If} $BlinkInstalledVersion != ""
+        nsis_tauri_utils::SemverCompare "${VERSION}" $BlinkInstalledVersion
+        Pop $BlinkVersionCompare
+        ; 1 = 本安装包比已安装的新
+        ${If} $BlinkVersionCompare = 1
+          StrCpy $ReinstallPageCheck 2
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+!macroend

@@ -2177,6 +2177,13 @@ fn request_sticky_close(
 /// 关闭按钮 = 隐藏（prevent_close），不销毁窗口——下次显示复用同一 webview。
 ///
 /// **看门狗安全**：看门狗按 PID 判定，前台切到便签时 `fg_pid == self_pid`，主窗不会被误隐藏。
+///
+/// **几何口径（0.31.15）**：`(x, y, width, height)` 与库里的值同为物理像素的外框矩形
+/// （前端存的是 `outerPosition()` / `outerSize()`）。四条路径——复用专属窗口、复用已借出的
+/// 预热窗口、借空闲预热窗口、全新建窗——都在拿到窗口之后走同一个 [`place_sticky_window`]。
+/// 此前全新建窗把物理坐标交给按逻辑像素解释的 `position`，在缩放不为 100% 的屏上多乘了
+/// 一遍缩放比，落点跑出所有显示器时退回系统默认位置；其余三条路径用 `set_size(逻辑)` 加
+/// `set_position`，把存下的外框当成了客户区尺寸，每恢复一次都多出一圈隐形边框。
 #[allow(clippy::too_many_arguments)]
 pub fn show_sticky_window(
     app: &AppHandle,
@@ -2215,136 +2222,43 @@ pub fn show_sticky_window(
         .find(|(_, sid)| sid.as_str() == sticky_id)
         .map(|(l, _)| l.clone());
 
-    let win = if !is_new {
-        // 复用已有 sticky-{id} 窗口
-        let (cx, cy, cw, ch) = clamp_sticky_geometry(x, y, width, height);
-        let win = app.get_webview_window(&label).ok_or_else(|| {
-            tracing::warn!(label = %label, "复用便签窗口时发现窗口已不存在");
-            "便签窗口在复用时已不存在".to_string()
-        })?;
-        let scale = unsafe {
-            let pt = POINT { x: cx, y: cy };
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            crate::platform::dpi::scale_factor(
-                crate::platform::dpi::get_dpi_for_hmonitor(hmon),
-            )
-        };
-        let _ = win.set_size(tauri::LogicalSize::new(
-            cw as f64 / scale,
-            ch as f64 / scale,
-        ));
-        let _ = win.set_position(tauri::PhysicalPosition::new(cx, cy));
-        let _ = win.set_always_on_top(always_on_top);
-        // 非置顶时显示在任务栏，让用户能找回便签；置顶时跳过任务栏
-        let _ = win.set_skip_taskbar(always_on_top);
-        let escaped_id = sticky_id
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r");
-        let _ = win.eval(format!(
-            "if (window.__stickyReload) window.__stickyReload('{escaped_id}')"
-        ));
-        win
-    } else if let Some(bl) = borrowed_label {
-        // 复用已借出的 spare 窗口（同一便签再次唤起）
-        tracing::debug!(sticky_id, spare_label = %bl, "sticky window: 复用已借出 spare");
-        let (cx, cy, cw, ch) = clamp_sticky_geometry(x, y, width, height);
-        let win = app
-            .get_webview_window(&bl)
-            .ok_or_else(|| "便签窗口在复用时已不存在".to_string())?;
-        let scale = unsafe {
-            let pt = POINT { x: cx, y: cy };
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            crate::platform::dpi::scale_factor(
-                crate::platform::dpi::get_dpi_for_hmonitor(hmon),
-            )
-        };
-        let _ = win.set_size(tauri::LogicalSize::new(
-            cw as f64 / scale,
-            ch as f64 / scale,
-        ));
-        let _ = win.set_position(tauri::PhysicalPosition::new(cx, cy));
-        let _ = win.set_always_on_top(always_on_top);
-        // 非置顶时显示在任务栏，让用户能找回便签；置顶时跳过任务栏
-        let _ = win.set_skip_taskbar(always_on_top);
-        let escaped_id = sticky_id
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r");
-        let _ = win.eval(format!(
-            "if (window.__stickyReload) window.__stickyReload('{escaped_id}')"
-        ));
-        win
+    // 尝试借用空闲 spare。锁只在这一句里持有，不带到下面的摆放与显示。
+    let idle_spare = if is_new && borrowed_label.is_none() {
+        available_spare().lock().unwrap().take()
     } else {
-        // 尝试借用空闲 spare
-        let available_label = available_spare().lock().unwrap().take();
-        if let Some(al) = available_label {
-            // 借用预热窗口
-            tracing::debug!(sticky_id, spare_label = %al, "sticky window: 借用预热 spare");
-            spare_borrow()
-                .lock()
-                .unwrap()
-                .insert(al.clone(), sticky_id.to_string());
+        None
+    };
+    if let Some(al) = idle_spare {
+        // 借用预热窗口
+        tracing::debug!(sticky_id, spare_label = %al, "sticky window: 借用预热 spare");
+        spare_borrow()
+            .lock()
+            .unwrap()
+            .insert(al.clone(), sticky_id.to_string());
+        let spare_win = app
+            .get_webview_window(&al)
+            .ok_or_else(|| "预热窗口不存在".to_string())?;
+        place_sticky_window(&spare_win, sticky_id, x, y, width, height, always_on_top);
+        reload_sticky_window(&spare_win, sticky_id);
+        reveal_sticky_window(&spare_win, focus)?;
 
-            let (cx, cy, cw, ch) = clamp_sticky_geometry(x, y, width, height);
-            let scale = unsafe {
-                let pt = POINT { x: cx, y: cy };
-                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                crate::platform::dpi::scale_factor(
-                    crate::platform::dpi::get_dpi_for_hmonitor(hmon),
-                )
-            };
-            let spare_win = app
-                .get_webview_window(&al)
-                .ok_or_else(|| "预热窗口不存在".to_string())?;
-            let _ = spare_win.set_size(tauri::LogicalSize::new(
-                cw as f64 / scale,
-                ch as f64 / scale,
-            ));
-            let _ = spare_win.set_position(tauri::PhysicalPosition::new(cx, cy));
-            let _ = spare_win.set_always_on_top(always_on_top);
-            // 非置顶时显示在任务栏，让用户能找回便签；置顶时跳过任务栏
-            let _ = spare_win.set_skip_taskbar(always_on_top);
-            let escaped_id = sticky_id
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r");
-            let _ = spare_win.eval(format!(
-                "if (window.__stickyReload) window.__stickyReload('{escaped_id}')"
-            ));
+        tracing::info!(sticky_id, focus, "sticky window: 已显示（预热借用）");
 
-            if let Ok(hwnd) = spare_win.hwnd() {
-                let hwnd = HWND(hwnd.0 as _);
-                install_sysmenu_blocker(hwnd);
-                enable_rounded_corners(hwnd);
-            }
-            spare_win
-                .show()
-                .map_err(|e| format!("显示便签窗口失败: {e}"))?;
-            let _ = spare_win.unminimize();
-            if focus {
-                spare_win
-                    .set_focus()
-                    .map_err(|e| format!("聚焦便签窗口失败: {e}"))?;
-            }
+        // N+1：spare 被借用后，后台延迟创建新的备用窗口
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            create_sticky_spare(&app_clone);
+            tracing::debug!("sticky-spare: N+1 补充完成");
+        });
 
-            tracing::info!(sticky_id, focus, "sticky window: 已显示（预热借用）");
+        return Ok(());
+    }
 
-            // N+1：spare 被借用后，后台延迟创建新的备用窗口
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                create_sticky_spare(&app_clone);
-                tracing::debug!("sticky-spare: N+1 补充完成");
-            });
-
-            return Ok(());
-        }
-
-        // 无可用 spare，创建新窗口（URL 带 sticky_id 参数）
+    let win = if is_new && borrowed_label.is_none() {
+        // 无可用 spare，创建新窗口（URL 带 sticky_id 参数）。
+        // 隐藏创建，摆好之后再显示：建窗的 `position` 只收逻辑像素，物理坐标得等窗口
+        // 存在以后再交给 `place_sticky_window`。
         // P3-#22 fix: URL 编码防注入——sticky_id 来自前端任意字符串
         let encoded_id = sticky_id
             .chars()
@@ -2358,32 +2272,16 @@ pub fn show_sticky_window(
             .collect::<String>();
         let url = format!("sticky.html?id={encoded_id}");
 
-        // 0.16.11：几何钳制——显示器拔插/分辨率变化后保证窗口至少部分可见
-        let (cx, cy, cw, ch) = clamp_sticky_geometry(x, y, width, height);
-
-        // 0.16.10 fix P0-#7: inner_size 接受逻辑像素，需将物理像素转换为逻辑
-        let scale = unsafe {
-            let pt = POINT { x: cx, y: cy };
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            crate::platform::dpi::scale_factor(
-                crate::platform::dpi::get_dpi_for_hmonitor(hmon),
-            )
-        };
-        let logical_w = cw as f64 / scale;
-        let logical_h = ch as f64 / scale;
-
         let w = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
             .title("便签")
-            .inner_size(logical_w, logical_h)
             .min_inner_size(STICKY_MIN_W, STICKY_MIN_H)
-            .position(cx as f64, cy as f64)
             .decorations(false)
             .transparent(false)
             .always_on_top(always_on_top)
             .skip_taskbar(always_on_top)
             .resizable(true)
             .focused(focus)
-            .visible(true)
+            .visible(false)
             // 0.17.7：background_color 设为默认黄色（与 --sticky-bg: #fff9c4 对齐），
             // 避免 CSS 加载前闪白 / 分数 DPI 下透明背景产生 tile seam。
             .background_color(tauri::window::Color(255, 249, 196, 255))
@@ -2404,9 +2302,167 @@ pub fn show_sticky_window(
             }
         });
         w
+    } else if let Some(bl) = borrowed_label.as_deref() {
+        // 复用已借出的 spare 窗口（同一便签再次唤起）
+        tracing::debug!(sticky_id, spare_label = %bl, "sticky window: 复用已借出 spare");
+        app.get_webview_window(&bl)
+            .ok_or_else(|| "便签窗口在复用时已不存在".to_string())?
+    } else {
+        // 复用已有 sticky-{id} 窗口
+        app.get_webview_window(&label).ok_or_else(|| {
+            tracing::warn!(label = %label, "复用便签窗口时发现窗口已不存在");
+            "便签窗口在复用时已不存在".to_string()
+        })?
     };
 
-    // 系统菜单拦截 + 圆角
+    place_sticky_window(&win, sticky_id, x, y, width, height, always_on_top);
+    // 复用的窗口里还是上一条便签，重新装载；全新建窗的 URL 已经带上了 id。
+    if !is_new || borrowed_label.is_some() {
+        reload_sticky_window(&win, sticky_id);
+    }
+    reveal_sticky_window(&win, focus)?;
+
+    tracing::info!(sticky_id, focus, "sticky window: 已显示");
+    Ok(())
+}
+
+/// 0.31.15：把便签窗口摆到库里的几何上，四条显示路径共用（见 [`show_sticky_window`]）。
+///
+/// `(x, y, width, height)` 是物理像素的外框矩形，与前端存库的 `outerPosition()` /
+/// `outerSize()` 同一口径。先经 [`clamp_sticky_geometry`] 钳制到可见工作区，再取落点所在
+/// 显示器的 DPI 与工作区，用 [`super::monitor_placement::apply_window_geometry_for_dpi`]
+/// 两步定位（spec-backend §十一）：不经逻辑像素换算，结果也不依赖窗口此前所在屏的缩放。
+/// 两步定位做不了时退回 Tauri 的物理置位——摆放失败不该让便签显示不出来。
+fn place_sticky_window(
+    win: &WebviewWindow,
+    sticky_id: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    always_on_top: bool,
+) {
+    let (cx, cy, cw, ch) = clamp_sticky_geometry(x, y, width, height);
+    let screen = super::monitor_placement::monitor_for_point(cx, cy);
+    let placed = match (win.hwnd(), screen.as_ref()) {
+        (Ok(hwnd), Ok(screen)) => {
+            let hwnd = HWND(hwnd.0 as _);
+            let before = crate::platform::dpi::get_dpi_for_hwnd(hwnd);
+            match super::monitor_placement::apply_window_geometry_for_dpi(
+                hwnd,
+                cx,
+                cy,
+                cw,
+                ch,
+                screen.dpi,
+                Some(screen.work_area),
+            ) {
+                Ok(_) => {
+                    if before != screen.dpi {
+                        schedule_sticky_dpi_settle(
+                            win,
+                            sticky_id,
+                            (cx, cy, cw, ch),
+                            (before, screen.dpi),
+                            screen.work_area,
+                        );
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(sticky_id, %error, "sticky window: 两步定位失败，退回物理置位");
+                    false
+                }
+            }
+        }
+        (Err(error), _) => {
+            tracing::warn!(sticky_id, %error, "sticky window: 取不到窗口句柄，退回物理置位");
+            false
+        }
+        (_, Err(error)) => {
+            tracing::warn!(sticky_id, %error, "sticky window: 取不到落点显示器，退回物理置位");
+            false
+        }
+    };
+    if !placed {
+        let _ = win.set_size(tauri::PhysicalSize::new(cw.max(0) as u32, ch.max(0) as u32));
+        let _ = win.set_position(PhysicalPosition::new(cx, cy));
+    }
+    let _ = win.set_always_on_top(always_on_top);
+    // 非置顶时显示在任务栏，让用户能找回便签；置顶时跳过任务栏
+    let _ = win.set_skip_taskbar(always_on_top);
+}
+
+/// 0.31.15：跨 DPI 摆放后到复核的等待。隐藏的窗口移到另一缩放的显示器时，Windows 可能
+/// 异步补发 `WM_DPICHANGED`（同 `preplace_screenshot_overlay_for_dpi` 的注释），等它先到。
+const STICKY_DPI_SETTLE_DELAY: Duration = Duration::from_millis(200);
+
+/// 0.31.15：隐藏的便签窗口跨 DPI 摆放后，迟到的 `WM_DPICHANGED` 会让 tao 按新旧缩放比
+/// 改写窗口尺寸，把已经摆好的外框放大或缩小。显示后稍等再核对一次：只有窗口还停在目标
+/// 原点、宽高恰好是目标宽高按缩放比换算的结果时（见
+/// [`super::monitor_placement::is_dpi_rescale`]），才按目标外框重新摆一次。用户在这期间
+/// 拖动过的话原点对不上，缩放过的话比例对不上，都不动它。
+fn schedule_sticky_dpi_settle(
+    win: &WebviewWindow,
+    sticky_id: &str,
+    target: (i32, i32, i32, i32),
+    dpi: (u32, u32),
+    work_area: super::monitor_placement::PhysicalRect,
+) {
+    let win = win.clone();
+    let sticky_id = sticky_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(STICKY_DPI_SETTLE_DELAY).await;
+        let on_main = win.clone();
+        let queued = win.run_on_main_thread(move || {
+            let Ok(hwnd) = on_main.hwnd() else {
+                return;
+            };
+            let hwnd = HWND(hwnd.0 as _);
+            let Ok(current) = super::monitor_placement::window_rect(hwnd) else {
+                return;
+            };
+            if !super::monitor_placement::is_dpi_rescale(current, target, dpi) {
+                return;
+            }
+            match super::monitor_placement::apply_window_geometry_for_dpi(
+                hwnd,
+                target.0,
+                target.1,
+                target.2,
+                target.3,
+                dpi.1,
+                Some(work_area),
+            ) {
+                Ok(_) => tracing::debug!(
+                    x = target.0,
+                    y = target.1,
+                    "sticky window: 迟到的 DPI 变更改写了外框，已摆回"
+                ),
+                Err(error) => tracing::debug!(%error, "sticky window: DPI 变更后的复核定位失败"),
+            }
+        });
+        if let Err(error) = queued {
+            tracing::debug!(sticky_id, %error, "sticky window: DPI 变更后的复核未能排进主线程");
+        }
+    });
+}
+
+/// 0.31.15：让便签窗口装载一条便签（`__stickyReload`，见 `frontend/js/sticky/main.js`）。
+/// 四条显示路径里只有全新建窗不走这里——它的 URL 已经带上了 id。
+fn reload_sticky_window(win: &WebviewWindow, sticky_id: &str) {
+    let escaped_id = sticky_id
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    let _ = win.eval(format!(
+        "if (window.__stickyReload) window.__stickyReload('{escaped_id}')"
+    ));
+}
+
+/// 系统菜单拦截、圆角，然后显示便签窗口。
+fn reveal_sticky_window(win: &WebviewWindow, focus: bool) -> Result<(), String> {
     if let Ok(hwnd) = win.hwnd() {
         let hwnd = HWND(hwnd.0 as _);
         install_sysmenu_blocker(hwnd);
@@ -2420,8 +2476,6 @@ pub fn show_sticky_window(
         win.set_focus()
             .map_err(|e| format!("聚焦便签窗口失败: {e}"))?;
     }
-
-    tracing::info!(sticky_id, focus, "sticky window: 已显示");
     Ok(())
 }
 
