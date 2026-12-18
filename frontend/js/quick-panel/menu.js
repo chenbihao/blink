@@ -78,8 +78,11 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         await idle?.();
         if (!isCurrent(request) || !event.target.isConnected || !allowed()) return;
         // A folder's more tile and its empty cells open the folder's own menu.
-        const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item],[data-folder]");
-        const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup ?? object?.dataset.folder) || null;
+        // A group's heading is asked about like its members are, so a folder's
+        // name and an area's name both open the group's own menu.
+        const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item],[data-group],[data-folder]");
+        const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup
+            ?? object?.dataset.group ?? object?.dataset.folder) || null;
         const shelf = object?.dataset.sidebarItem;
         // A card can be on show twice, in a folder and in its flyout: act on the one asked.
         const scope = object?.closest("#popover") ?? document;

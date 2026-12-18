@@ -5,7 +5,7 @@ import {installPanel} from "./panel-test-support.mjs";
 
 installPanel();
 const layout = await import("./layout.js");
-const {DENSITIES, DOCK_ICON_GAP, GRID_ICON} = await import("./density.js");
+const {DENSITIES, DOCK_ICON, DOCK_ICON_GAP, GRID_ICON} = await import("./density.js");
 const density = await import("./density.js");
 const view = await import("./view.js");
 const {tr} = await import("./strings.js");
@@ -125,10 +125,13 @@ test("the CSS draws each tier as the layout and the icon choice measure it", () 
         assert.equal(tier.number("--qp-scale:"), DENSITIES[name].cell / 64, name);
     }
     // The grid's icon is half a cell at every tier, the share the icon choice
-    // assumes; the Dock keeps its own share.
+    // assumes; the Dock keeps its own share, and no rule references retired --qp-card-art.
     const root = rule(panel, ":root {");
     const gridIcon = root.text.match(/--qp-grid-icon:\s*calc\(var\(--qp-cell\)\s*\*\s*(\d+(?:\.\d+)?)\)/)?.[1];
     assert.equal(Number(gridIcon), GRID_ICON);
+    const dockIcon = root.text.match(/--qp-dock-icon:\s*calc\((\d+(?:\.\d+)?)px\s*\*\s*var\(--qp-scale\)\)/)?.[1];
+    assert.equal(Number(dockIcon), DOCK_ICON * 64);
+    assert.ok(!panel.includes("var(--qp-card-art)"), "quick-panel.css must not reference removed --qp-card-art");
     // A card's name is one size at every tier, so a larger cell holds more of it. Were it to
     // grow with the cell, all three would hold the same few characters.
     assert.match(rule(panel, ":root {").text, /--qp-card-name:\s*var\(--text-xs\)/);
@@ -153,6 +156,14 @@ test("Dock overflow follows the icon pitch when changing density", () => {
     const draw = () => view.render(layout, false, new Set(), new Set(), null);
     try {
         view.applyDensity("small");
+        // 5 slots at Dock pitch (36 + 16 = 52px) need 5*52 + 2 = 262px. At 250px
+        // only 4 slots fit (3 cards + overflow toggle); the grid pitch (32 + 16 = 48px)
+        // would wrongly fit all 5 cards without overflow.
+        row.clientWidth = 250;
+        draw();
+        assert.deepEqual(view.dock.children.map(slot => slot.dataset.index), ["0", "1", "2"]);
+        assert.deepEqual(view.overflow.children.map(slot => slot.dataset.index), ["3", "4"]);
+        row.clientWidth = 270;
         draw();
         assert.equal(view.dock.children.length, 5);
         assert.equal(view.overflow.children.length, 0);

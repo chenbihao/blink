@@ -124,6 +124,14 @@ export class Element {
             this.children.push(node);
         }
     }
+    prepend(...nodes) {
+        for (let i = nodes.length - 1; i >= 0; i--) {
+            const node = nodes[i];
+            node.remove();
+            node.parentElement = this;
+            this.children.unshift(node);
+        }
+    }
     appendChild(node) { this.append(node); return node; }
     replaceChildren(...nodes) {
         for (const child of this.children) child.parentElement = null;
@@ -175,6 +183,7 @@ export class Element {
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
 
     getBoundingClientRect() { return this.box; }
+    getClientRects() { return [this.box]; }
 
     setPointerCapture(id) { (this.captured ??= new Set()).add(id); }
     hasPointerCapture(id) { return !!this.captured?.has(id); }
@@ -212,6 +221,7 @@ function page() {
     const root = new Element("html");
     ROOTS.add(root);
     const body = new Element("body");
+    body.classList.add("qp-window");
     root.append(body);
     const byId = new Map();
     const element = (id, tag = "div", parent = body) => {

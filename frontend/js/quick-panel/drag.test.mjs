@@ -101,7 +101,7 @@ test("resting on a card promises a folder with that card only while the pointer 
     hold(1, 300);
     assert.deepEqual([promised()?.style["--x"], promised()?.style["--w"]], [1, 2]);
     pointer("pointerup", dragged, middle(1), middle(0));
-    assert.deepEqual(edits, [{kind: "create_folder", title: tr("newFolder"), mode: "large",
+    assert.deepEqual(edits, [{kind: "create_folder", title: "", mode: "large",
         rect: {x: 1, y: 0, w: 2, h: 2}, members: [2, 3]}]);
     cancelDrag();
 });

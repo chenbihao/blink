@@ -717,7 +717,7 @@ mod tests {
         store.edit(0, Edit::CreateGroup {
             workspace: 1,
             title: "Work".into(),
-            rect: Rect { x: 4, y: 0, w: 2, h: 2 },
+            rect: Some(Rect { x: 4, y: 0, w: 2, h: 2 }),
         }, None).unwrap();
         let placed = store.edit(1, Edit::Add {
             selection: 0,
@@ -828,7 +828,7 @@ mod tests {
         store.edit(0, Edit::CreateGroup {
             workspace: 1,
             title: "Work".into(),
-            rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+            rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
         }, None).unwrap();
         let placed = store.edit(1, Edit::Add {
             selection: 0,
@@ -871,7 +871,7 @@ mod tests {
         store.edit(0, Edit::CreateGroup {
             workspace: 1,
             title: "Work".into(),
-            rect: Rect { x: 2, y: 1, w: 4, h: 3 },
+            rect: Some(Rect { x: 2, y: 1, w: 4, h: 3 }),
         }, None).unwrap();
         for (x, y) in [(0, 0), (1, 0), (0, 1)] {
             let revision = store.snapshot().layout.as_ref().unwrap().revision;
@@ -928,7 +928,7 @@ mod tests {
         store.edit(0, Edit::CreateGroup {
             workspace: 1,
             title: "Work".into(),
-            rect: Rect { x: 4, y: 0, w: 2, h: 2 },
+            rect: Some(Rect { x: 4, y: 0, w: 2, h: 2 }),
         }, None).unwrap();
         let placed = add(&store, 1, "one", Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
         store.record_launch(2);

@@ -1,8 +1,21 @@
 //! Folders: groups whose members form one ordered list instead of a 2D area.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use super::{Card, Layout, LayoutError, Place, Rect, Span, MAX_COLUMNS, MAX_ROWS};
+
+/// Local-only memory of an expanded group's shape and its members' relative
+/// cells `(x, y)` right before it was folded. Never synced; the origin is
+/// always the folder's current top-left cell when expanded again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExpandedMemory {
+    pub w: u32,
+    pub h: u32,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub cells: HashMap<u32, (u32, u32)>,
+}
 
 /// How a group presents its members.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +44,132 @@ impl DisplayMode {
             Self::Expanded => None,
         }
     }
+}
+
+/// Lay out `members` (in hand order) using `memory` when available, keeping
+/// every remembered member on its original relative cell and preserving holes.
+///
+/// With `memory`:
+/// 1. Restores members still present in `memory.cells` to their exact relative
+///    `(x, y)` inside `(mem.w, mem.h)` (skipping any that no longer fit).
+/// 2. Places remaining members (added while folded, or conflicting) into the
+///    first free cell in row-major order.
+/// 3. When a member still needs more room, grows downward at the current width
+///    first, widening only if the member cannot fit within `max_w`/`max_h` —
+///    never compacting already-placed members or erasing holes.
+///
+/// Without `memory`: chooses a near-square width at least as wide as the
+/// widest member and streams in hand order.
+pub fn plan_expand(
+    members: &[(u32, Span)],
+    memory: Option<&ExpandedMemory>,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<(u32, u32, u32)>)> {
+    if members.is_empty() || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let widest = members.iter().map(|(_, span)| span.w).max()?.max(1);
+    let tallest = members.iter().map(|(_, span)| span.h).max()?.max(1);
+    if widest > max_w || tallest > max_h {
+        return None;
+    }
+
+    if let Some(mem) = memory.filter(|m| m.w > 0 && m.h > 0) {
+        let mut w = mem.w.max(widest).min(max_w);
+        let mut h = mem.h.max(tallest).min(max_h);
+        let mut taken: HashSet<(u32, u32)> = HashSet::new();
+        let mut placed: HashMap<u32, (u32, u32)> = HashMap::with_capacity(members.len());
+        let mut deferred: Vec<(u32, Span)> = Vec::new();
+
+        let fits_at = |taken: &HashSet<(u32, u32)>, x: u32, y: u32, span: Span| {
+            (y..y + span.h).all(|dy| (x..x + span.w).all(|dx| !taken.contains(&(dx, dy))))
+        };
+        let occupy = |taken: &mut HashSet<(u32, u32)>, x: u32, y: u32, span: Span| {
+            for dy in y..y + span.h {
+                for dx in x..x + span.w {
+                    taken.insert((dx, dy));
+                }
+            }
+        };
+
+        for &(id, span) in members {
+            if let Some(&(mx, my)) = mem.cells.get(&id)
+                && mx + span.w <= w
+                && my + span.h <= h
+                && fits_at(&taken, mx, my, span)
+            {
+                occupy(&mut taken, mx, my, span);
+                placed.insert(id, (mx, my));
+            } else {
+                deferred.push((id, span));
+            }
+        }
+
+        for (id, span) in deferred {
+            let existing = (0..=h.saturating_sub(span.h))
+                .flat_map(|y| (0..=w.saturating_sub(span.w)).map(move |x| (x, y)))
+                .find(|&(x, y)| fits_at(&taken, x, y, span));
+            if let Some((x, y)) = existing {
+                occupy(&mut taken, x, y, span);
+                placed.insert(id, (x, y));
+                continue;
+            }
+            if span.w <= w {
+                let grown = (0..=max_h.saturating_sub(span.h))
+                    .flat_map(|y| (0..=w - span.w).map(move |x| (x, y)))
+                    .find(|&(x, y)| fits_at(&taken, x, y, span));
+                if let Some((x, y)) = grown {
+                    h = h.max(y + span.h);
+                    occupy(&mut taken, x, y, span);
+                    placed.insert(id, (x, y));
+                    continue;
+                }
+            }
+            let target_w = w.max(span.w).min(max_w);
+            let widened = (0..=max_h.saturating_sub(span.h))
+                .flat_map(|y| (0..=target_w - span.w).map(move |x| (x, y)))
+                .find(|&(x, y)| fits_at(&taken, x, y, span));
+            let (x, y) = widened?;
+            w = w.max(target_w);
+            h = h.max(y + span.h);
+            occupy(&mut taken, x, y, span);
+            placed.insert(id, (x, y));
+        }
+
+        let ordered = members
+            .iter()
+            .map(|(id, _)| {
+                let (x, y) = placed[id];
+                (*id, x, y)
+            })
+            .collect();
+        return Some((w, h, ordered));
+    }
+
+    let near_square = (members.len() as f64).sqrt().ceil() as u32;
+    let near_square = near_square.max(widest).min(6.min(max_w));
+    let mut widths = Vec::new();
+    for candidate in [near_square, widest, 1, 2, 3, 4, 6, 8, max_w] {
+        let cw = candidate.min(max_w);
+        if cw >= widest && !widths.contains(&cw) {
+            widths.push(cw);
+        }
+    }
+    for cw in widths {
+        if let Some(placed) = stream(members, (cw, max_h)) {
+            let rows = placed
+                .iter()
+                .zip(members.iter())
+                .map(|((_, _, y), (_, span))| y.saturating_add(span.h))
+                .max()
+                .unwrap_or(1);
+            if rows <= max_h {
+                return Some((cw, rows, placed));
+            }
+        }
+    }
+    None
 }
 
 /// Lay members out in order, row by row: each takes the first free position its
@@ -134,35 +273,185 @@ impl Layout {
         }
     }
 
-    /// Move a group's members into the cells of an expanded body, keeping
-    /// their order. The whole rect is cells, so even a 1ￗ1 body holds one
-    /// member.
-    pub(super) fn expand(&mut self, group: u32, order: &[u32], rect: super::Rect) -> Result<(), super::LayoutError> {
-        use super::LayoutError;
-        if !rect.fits(MAX_COLUMNS, MAX_ROWS) {
-            return Err(LayoutError::NoSpace);
+    /// Capture an expanded group's outer size and every member's relative cell
+    /// before folding it to a 1×1 folder at its current top-left.
+    pub(super) fn fold_expanded(&mut self, id: u32, order: &[u32]) -> Result<(), LayoutError> {
+        let Some(group) = self.group(id) else {
+            return Err(LayoutError::Invalid);
+        };
+        if group.display_mode != DisplayMode::Expanded || order.is_empty() {
+            return Err(LayoutError::Invalid);
         }
-        let members = order
+        let (x, y, w, h) = (group.rect.x, group.rect.y, group.rect.w, group.rect.h);
+        let cells: HashMap<u32, (u32, u32)> = self
+            .cards
             .iter()
-            .map(|id| {
+            .filter_map(|card| match card.place {
+                Place::Grid { group: Some(owner), x, y, .. } if owner == id => Some((card.id, (x, y))),
+                _ => None,
+            })
+            .collect();
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or(LayoutError::Invalid)?;
+        group.last_expanded = Some(ExpandedMemory { w, h, cells });
+        group.rect = Rect { x, y, w: 1, h: 1 };
+        group.display_mode = DisplayMode::Compact;
+        self.write_order(id, order);
+        Ok(())
+    }
+
+    /// Expand a folded folder into an area, preserving remembered cells and
+    /// holes whenever local memory exists. When `target` is `None`, the area is
+    /// placed at the folder's current top-left and must stand free of other
+    /// items in the same workspace.
+    pub(super) fn expand_remembered(
+        &mut self,
+        id: u32,
+        target: Option<Rect>,
+    ) -> Result<(), LayoutError> {
+        let Some(group) = self.group(id) else {
+            return Err(LayoutError::Invalid);
+        };
+        if !group.display_mode.folded() {
+            return Err(LayoutError::Invalid);
+        }
+        let workspace = group.workspace;
+        let origin = group.rect;
+        let memory = group.last_expanded.clone();
+        let members: Vec<(u32, Span)> = self
+            .order(id)
+            .into_iter()
+            .map(|card_id| {
                 self.cards
                     .iter()
-                    .find(|card| card.id == *id)
-                    .map(|card| (*id, card.span))
+                    .find(|card| card.id == card_id)
+                    .map(|card| (card.id, card.span))
                     .ok_or(LayoutError::Invalid)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let workspace = self.group(group).ok_or(LayoutError::Invalid)?.workspace;
-        let placed = stream(&members, (rect.w, rect.h)).ok_or(LayoutError::NoSpace)?;
-        for (id, x, y) in placed {
-            self.card_mut(id)?.place = Place::Grid {
+        if members.is_empty() {
+            return Err(LayoutError::Invalid);
+        }
+        let rect = match target {
+            Some(rect) => {
+                if !rect.fits(MAX_COLUMNS, MAX_ROWS) {
+                    return Err(LayoutError::NoSpace);
+                }
+                rect
+            }
+            None => {
+                let Some((w, h, _)) = plan_expand(&members, memory.as_ref(), MAX_COLUMNS, MAX_ROWS) else {
+                    return Err(LayoutError::NoSpace);
+                };
+                let candidate = Rect { x: origin.x, y: origin.y, w, h };
+                if !self.valid_group_rect(id, candidate) {
+                    return Err(LayoutError::NoSpace);
+                }
+                candidate
+            }
+        };
+        let placed = if let Some(mem) = memory.as_ref() {
+            plan_expand(&members, Some(mem), rect.w, rect.h)
+                .ok_or(LayoutError::NoSpace)?
+                .2
+        } else {
+            stream(&members, (rect.w, rect.h)).ok_or(LayoutError::NoSpace)?
+        };
+        for (card_id, x, y) in placed {
+            self.card_mut(card_id)?.place = Place::Grid {
                 workspace,
-                group: Some(group),
+                group: Some(id),
                 x,
                 y,
             };
         }
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or(LayoutError::Invalid)?;
+        group.rect = rect;
+        group.display_mode = DisplayMode::Expanded;
+        group.last_expanded = None;
         Ok(())
+    }
+
+    /// The first rect of `w`×`h` that holds no group or loose card in
+    /// `workspace`, reading row by row and growing rows downward as needed.
+    /// Requires `w <= ws.columns` so callers moving items into an existing
+    /// workspace respect its width.
+    pub(super) fn first_free_rect(&self, workspace: u32, w: u32, h: u32) -> Option<Rect> {
+        let ws = self.workspace(workspace)?;
+        if w == 0 || h == 0 || w > ws.columns || h > MAX_ROWS {
+            return None;
+        }
+        let mut occupied: HashSet<(u32, u32)> = HashSet::new();
+        for group in self.groups.iter().filter(|group| group.workspace == workspace) {
+            for dy in group.rect.y..group.rect.y + group.rect.h {
+                for dx in group.rect.x..group.rect.x + group.rect.w {
+                    occupied.insert((dx, dy));
+                }
+            }
+        }
+        for card in &self.cards {
+            if let Place::Grid {
+                workspace: card_ws,
+                group: None,
+                x,
+                y,
+            } = card.place
+                && card_ws == workspace
+            {
+                let rect = card.span.rect(x, y);
+                for dy in rect.y..rect.y + rect.h {
+                    for dx in rect.x..rect.x + rect.w {
+                        occupied.insert((dx, dy));
+                    }
+                }
+            }
+        }
+        let max_x = ws.columns - w;
+        let max_y = MAX_ROWS - h;
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                if (y..y + h).all(|dy| (x..x + w).all(|dx| !occupied.contains(&(dx, dy)))) {
+                    return Some(Rect { x, y, w, h });
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a rect stands free of everything but its own group in the same
+    /// workspace: the members it will hold are laid out into it afterwards, so
+    /// their list positions say nothing yet.
+    pub(super) fn valid_group_rect(&self, id: u32, rect: Rect) -> bool {
+        let Some(group) = self.group(id) else {
+            return false;
+        };
+        let ws_id = group.workspace;
+        if self.workspace(ws_id).is_none() || !rect.fits(MAX_COLUMNS, MAX_ROWS) {
+            return false;
+        }
+        if self
+            .groups
+            .iter()
+            .any(|other| other.id != id && other.workspace == ws_id && other.rect.overlaps(rect))
+        {
+            return false;
+        }
+        self.cards.iter().all(|card| match card.place {
+            Place::Grid {
+                workspace,
+                group: None,
+                x,
+                y,
+            } if workspace == ws_id => !card.span.rect(x, y).overlaps(rect),
+            _ => true,
+        })
     }
 
     /// Remove a group and place every member on the grid in one edit.
@@ -391,4 +680,35 @@ mod tests {
         assert_eq!(stream(&[(1, span(2, 2))], (2, 1)), None);
         assert_eq!(stream(&singles, (0, 3)), None);
     }
+
+    #[test]
+    fn plan_expand_keeps_holes_and_grows_only_when_needed() {
+        let mem = ExpandedMemory {
+            w: 3,
+            h: 3,
+            cells: HashMap::from([(1, (0, 0)), (2, (2, 1))]),
+        };
+        let members = vec![
+            (1, span(1, 1)),
+            (2, span(1, 1)),
+            (3, span(2, 1)),
+            (4, span(1, 1)),
+        ];
+        let (w, h, placed) = plan_expand(&members, Some(&mem), MAX_COLUMNS, MAX_ROWS).unwrap();
+        // Original holes stay open; 3 takes (1, 0) (a 2-wide hole on row 0), 4 takes (0, 1).
+        assert_eq!((w, h), (3, 3));
+        assert_eq!(placed, vec![(1, 0, 0), (2, 2, 1), (3, 1, 0), (4, 0, 1)]);
+
+        // Adding a 2×2 card that cannot fit in 3×3 grows downward keeping existing cells.
+        let mut more = members;
+        more.push((5, span(2, 2)));
+        let (w2, h2, placed2) = plan_expand(&more, Some(&mem), MAX_COLUMNS, MAX_ROWS).unwrap();
+        assert_eq!((w2, h2), (3, 4));
+        assert_eq!(placed2[0], (1, 0, 0));
+        assert_eq!(placed2[1], (2, 2, 1));
+        assert_eq!(placed2[4], (5, 0, 2));
+    }
 }
+
+
+

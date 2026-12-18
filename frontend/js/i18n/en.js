@@ -318,6 +318,8 @@ export const en = {
     "sync.panel.geometry_unavailable": "This side has no room for all merged items.",
     "sync.panel.geometry_no_space": "The merged items do not fit. Adjust the Workbench layout and preview again.",
     "sync.panel.deleted": "Deleted",
+    "sync.panel.unnamed_group": "Unnamed group",
+    "sync.panel.empty_title": "(empty)",
     "sync.panel.panel_sync_disabled": "Enable Workbench layout sync first.",
     "sync.panel.panel_sync_stale": "The local layout, connection, or remote revision changed. Preview again.",
     "sync.panel.panel_sync_remote_invalid": "The remote layout could not be verified. Check the Workbench snapshot on WebDAV.",

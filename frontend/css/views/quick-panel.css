@@ -334,8 +334,8 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     inset: var(--space-xs) var(--space-xs) auto;
     height: calc(var(--qp-cell) * 0.25);
     width: calc(100% - 2 * var(--space-xs));
-    padding-inline: var(--space-md);
-    gap: var(--space-sm);
+    padding-inline: var(--space-sm);
+    gap: var(--space-xs);
     justify-content: flex-start;
     overflow: hidden;
     font-weight: 600;
@@ -344,6 +344,14 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     cursor: grab;
 }
 
+.qp-group-grip {
+    flex: none;
+    color: var(--text-sub);
+    opacity: 0.6;
+    font-size: var(--qp-card-small);
+    pointer-events: none;
+}
+.qp-workspace[data-locked] .qp-group-grip { display: none; }
 .qp-group-heading span { overflow: hidden; text-overflow: ellipsis; }
 .qp-group-heading::after {
     content: '';
@@ -353,6 +361,33 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 .qp-window .qp-group-heading:hover { background: transparent; }
 .qp-workspace[data-locked] .qp-group-heading { cursor: default; }
+/* A group that has not been named yet says so, faintly, while it is rested
+   on or reached by the keyboard — and says nothing at all when it is not. */
+.qp-group-heading[data-unnamed]::before,
+.qp-folder-name[data-unnamed]::before,
+.qp-folder-label[data-unnamed]::before {
+    content: attr(data-hint);
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    color: var(--text-sub);
+    font-weight: 400;
+    font-size: var(--qp-card-small);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--transition-fast);
+}
+.qp-group-heading[data-unnamed]::before { padding-inline: var(--space-sm); }
+.qp-folder-name[data-unnamed]::before,
+.qp-folder-label[data-unnamed]::before { justify-content: center; }
+.qp-group-heading[data-unnamed]:hover::before,
+.qp-group-heading[data-unnamed]:focus-visible::before,
+.qp-folder-name[data-unnamed]:hover::before,
+.qp-folder-name[data-unnamed]:focus-visible::before,
+.qp-folder-tile:hover .qp-folder-label[data-unnamed]::before,
+.qp-folder-tile:focus-visible .qp-folder-label[data-unnamed]::before { opacity: 0.6; }
+.qp-workspace[data-locked] :is(.qp-group-heading, .qp-folder-name, .qp-folder-label)[data-unnamed]::before { display: none; }
 .qp-group-body {
     position: absolute;
     inset: 0;
@@ -471,8 +506,8 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     grid-template-rows: repeat(2, minmax(0, 1fr));
     place-items: center;
     gap: var(--space-2xs);
-    width: var(--qp-card-art);
-    height: var(--qp-card-art);
+    width: var(--qp-grid-icon);
+    height: var(--qp-grid-icon);
     flex: none;
     padding: var(--space-2xs);
     border-radius: var(--qp-control-radius);
@@ -530,11 +565,22 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 .qp-folder-count { font-size: var(--qp-card-small); line-height: 1; }
 
-/* The name above the box is the folder's handle: it drags, opens and takes the menu. */
-.qp-window .qp-folder-name {
+/* The name above the box is the folder's handle: it drags, edits on double-click and takes the menu. */
+.qp-folder-head {
+    position: absolute;
     inset: var(--space-xs) var(--space-xs) auto;
-    width: calc(100% - 2 * var(--space-xs));
     height: var(--qp-folder-caption);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2xs);
+}
+.qp-folder-head .qp-folder-name {
+    position: relative;
+    inset: auto;
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 100%;
     padding: 0 var(--space-2xs);
     justify-content: center;
     font-weight: 500;
@@ -542,6 +588,34 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 .qp-folder-name::after { display: none; }
 .qp-workspace[data-locked] .qp-folder-name { cursor: pointer; }
+.qp-folder-open-btn {
+    flex: none;
+    width: calc(var(--qp-folder-caption) - 2px);
+    height: calc(var(--qp-folder-caption) - 2px);
+    padding: 0;
+    color: var(--text-sub);
+    border-radius: var(--radius-sm);
+}
+.qp-folder-open-btn .icon { font-size: var(--qp-card-small); }
+.qp-folder-open-btn:hover { color: var(--text); }
+.qp-folder-all { font-size: var(--qp-card-small); line-height: 1; color: var(--text-sub); }
+.qp-folder-label { position: relative; }
+
+.qp-group-offer {
+    display: grid;
+    gap: var(--space-xs);
+}
+.qp-group-offer button {
+    justify-content: flex-start;
+    padding: var(--space-xs) var(--space-sm);
+    border: 1px solid var(--qp-line);
+    border-radius: var(--qp-control-radius);
+    background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+.qp-group-offer button:hover {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+}
 
 /* A release on a folder adds to its list; on one of its tiles, it moves there. */
 .qp-folder.qp-target::after {
@@ -611,7 +685,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     overflow: visible;
 }
 #dock .qp-card :is(.qp-card-name, .qp-card-state) { display: none; }
-#dock .qp-card[data-missing] .qp-card-art { width: var(--qp-card-art); height: var(--qp-card-art); }
+#dock .qp-card[data-missing] .qp-card-art { width: var(--qp-dock-icon); height: var(--qp-dock-icon); }
 #dock .qp-card[data-missing]::before {
     content: '';
     position: absolute;
@@ -938,6 +1012,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-card.qp-editing { background: var(--accent-bg); }
 .qp-card.qp-editing .qp-card-name { visibility: hidden; }
 .qp-group-heading.qp-editing { color: transparent; }
+:is(.qp-group-heading, .qp-folder-name, .qp-folder-label).qp-editing::before { display: none; }
 
 .qp-card.qp-new { animation: qp-arrive 1.2s ease-out; }
 @keyframes qp-arrive {

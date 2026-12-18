@@ -318,6 +318,8 @@ export const zh = {
     "sync.panel.geometry_unavailable": "这一侧无法容纳合并后的项目",
     "sync.panel.geometry_no_space": "两份布局合并后空间不足。请调整工作台布局，再重新预览。",
     "sync.panel.deleted": "已删除",
+    "sync.panel.unnamed_group": "未命名分组",
+    "sync.panel.empty_title": "（空）",
     "sync.panel.panel_sync_disabled": "请先开启工作台布局同步。",
     "sync.panel.panel_sync_stale": "本机布局、连接或远端版本有变化，请重新预览。",
     "sync.panel.panel_sync_remote_invalid": "远端布局无法读取或校验失败。请检查 WebDAV 上的工作台快照。",

@@ -4,6 +4,7 @@
 
 import * as view from "./view.js";
 import {groupOf, isFolder, shownMembers} from "./layout.js";
+import {groupName} from "./labels.js";
 import {closePopover, isPopoverOpen, openPopover} from "./popover.js";
 
 export function createFolders({state, usage, failed, opening}) {
@@ -42,7 +43,7 @@ export function createFolders({state, usage, failed, opening}) {
             anchor: view.grid.querySelector(`[data-folder="${id}"]`),
             // Escape returns to the folder's tile or name, whichever the keyboard reaches.
             focus: view.groupNode(id),
-            title: group.title, kind: "folder", cancel: false, autofocus: !resume,
+            title: groupName(layout, group), kind: "folder", cancel: false, autofocus: !resume,
             onClose: () => {
                 // Dismissed by a press on the folder's own tile, the click that
                 // ends that press would open the flyout right back.

@@ -448,6 +448,7 @@ impl PortableLayout {
         }
         let mut dock = Vec::new();
         for group in &layout.groups {
+            // The memory of an expanded shape is local-only and never travels.
             let shared_group = SharedGroup {
                 title: portable_title(&group.title),
                 rect: group.rect,
@@ -750,22 +751,12 @@ impl PortableLayout {
             return Err(LayoutError::Invalid);
         }
 
-        next.groups = all_groups
-            .into_iter()
-            .map(|(ws_id, stable, group)| {
-                let id = ids[stable];
-                Group {
-                    id,
-                    workspace: ws_id,
-                    title: title(
-                        &group.title,
-                        current_groups.get(&id).map(|g| g.title.as_str()),
-                    ),
-                    rect: group.rect,
-                    display_mode: group.display_mode,
-                }
-            })
-            .collect();
+        let mut local_group_members: HashMap<u32, HashSet<u32>> = HashMap::new();
+        for card in &current.cards {
+            if let Place::Grid { group: Some(owner), .. } = card.place {
+                local_group_members.entry(owner).or_default().insert(card.id);
+            }
+        }
 
         let incoming_card_stables: HashSet<&str> = all_cards
             .iter()
@@ -831,6 +822,59 @@ impl PortableLayout {
                 place,
             });
         }
+        let mut merged_group_members: HashMap<u32, HashSet<u32>> = HashMap::new();
+        for card in &next.cards {
+            if let Place::Grid { group: Some(owner), .. } = card.place {
+                merged_group_members.entry(owner).or_default().insert(card.id);
+            }
+        }
+        next.groups = all_groups
+            .into_iter()
+            .map(|(ws_id, stable, group)| {
+                let id = ids[stable];
+                // Local expanded memory is reused only when the merged group is
+                // still a folder on this device and at least one remembered
+                // member still belongs to it; stale member entries are dropped.
+                let last_expanded = if group.display_mode.folded() {
+                    current_groups
+                        .get(&id)
+                        .filter(|local| local.display_mode.folded())
+                        .and_then(|local| local.last_expanded.as_ref())
+                        .and_then(|memory| {
+                            let members = merged_group_members.get(&id)?;
+                            let cells: HashMap<u32, (u32, u32)> = memory
+                                .cells
+                                .iter()
+                                .filter(|(card_id, _)| {
+                                    members.contains(card_id)
+                                        && local_group_members
+                                            .get(&id)
+                                            .is_some_and(|lm| lm.contains(card_id))
+                                })
+                                .map(|(&card_id, &cell)| (card_id, cell))
+                                .collect();
+                            (!cells.is_empty()).then_some(super::ExpandedMemory {
+                                w: memory.w,
+                                h: memory.h,
+                                cells,
+                            })
+                        })
+                } else {
+                    None
+                };
+                Group {
+                    id,
+                    workspace: ws_id,
+                    title: title(
+                        &group.title,
+                        current_groups.get(&id).map(|g| g.title.as_str()),
+                    ),
+                    rect: group.rect,
+                    display_mode: group.display_mode,
+                    last_expanded,
+                }
+            })
+            .collect();
         for card in &current.cards {
             let stable = current.sync.stable_id(device, card.id);
             if !incoming_card_stables.contains(stable.as_str())

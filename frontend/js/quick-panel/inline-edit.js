@@ -4,6 +4,7 @@
 // menu when a right-click elsewhere takes the window's focus.
 
 import {byId, focusObject} from "./view.js";
+import {holdLabels, releaseLabels} from "./name-label.js";
 import {tr} from "./strings.js";
 
 const input = byId("inline-input");
@@ -24,9 +25,10 @@ function finish(save = true) {
     const value = input.value.trim();
     input.hidePopover();
     editing.anchor.classList.remove("qp-editing");
+    releaseLabels();
     input.value = "";
     const settle = () => focusObject(objectId(editing.anchor));
-    if (!save || !value || value === editing.value) {
+    if (!save || (!value && !editing.allowEmpty) || value === editing.value) {
         settle();
         return Promise.resolve();
     }
@@ -40,9 +42,10 @@ export const cancelEdit = () => void finish(false);
 /**
  * `anchor` owns the edit (focus returns to it); `label` is the element the
  * input covers. Dock cards have no visible text, so their input opens above
- * the icon instead.
+ * the icon instead. `allowEmpty` is for a group's name: a group may stand
+ * unnamed, while a card or a workspace may not.
  */
-export function editInline({anchor, label = anchor, align = "center", value, save}) {
+export function editInline({anchor, label = anchor, align = "center", value, save, allowEmpty = false}) {
     void finish();
     const frame = anchor.closest(".qp-window").getBoundingClientRect();
     const rect = label.getBoundingClientRect();
@@ -57,9 +60,10 @@ export function editInline({anchor, label = anchor, align = "center", value, sav
         : rect.top + (rect.height - input.offsetHeight) / 2;
     Object.assign(input.style, {left: `${left}px`, top: `${top}px`, width: `${width}px`});
     anchor.classList.add("qp-editing");
-    active = {anchor, value, save};
+    holdLabels();
+    active = {anchor, value, save, allowEmpty};
     input.focus();
-    input.select();
+    if (value) input.select();
 }
 
 input.addEventListener("keydown", event => {

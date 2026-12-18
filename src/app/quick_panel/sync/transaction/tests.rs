@@ -422,12 +422,12 @@ async fn an_earlier_format_is_read_and_the_next_upload_writes_the_current_one() 
             Edit::CreateGroup {
                 workspace: 1,
                 title: "Tools".into(),
-                rect: Rect {
+                rect: Some(Rect {
                     x: 0,
                     y: 0,
                     w: 3,
                     h: 3,
-                },
+                }),
             },
             None,
         )

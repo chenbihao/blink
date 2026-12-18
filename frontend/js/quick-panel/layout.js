@@ -64,6 +64,44 @@ export const gridPlace = (group, x, y, workspace) => (
     workspace == null ? {kind: "grid", group, x, y} : {kind: "grid", workspace, group, x, y}
 );
 export const dockPlace = index => ({kind: "dock", index});
+
+/** The first whole `span` inside `viewport`, reading row by row; `null` when none fits. */
+export function firstSpan(layout, span, viewport) {
+    const xStart = Math.max(0, viewport?.x ?? 0);
+    const yStart = Math.max(0, viewport?.y ?? 0);
+    const xEnd = Math.min(layout.columns, xStart + (viewport?.w ?? layout.columns));
+    const yEnd = Math.min(layout.rows, yStart + (viewport?.h ?? layout.rows));
+    for (let y = yStart; y + span.h <= yEnd; y++) {
+        for (let x = xStart; x + span.w <= xEnd; x++) {
+            const rect = {x, y, ...span};
+            if (validGroup(layout, rect)) return rect;
+        }
+    }
+    return null;
+}
+
+/** Nearest whole 2×2 inside `viewport` to `target` by Manhattan distance (row-first on ties). */
+export function nearestCreateRect(layout, target, viewport) {
+    const xStart = Math.max(0, viewport?.x ?? 0);
+    const yStart = Math.max(0, viewport?.y ?? 0);
+    const xEnd = Math.min(layout.columns, xStart + (viewport?.w ?? layout.columns));
+    const yEnd = Math.min(layout.rows, yStart + (viewport?.h ?? layout.rows));
+    let best = null;
+    let bestDist = Infinity;
+    for (let y = yStart; y + 2 <= yEnd; y++) {
+        for (let x = xStart; x + 2 <= xEnd; x++) {
+            const rect = {x, y, w: 2, h: 2};
+            if (!validGroup(layout, rect)) continue;
+            const dist = Math.abs(x - target.x) + Math.abs(y - target.y);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = rect;
+            }
+        }
+    }
+    return best;
+}
+
 /** A card's place as Rust reads it: a grid place always carries its workspace. */
 export const wirePlace = place => place.kind === "grid" && place.workspace == null
     ? {...place, workspace: 1} : place;
@@ -94,10 +132,13 @@ export function positionRect(layout, place, span) {
     return {x, y, ...span};
 }
 
-/** A group's members in the order it shows them: a folder by position, an area row by row. */
+/** A group's members in the order it shows them: a folder by list position,
+ *  an area row by row. `group` is the group object or its id. */
 export function members(layout, group) {
-    const folder = isFolder(group);
-    return layout.cards.filter(card => card.place.kind === "grid" && card.place.group === group.id)
+    const id = typeof group === "number" ? group : group?.id;
+    const target = typeof group === "number" ? groupOf(layout, id) : group;
+    const folder = isFolder(target);
+    return layout.cards.filter(card => card.place.kind === "grid" && card.place.group === id)
         .sort((a, b) => folder ? a.place.x - b.place.x : a.place.y - b.place.y || a.place.x - b.place.x);
 }
 
@@ -219,12 +260,135 @@ export function stream(spans, width, height = MAX_ROWS) {
     });
 }
 
-/** Whether a group's members fit an area's cells, and where each goes. */
+/**
+ * Plan an expanded layout for a folder using the exact same rules as Rust's
+ * `folder::plan_expand`. When `memory` (`folder.last_expanded`) is present,
+ * remembered members keep their exact relative `(x, y)` and every hole stays
+ * open; remaining members fill open cells in hand order, growing downward
+ * first and widening only when required. Without memory, picks a near-square
+ * width >= widest member and streams in hand order.
+ */
+export function planExpand(layout, group, {maxW = MAX_COLUMNS, maxH = MAX_ROWS} = {}) {
+    const target = typeof group === "number" ? groupOf(layout, group) : group;
+    const list = members(layout, target ?? group);
+    if (!list.length || maxW <= 0 || maxH <= 0) return null;
+    const widest = Math.max(1, ...list.map(card => card.span.w));
+    const tallest = Math.max(1, ...list.map(card => card.span.h));
+    if (widest > maxW || tallest > maxH) return null;
+
+    const mem = target?.last_expanded;
+    if (mem && mem.w > 0 && mem.h > 0) {
+        let w = Math.min(maxW, Math.max(mem.w, widest));
+        let h = Math.min(maxH, Math.max(mem.h, tallest));
+        const taken = new Set();
+        const placements = {};
+        const deferred = [];
+        const fitsAt = (x, y, span) => {
+            for (let dy = y; dy < y + span.h; dy++) {
+                for (let dx = x; dx < x + span.w; dx++) if (taken.has(`${dx},${dy}`)) return false;
+            }
+            return true;
+        };
+        const occupy = (x, y, span) => {
+            for (let dy = y; dy < y + span.h; dy++) {
+                for (let dx = x; dx < x + span.w; dx++) taken.add(`${dx},${dy}`);
+            }
+        };
+        const cellOf = id => {
+            const raw = mem.cells?.[id] ?? mem.cells?.[String(id)];
+            return Array.isArray(raw) && raw.length === 2 ? raw : null;
+        };
+
+        for (const card of list) {
+            const cell = cellOf(card.id);
+            if (cell) {
+                const [mx, my] = cell;
+                if (mx + card.span.w <= w && my + card.span.h <= h && fitsAt(mx, my, card.span)) {
+                    occupy(mx, my, card.span);
+                    placements[card.id] = {x: mx, y: my};
+                    continue;
+                }
+            }
+            deferred.push(card);
+        }
+
+        for (const card of deferred) {
+            const span = card.span;
+            let found = null;
+            for (let y = 0; !found && y + span.h <= h; y++) {
+                for (let x = 0; x + span.w <= w; x++) {
+                    if (fitsAt(x, y, span)) { found = {x, y}; break; }
+                }
+            }
+            if (!found && span.w <= w) {
+                for (let y = 0; !found && y + span.h <= maxH; y++) {
+                    for (let x = 0; x + span.w <= w; x++) {
+                        if (fitsAt(x, y, span)) { found = {x, y}; break; }
+                    }
+                }
+            }
+            if (!found) {
+                const targetW = Math.min(maxW, Math.max(w, span.w));
+                for (let y = 0; !found && y + span.h <= maxH; y++) {
+                    for (let x = 0; x + span.w <= targetW; x++) {
+                        if (fitsAt(x, y, span)) { found = {x, y}; targetW !== w && (w = targetW); break; }
+                    }
+                }
+            }
+            if (!found) return null;
+            w = Math.max(w, found.x + span.w);
+            h = Math.max(h, found.y + span.h);
+            occupy(found.x, found.y, span);
+            placements[card.id] = found;
+        }
+        return {w, h, placements};
+    }
+
+    const nearSquare = Math.min(6, maxW, Math.max(widest, Math.ceil(Math.sqrt(list.length))));
+    const widths = [];
+    for (const candidate of [nearSquare, widest, 1, 2, 3, 4, 6, 8, maxW]) {
+        const cw = Math.min(candidate, maxW);
+        if (cw >= widest && !widths.includes(cw)) widths.push(cw);
+    }
+    const spans = list.map(card => card.span);
+    for (const cw of widths) {
+        const placed = stream(spans, cw, maxH);
+        if (placed.every(Boolean)) {
+            const rows = Math.max(1, ...placed.map((p, i) => p.y + spans[i].h));
+            if (rows <= maxH) {
+                return {w: cw, h: rows, placements: Object.fromEntries(list.map((card, i) => [card.id, placed[i]]))};
+            }
+        }
+    }
+    return null;
+}
+
+/** Whether a group's members fit an area's cells, and where each goes.
+ *  Preserves remembered cells and holes when `group` carries `last_expanded`. */
 export function expandPlan(layout, group, rect) {
-    const list = members(layout, group);
-    const places = rect.h >= 1 ? stream(list.map(card => card.span), rect.w, rect.h) : [];
+    const target = typeof group === "number" ? groupOf(layout, group) : group;
+    const list = members(layout, target ?? group);
+    if (rect.w < 1 || rect.h < 1) {
+        return {valid: false, placements: Object.fromEntries(list.map(card => [card.id, null]))};
+    }
+    if (target?.last_expanded) {
+        const planned = planExpand(layout, target, {maxW: rect.w, maxH: rect.h});
+        if (planned && planned.w <= rect.w && planned.h <= rect.h) {
+            return {valid: true, placements: planned.placements};
+        }
+        return {valid: false, placements: Object.fromEntries(list.map(card => [card.id, null]))};
+    }
+    const places = stream(list.map(card => card.span), rect.w, rect.h);
     const placements = Object.fromEntries(list.map((card, index) => [card.id, places[index]]));
     return {valid: places.every(Boolean), placements};
+}
+
+/** The first `span` of free cells on the whole canvas, reading row by row. */
+export function firstFreeRect(layout, span) {
+    return scanGrid({w: layout.columns, h: layout.rows}, null, (x, y) => {
+        const rect = {x, y, ...span};
+        return validGroup(layout, rect) ? rect : null;
+    });
 }
 
 /**
@@ -299,18 +463,6 @@ export function firstFree(layout, group, span, viewport, card, anywhere = false)
         return previewCard(layout, place, span, card).valid ? place : null;
     };
     return scanGrid(limit, viewport, search) ?? (anywhere && viewport ? scanGrid(limit, null, search) : null);
-}
-
-export function groupCandidate(layout, viewport) {
-    for (const span of [{w: 3, h: 3}, {w: 2, h: 2}, {w: 1, h: 2}]) {
-        const candidate = scanGrid({w: layout.columns, h: layout.rows}, viewport, (x, y) => {
-            const rect = {x, y, ...span};
-            return validGroup(layout, rect) && x + span.w <= viewport.x + viewport.w
-                && y + span.h <= viewport.y + viewport.h ? rect : null;
-        });
-        if (candidate) return candidate;
-    }
-    return {x: viewport.x, y: viewport.y, w: 3, h: 3};
 }
 
 /**

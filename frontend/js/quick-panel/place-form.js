@@ -4,10 +4,10 @@
 
 import * as view from "./view.js";
 import {action, control, name as nameField, number, option} from "./controls.js";
-import {placeLabel} from "./labels.js";
+import {groupName, placeLabel} from "./labels.js";
 import {
     FOLDER_SIZES, MAX_COLUMNS, MAX_ROWS, bounds, dockCards, dockPlace, expandPlan, firstFree, folderPlace, gridPlace,
-    groupCandidate, groupOf, inFolder, isFolder, previewCard, positionRect, validGroup,
+    groupOf, inFolder, isFolder, previewCard, positionRect, validGroup,
 } from "./layout.js";
 import {keepClear, openPopover} from "./popover.js";
 import {tr} from "./strings.js";
@@ -40,7 +40,7 @@ export function placeForm({state, busy}, {
             const layout = state().layout;
             const destination = document.createElement("select");
             destination.append(option("grid", tr("grid")),
-                ...layout.groups.map(entry => option(entry.id, entry.title)), option("dock", tr("dock")));
+                ...layout.groups.map(entry => option(entry.id, groupName(layout, entry))), option("dock", tr("dock")));
             control(tr("place"), destination, body);
             const x = number(tr("column"), 1, 1, layout.columns, body);
             const y = number(tr("row"), 1, 1, layout.rows, body);
@@ -118,12 +118,11 @@ export function placeForm({state, busy}, {
 }
 
 /**
- * A form for a group's rect: creating one, or moving, resizing or reshaping
- * `group`. `display` is the shape the group is to have, which for a folder
- * fixes its size; an area it is becoming has to hold all of its members.
+ * A form for moving, resizing or reshaping `group` — the rect cells say where
+ * it stands and how large it is. Making a group is one tap on the board and
+ * needs no form (0.31.20).
  */
 export function groupForm({state}, {group, mode, display = group?.display_mode ?? "expanded", title, apply, at}) {
-    const creating = mode === "create";
     const size = FOLDER_SIZES[display];
     const reshaping = !!group && display !== group.display_mode;
     openPopover({
@@ -131,14 +130,13 @@ export function groupForm({state}, {group, mode, display = group?.display_mode ?
         // so the persistent toolbar button is the stable anchor.
         anchor: at ?? ((group && document.querySelector(`[data-object="${group.id}"]`)) || view.optionsButton),
         avoid: view.previewNodes(),
-        title: title ?? tr(creating ? "newGroup" : mode === "move" ? (size ? "moveFolder" : "moveGroup") : "resize"),
+        title: title ?? tr(mode === "move" ? (size ? "moveFolder" : "moveGroup") : "resize"),
         onClose: clearPlacementPreview,
         build({body, message, confirm}) {
             const layout = state().layout;
-            const rect = group?.rect ?? groupCandidate(layout, view.viewport());
-            const field = creating ? nameField(tr("newGroup"), body) : null;
-            const moving = creating || mode === "move" || reshaping;
-            const sizing = (creating || mode === "resize" || reshaping) && !size;
+            const rect = group?.rect ?? {x: 0, y: 0, w: 2, h: 2};
+            const moving = mode === "move" || reshaping;
+            const sizing = (mode === "resize" || reshaping) && !size;
             const x = moving ? number(tr("column"), rect.x + 1, 1, layout.columns, body) : null;
             const y = moving ? number(tr("row"), rect.y + 1, 1, layout.rows, body) : null;
             const w = sizing ? number(tr("width"), rect.w, 1, layout.columns, body) : null;
@@ -147,7 +145,7 @@ export function groupForm({state}, {group, mode, display = group?.display_mode ?
                 x: x ? x.valueAsNumber - 1 : rect.x, y: y ? y.valueAsNumber - 1 : rect.y,
                 w: w ? w.valueAsNumber : rect.w, h: h ? h.valueAsNumber : rect.h,
             });
-            const save = confirm(() => apply(candidate(), field?.value.trim()));
+            const save = confirm(() => apply(candidate()));
             function update() {
                 const target = candidate();
                 const current = state().layout;

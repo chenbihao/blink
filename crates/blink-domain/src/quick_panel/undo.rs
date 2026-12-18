@@ -24,6 +24,8 @@ pub enum UndoKind {
     Rename,
     Group,
     Folder,
+    Fold,
+    Expand,
     Mode,
     Workspace,
     /// A batch of bindings confirmed together. A single binding has its own
@@ -47,6 +49,8 @@ impl UndoKind {
             Edit::Rename { .. } | Edit::RenameWorkspace { .. } => Some(Self::Rename),
             Edit::CreateGroup { .. } | Edit::SetGroupRect { .. } => Some(Self::Group),
             Edit::CreateFolder { .. } => Some(Self::Folder),
+            Edit::FoldGroup { .. } => Some(Self::Fold),
+            Edit::ExpandGroup { .. } => Some(Self::Expand),
             Edit::SetGroupMode { .. } => Some(Self::Mode),
             Edit::Dissolve { .. } => Some(Self::Dissolve),
             Edit::CreateWorkspace { .. }

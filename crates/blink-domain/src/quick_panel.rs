@@ -9,7 +9,7 @@ pub mod sync;
 mod target;
 mod undo;
 pub use drop_plan::{DropItem, DropPlacement, DropRow, DropStatus};
-pub use folder::DisplayMode;
+pub use folder::{DisplayMode, ExpandedMemory, plan_expand};
 pub use matching::{Confidence, confidence, same_kind};
 pub use target::{PinCandidate, PinResult, ShortcutTarget, Target, display_title, shell_app_path};
 pub use undo::{Undo, UndoInfo, UndoKind};
@@ -124,6 +124,11 @@ pub struct Group {
     /// Groups saved before folders existed are expanded areas.
     #[serde(default)]
     pub display_mode: DisplayMode,
+    /// Local-only record of how this group stood while expanded: its outer size
+    /// and each member's relative cell `(x, y)` at that time. Never uploaded;
+    /// reused after a sync only for members that still belong to the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_expanded: Option<ExpandedMemory>,
 }
 
 fn default_next_workspace_id() -> u32 {
@@ -229,15 +234,36 @@ pub enum Edit {
     Remove {
         id: u32,
     },
+    /// Make a 2×2 area in the current workspace. Where to put it is worked out
+    /// from the board as it stands: the cell a right-click asked for, else the
+    /// first whole 2×2 the viewport offers, else the first one the workspace
+    /// has. A title is optional — an unnamed group is a place to drop things
+    /// into, and naming it can wait.
     CreateGroup {
         #[serde(default)]
         workspace: u32,
+        #[serde(default)]
         title: String,
-        rect: Rect,
+        #[serde(default)]
+        rect: Option<Rect>,
     },
     SetGroupRect {
         id: u32,
         rect: Rect,
+    },
+    /// Fold an area into a small folder where it stands, keeping the shape it
+    /// had while it was open in `last_expanded` so it can come back to it.
+    FoldGroup {
+        id: u32,
+    },
+    /// Open a folder back into the area it remembers, or into one its members
+    /// fit when it remembers none. Where that is, `rect` says; left out, the
+    /// remembered shape is used, and when even that will not hold them a
+    /// shape is found from their spans.
+    ExpandGroup {
+        id: u32,
+        #[serde(default)]
+        rect: Option<Rect>,
     },
     /// Gather existing cards into a new folder, in the given order.
     CreateFolder {
@@ -411,6 +437,20 @@ impl Layout {
                 || !rect.fits(ws_w, ws_h)
             {
                 return Err(LayoutError::Invalid);
+            }
+            if let Some(memory) = &group.last_expanded {
+                let valid_memory = group.display_mode.folded()
+                    && memory.w > 0
+                    && memory.h > 0
+                    && memory.w <= MAX_COLUMNS
+                    && memory.h <= MAX_ROWS
+                    && memory
+                        .cells
+                        .iter()
+                        .all(|(card_id, &(cx, cy))| valid_id(*card_id) && cx < memory.w && cy < memory.h);
+                if !valid_memory {
+                    return Err(LayoutError::Invalid);
+                }
             }
             groups.insert(group.id, (group.workspace, rect, group.display_mode));
             occupy(&mut cells, group.workspace, None, rect)?;
@@ -627,6 +667,9 @@ impl Layout {
                 rect,
             } => {
                 let workspace = next.resolve_workspace(workspace)?;
+                let rect = rect.unwrap_or_else(|| {
+                    next.first_free_rect(workspace, 2, 2).unwrap_or(Rect { x: 0, y: 0, w: 2, h: 2 })
+                });
                 let id = next.allocate()?;
                 next.groups.push(Group {
                     id,
@@ -634,7 +677,27 @@ impl Layout {
                     title: title.trim().to_owned(),
                     rect,
                     display_mode: DisplayMode::Expanded,
+                    last_expanded: None,
                 });
+                Some(id)
+            }
+            Edit::FoldGroup { id } => {
+                if next.group(id).map_or(true, |group| {
+                    group.display_mode != DisplayMode::Expanded || next.order(id).is_empty()
+                }) {
+                    return Err(LayoutError::Invalid);
+                }
+                let order = next.order(id);
+                next.fold_expanded(id, &order)?;
+                Some(id)
+            }
+            Edit::ExpandGroup { id, rect } => {
+                if next.group(id).map_or(true, |group| {
+                    !group.display_mode.folded() || next.order(id).is_empty()
+                }) {
+                    return Err(LayoutError::Invalid);
+                }
+                next.expand_remembered(id, rect)?;
                 Some(id)
             }
             Edit::SetGroupRect { id, rect } => {
@@ -667,6 +730,7 @@ impl Layout {
                     title: title.trim().to_owned(),
                     rect,
                     display_mode: mode,
+                    last_expanded: None,
                 });
                 for (x, member) in members.into_iter().enumerate() {
                     next.move_card(
@@ -690,12 +754,14 @@ impl Layout {
                     .display_mode;
                 if current != mode {
                     let order = next.order(id);
+                    let was_expanded = !current.folded();
                     if mode.folded() {
                         if order.is_empty() {
                             return Err(LayoutError::Invalid);
                         }
-                        // From here on the members are a list, so say so
-                        // before giving them their positions.
+                        if was_expanded {
+                            next.fold_expanded(id, &order)?;
+                        }
                         next.groups
                             .iter_mut()
                             .find(|g| g.id == id)
@@ -703,7 +769,7 @@ impl Layout {
                             .display_mode = mode;
                         next.write_order(id, &order);
                     } else {
-                        next.expand(id, &order, rect)?;
+                        next.expand_remembered(id, Some(rect))?;
                     }
                 }
                 let group = next
@@ -713,6 +779,9 @@ impl Layout {
                     .ok_or(LayoutError::Invalid)?;
                 group.rect = rect;
                 group.display_mode = mode;
+                if !mode.folded() {
+                    group.last_expanded = None;
+                }
                 Some(id)
             }
             Edit::Dissolve { id } => {
@@ -998,47 +1067,7 @@ impl Layout {
     }
 
     fn find_free_rect(&self, workspace: u32, w: u32, h: u32) -> Result<Rect, LayoutError> {
-        let ws = self.workspace(workspace).ok_or(LayoutError::Invalid)?;
-        if w == 0 || h == 0 || w > ws.columns || h > MAX_ROWS {
-            return Err(LayoutError::NoSpace);
-        }
-        let mut occupied = std::collections::HashSet::new();
-        for group in self.groups.iter().filter(|g| g.workspace == workspace) {
-            for dy in group.rect.y..group.rect.y + group.rect.h {
-                for dx in group.rect.x..group.rect.x + group.rect.w {
-                    occupied.insert((dx, dy));
-                }
-            }
-        }
-        for card in &self.cards {
-            if let Place::Grid {
-                workspace: card_ws,
-                group: None,
-                x,
-                y,
-            } = card.place
-                && card_ws == workspace
-            {
-                let rect = card.span.rect(x, y);
-                for dy in rect.y..rect.y + rect.h {
-                    for dx in rect.x..rect.x + rect.w {
-                        occupied.insert((dx, dy));
-                    }
-                }
-            }
-        }
-        let max_x = ws.columns - w;
-        let max_y = MAX_ROWS - h;
-        for y in 0..=max_y {
-            for x in 0..=max_x {
-                let clear = (y..y + h)
-                    .all(|dy| (x..x + w).all(|dx| !occupied.contains(&(dx, dy))));
-                if clear {
-                    return Ok(Rect { x, y, w, h });
-                }
-            }
-        }
-        Err(LayoutError::NoSpace)
+        self.first_free_rect(workspace, w, h).ok_or(LayoutError::NoSpace)
     }
 
     fn move_workspace_contents(&mut self, from: u32, dest: u32) -> Result<(), LayoutError> {

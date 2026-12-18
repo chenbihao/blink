@@ -243,7 +243,7 @@ function renderConflict(conflict, index, preview) {
         : {text: conflictText(field, value, layout)};
     return conflictCard({
         radio: `panel-sync-choice-${index}`,
-        name: title,
+        name: title || label("unnamed_group"),
         kind: label(field === "title" ? "title_conflict" : field),
         labels: [label("keep_local"), label("keep_remote")],
         local: side(conflict.local, preview.local),
@@ -255,7 +255,8 @@ function conflictText(field, value, layout) {
     if (field === "geometry") return label("geometry_side");
     if (value === null) return label("deleted");
     switch (field) {
-        case "group": return `${value.title} · ${shapeText(value)}`;
+        case "title": return value === "" ? label("empty_title") : value;
+        case "group": return `${value.title || label("unnamed_group")} · ${shapeText(value)}`;
         case "card": return `${value.title} · ${cardText(value, layout)}`;
         case "group_rect": return shapeText(value);
         case "place": return placeText(value, layout);

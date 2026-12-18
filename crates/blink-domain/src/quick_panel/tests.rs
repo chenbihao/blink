@@ -151,7 +151,7 @@ fn placing_in_newly_visible_cells_extends_only_the_occupied_canvas() {
             Edit::CreateGroup {
                 workspace: 1,
                 title: "工作".into(),
-                rect: group,
+                rect: Some(group),
             },
             None,
         )
@@ -310,12 +310,12 @@ fn dissolve_commits_all_members_and_group_removal_together() {
             Edit::CreateGroup {
                 workspace: 1,
                 title: "工作".into(),
-                rect: Rect {
+                rect: Some(Rect {
                     x: 1,
                     y: 1,
                     w: 2,
                     h: 2,
-                },
+                }),
             },
             None,
         )
@@ -455,24 +455,38 @@ fn a_folder_lists_its_members_and_closes_the_gap_when_one_leaves() {
 #[test]
 fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
     let area = Rect { x: 0, y: 0, w: 3, h: 4 };
-    let mut layout = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Work".into(), rect: area }, None).unwrap().0;
+    let mut layout = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Work".into(), rect: Some(area) }, None).unwrap().0;
     for (x, y) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
         layout = add(&layout, grid(x, y, Some(1)));
     }
     let compact = Rect { x: 0, y: 0, w: 1, h: 1 };
     let folded = layout.edit(layout.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Compact, rect: compact }, None).unwrap().0;
-    assert_eq!(folded.groups[0], Group { id: 1, workspace: 1, title: "Work".into(), rect: compact, display_mode: DisplayMode::Compact });
+    let expected_cells = HashMap::from([(2, (0, 0)), (3, (2, 0)), (4, (1, 1)), (5, (0, 2)), (6, (2, 2))]);
+    assert_eq!(
+        folded.groups[0],
+        Group {
+            id: 1,
+            workspace: 1,
+            title: "Work".into(),
+            rect: compact,
+            display_mode: DisplayMode::Compact,
+            last_expanded: Some(super::ExpandedMemory { w: area.w, h: area.h, cells: expected_cells }),
+        }
+    );
     assert_eq!(inside(&folded, 1), [(2, 0), (3, 1), (4, 2), (5, 3), (6, 4)]);
-    // Switching between folder sizes only moves and resizes the folder.
+    // Switching between folder sizes only moves and resizes the folder, keeping memory intact.
     let large = folded.edit(folded.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Large, rect: LARGE }, None).unwrap().0;
     assert_eq!((inside(&large, 1), large.groups[0].rect), (inside(&folded, 1), LARGE));
+    assert_eq!(large.groups[0].last_expanded, folded.groups[0].last_expanded);
 
+    // Expanding into a narrower rect keeps remembered cells that still fit and fills holes with the rest.
     let tall = Rect { x: 0, y: 0, w: 2, h: 4 };
     let expanded = large.edit(large.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Expanded, rect: tall }, None).unwrap().0;
-    let cells = [(2, 0, 0), (3, 1, 0), (4, 0, 1), (5, 1, 1), (6, 0, 2)];
+    let cells = [(2, 0, 0), (3, 1, 0), (4, 1, 1), (5, 0, 2), (6, 0, 1)];
     for (id, x, y) in cells {
         assert_eq!(expanded.cards[id as usize - 2].place, grid(x, y, Some(1)));
     }
+    assert_eq!(expanded.groups[0].last_expanded, None);
     // Too little room leaves the folder as it was.
     assert_eq!(
         large.edit(large.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Expanded, rect: LARGE }, None).unwrap_err(),
@@ -481,7 +495,7 @@ fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
     // A wide member keeps its size and takes the first gap that fits it. The
     // whole rect is cells now, so a 2x4 area holds the 2x2 member and two more.
     let wide = Rect { x: 5, y: 0, w: 2, h: 4 };
-    let mut layout = expanded.edit(expanded.revision, Edit::CreateGroup { workspace: 1, title: "Wide".into(), rect: wide }, None).unwrap().0;
+    let mut layout = expanded.edit(expanded.revision, Edit::CreateGroup { workspace: 1, title: "Wide".into(), rect: Some(wide) }, None).unwrap().0;
     for (x, y, span) in [(0, 0, Span::SINGLE), (1, 0, Span { w: 2, h: 2 }), (0, 1, Span::SINGLE)] {
         let next = add(&layout, grid(x, y, Some(7)));
         let id = next.next_id - 1;
@@ -500,7 +514,7 @@ fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
     let back = list.edit(list.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Expanded, rect: wide }, None).unwrap().0;
     assert_eq!(back.cards[5..8], layout.cards[5..8]);
     // Nothing in it, nothing to fold.
-    let empty = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Empty".into(), rect: area }, None).unwrap().0;
+    let empty = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Empty".into(), rect: Some(area) }, None).unwrap().0;
     assert_eq!(
         empty.edit(1, Edit::SetGroupMode { id: 1, mode: DisplayMode::Large, rect: LARGE }, None).unwrap_err(),
         LayoutError::Invalid
@@ -708,7 +722,7 @@ fn dissolving_into_a_full_workspace_grows_rows_safely() {
     // Create a group at (0, 1) and put a member in it.
     let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
         workspace: 1, title: "Work".into(),
-        rect: Rect { x: 0, y: 1, w: 2, h: 2 },
+        rect: Some(Rect { x: 0, y: 1, w: 2, h: 2 }),
     }, None).unwrap();
     let group = group.unwrap();
     let layout = add(&layout, grid(0, 0, Some(group)));
@@ -734,7 +748,7 @@ fn dissolving_a_group_in_workspace_two_keeps_members_in_workspace_two() {
     // Create a group in workspace 2.
     let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
         workspace: ws2, title: "Work".into(),
-        rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+        rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
     }, None).unwrap();
     let group = group.unwrap();
     // Add a member to the group.
@@ -758,10 +772,9 @@ fn an_area_can_be_one_cell_and_every_member_of_a_group_fills_its_whole_rect() {
     let mut layout = Layout::default().edit(0, Edit::CreateGroup {
         workspace: 1,
         title: "Work".into(),
-        rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+        rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
     }, None).unwrap().0;
     for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let revision = layout.revision;
         layout = add(&layout, grid(x, y, Some(1)));
         assert_eq!(layout.cards.len(), (x + y * 2) as usize + 1);
     }
@@ -773,7 +786,7 @@ fn an_area_can_be_one_cell_and_every_member_of_a_group_fills_its_whole_rect() {
         let layout = Layout::default().edit(0, Edit::CreateGroup {
             workspace: 1,
             title: "One".into(),
-            rect,
+            rect: Some(rect),
         }, None).unwrap().0;
         layout.validate().unwrap();
         let placed = add(&layout, grid(0, 0, Some(1)));
@@ -791,7 +804,7 @@ fn dissolving_keeps_every_members_pixels_exactly() {
     let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
         workspace: 1,
         title: "Work".into(),
-        rect: Rect { x: 2, y: 1, w: 2, h: 3 },
+        rect: Some(Rect { x: 2, y: 1, w: 2, h: 3 }),
     }, None).unwrap();
     let group = group.unwrap();
     let layout = add(&layout, grid(1, 2, Some(group)));
@@ -801,6 +814,7 @@ fn dissolving_keeps_every_members_pixels_exactly() {
     }).unwrap_or_else(|| {
         panic!("expected the member at workspace (3,3), got {:?}", dissolved.cards);
     });
+    assert_eq!(member.id, layout.next_id - 1);
     assert_eq!(dissolved.groups.len(), 0);
     // One Ctrl+Z puts everything back where it was.
     let back = dissolved.restored(&layout).unwrap().0;
@@ -814,25 +828,56 @@ fn a_group_name_may_be_empty_but_a_card_or_workspace_may_not() {
     let layout = Layout::default().edit(0, Edit::CreateGroup {
         workspace: 1,
         title: "   ".into(),
-        rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+        rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
     }, None).unwrap().0;
     assert_eq!(layout.groups[0].title, "");
     layout.validate().unwrap();
 
-    // Clearing a name is a rename like any other, and so is giving one.
-    let named = layout.edit(1, Edit::Rename { id: 1, title: " Work ".into() }, None).unwrap().0;
-    assert_eq!(named.groups[0].title, "Work");
-    let blank = named.edit(2, Edit::Rename { id: 1, title: "\n\t ".into() }, None).unwrap().0;
-    assert_eq!(blank.groups[0].title, "");
-    blank.validate().unwrap();
-
-    // A card or a workspace without a name is still refused.
+    // Add a real card so we test empty-card-title validation (not missing-card).
+    let with_card = add(&layout, grid(0, 0, Some(1)));
+    let card_id = with_card.cards[0].id;
     assert_eq!(
-        blank.edit(3, Edit::Rename { id: 2, title: "  ".into() }, None).unwrap_err(),
+        with_card.edit(with_card.revision, Edit::Rename { id: card_id, title: "  ".into() }, None).unwrap_err(),
         LayoutError::Invalid
     );
     assert_eq!(
-        blank.edit(3, Edit::CreateWorkspace { title: " ".into() }, None).unwrap_err(),
+        with_card.edit(with_card.revision, Edit::Rename { id: card_id, title: "".into() }, None).unwrap_err(),
+        LayoutError::Invalid
+    );
+
+    // Clearing a group name is a rename like any other, and so is giving one.
+    let named = with_card.edit(with_card.revision, Edit::Rename { id: 1, title: " Work ".into() }, None).unwrap().0;
+    assert_eq!(named.groups[0].title, "Work");
+    let blank = named.edit(named.revision, Edit::Rename { id: 1, title: "\n\t ".into() }, None).unwrap().0;
+    assert_eq!(blank.groups[0].title, "");
+    blank.validate().unwrap();
+
+    // Compact and large folders also allow empty names and clearing.
+    let loose = add(&Layout::default(), grid(0, 0, None));
+    let (compact, folder_id) = loose.edit(loose.revision, Edit::CreateFolder {
+        workspace: 1,
+        title: "   ".into(),
+        mode: DisplayMode::Compact,
+        rect: Rect { x: 4, y: 0, w: 1, h: 1 },
+        members: vec![1],
+    }, None).unwrap();
+    let folder_id = folder_id.unwrap();
+    assert_eq!(compact.groups[0].title, "");
+    compact.validate().unwrap();
+    let large = compact.edit(compact.revision, Edit::SetGroupMode {
+        id: folder_id,
+        mode: DisplayMode::Large,
+        rect: Rect { x: 4, y: 0, w: 2, h: 2 },
+    }, None).unwrap().0;
+    assert_eq!(large.groups[0].title, "");
+    large.validate().unwrap();
+    let cleared = large.edit(large.revision, Edit::Rename { id: folder_id, title: "  ".into() }, None).unwrap().0;
+    assert_eq!(cleared.groups[0].title, "");
+    cleared.validate().unwrap();
+
+    // A workspace without a name is still refused.
+    assert_eq!(
+        blank.edit(blank.revision, Edit::CreateWorkspace { title: " ".into() }, None).unwrap_err(),
         LayoutError::Invalid
     );
 
@@ -844,3 +889,199 @@ fn a_group_name_may_be_empty_but_a_card_or_workspace_may_not() {
         );
     }
 }
+
+#[test]
+fn creating_a_group_needs_no_title_and_finds_a_2x2_of_its_own() {
+    // The real payload of a one-tap new group: no title, no rect. Where it
+    // stands is worked out from the board, and the title is whatever the user
+    // gives it later — possibly nothing.
+    let edit: Edit = serde_json::from_value(serde_json::json!({"kind": "create_group"})).unwrap();
+    match edit {
+        Edit::CreateGroup { workspace, title, rect } => {
+            assert_eq!(workspace, 0);
+            assert_eq!(title, "");
+            assert_eq!(rect, None);
+        }
+        _ => panic!("expected a create_group edit"),
+    }
+
+    let mut layout = Layout::default();
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (0, 1)] {
+        layout = add(&layout, grid(x, y, None));
+    }
+    let (layout, _group) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: 0, title: "".into(), rect: None,
+    }, None).unwrap();
+    // The first whole 2×2 the board offers, reading row by row.
+    assert_eq!(layout.groups[0].rect, Rect { x: 3, y: 0, w: 2, h: 2 });
+    layout.validate().unwrap();
+
+    // A right-click asks for a particular cell as its top-left.
+    let (layout, _at) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: 0, title: "".into(), rect: Some(Rect { x: 6, y: 4, w: 2, h: 2 }),
+    }, None).unwrap();
+    assert_eq!(layout.groups[1].rect, Rect { x: 6, y: 4, w: 2, h: 2 });
+    // An occupied cell is not a place to stand on: the board says so, and
+    // the caller — the panel — finds another spot rather than shrinking.
+    assert_eq!(
+        layout.edit(layout.revision, Edit::CreateGroup {
+            workspace: 0, title: "".into(), rect: Some(Rect { x: 3, y: 0, w: 2, h: 2 }),
+        }, None).unwrap_err(),
+        LayoutError::NoSpace
+    );
+}
+
+#[test]
+fn folding_an_area_remembers_it_and_expanding_restores_the_cells() {
+    // A 3×3 area with holes and wide cards: (0,0) 2×1, (2,0) 1×1, (1,1) 2×2.
+    let layout = Layout::default();
+    let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: 1, title: "Work".into(), rect: Some(Rect { x: 2, y: 1, w: 3, h: 3 }),
+    }, None).unwrap();
+    let group = group.unwrap();
+    let layout = add(&layout, grid(0, 0, Some(group)));
+    let wide_id = layout.next_id - 1;
+    let layout = layout.edit(layout.revision, Edit::Resize { id: wide_id, span: Span { w: 2, h: 1 } }, None).unwrap().0;
+    let layout = add(&layout, grid(2, 0, Some(group)));
+    let corner_id = layout.next_id - 1;
+    let layout = add(&layout, grid(1, 1, Some(group)));
+    let big_id = layout.next_id - 1;
+    let layout = layout.edit(layout.revision, Edit::Resize { id: big_id, span: Span { w: 2, h: 2 } }, None).unwrap().0;
+    assert_eq!(layout.members(group).len(), 3);
+
+    // Folded where it stands: one cell, with full relative cell memory.
+    let folded = layout.edit(layout.revision, Edit::FoldGroup { id: group }, None).unwrap().0;
+    assert_eq!(folded.groups[0].rect, Rect { x: 2, y: 1, w: 1, h: 1 });
+    assert_eq!(folded.groups[0].display_mode, DisplayMode::Compact);
+    assert_eq!(
+        folded.groups[0].last_expanded,
+        Some(super::ExpandedMemory {
+            w: 3,
+            h: 3,
+            cells: HashMap::from([(wide_id, (0, 0)), (corner_id, (2, 0)), (big_id, (1, 1))]),
+        })
+    );
+    folded.validate().unwrap();
+
+    // Expanded again in place: every member keeps its exact relative cell and every hole stays open.
+    let expanded = folded.edit(folded.revision, Edit::ExpandGroup { id: group, rect: None }, None).unwrap().0;
+    assert_eq!(expanded.groups[0].rect, Rect { x: 2, y: 1, w: 3, h: 3 });
+    assert_eq!(expanded.groups[0].display_mode, DisplayMode::Expanded);
+    assert_eq!(expanded.groups[0].last_expanded, None);
+    assert_eq!(expanded.cards.iter().find(|c| c.id == wide_id).unwrap().place, grid(0, 0, Some(group)));
+    assert_eq!(expanded.cards.iter().find(|c| c.id == corner_id).unwrap().place, grid(2, 0, Some(group)));
+    assert_eq!(expanded.cards.iter().find(|c| c.id == big_id).unwrap().place, grid(1, 1, Some(group)));
+    expanded.validate().unwrap();
+
+    // Moving the folder elsewhere expands from its new top-left, not the old origin.
+    let moved = folded.edit(folded.revision, Edit::SetGroupRect {
+        id: group,
+        rect: Rect { x: 6, y: 3, w: 1, h: 1 },
+    }, None).unwrap().0;
+    let expanded_moved = moved.edit(moved.revision, Edit::ExpandGroup { id: group, rect: None }, None).unwrap().0;
+    assert_eq!(expanded_moved.groups[0].rect, Rect { x: 6, y: 3, w: 3, h: 3 });
+    assert_eq!(expanded_moved.cards.iter().find(|c| c.id == big_id).unwrap().place, grid(1, 1, Some(group)));
+
+    // A member removed while folded does not come back; the remaining members keep their holes.
+    let thinned = folded.edit(folded.revision, Edit::Remove { id: corner_id }, None).unwrap().0;
+    let restored = thinned.edit(thinned.revision, Edit::ExpandGroup { id: group, rect: None }, None).unwrap().0;
+    assert_eq!(restored.members(group).len(), 2);
+    assert_eq!(restored.cards.iter().find(|c| c.id == wide_id).unwrap().place, grid(0, 0, Some(group)));
+    assert_eq!(restored.cards.iter().find(|c| c.id == big_id).unwrap().place, grid(1, 1, Some(group)));
+
+    // A member added while folded fills the first open hole (row 1, col 0) without compacting existing members.
+    let joined = add(&folded, grid(2, 0, Some(group)));
+    let added_id = joined.next_id - 1;
+    let expanded_grown = joined.edit(joined.revision, Edit::ExpandGroup { id: group, rect: None }, None).unwrap().0;
+    assert_eq!(expanded_grown.members(group).len(), 4);
+    assert_eq!(expanded_grown.cards.iter().find(|c| c.id == added_id).unwrap().place, grid(0, 1, Some(group)));
+    assert_eq!(expanded_grown.cards.iter().find(|c| c.id == big_id).unwrap().place, grid(1, 1, Some(group)));
+
+    // Filling past the remembered capacity grows downward while keeping existing cells untouched.
+    let mut full = folded.clone();
+    for _ in 0..5 {
+        full = add(&full, grid(full.members(group).len() as u32, 0, Some(group)));
+    }
+    let expanded_full = full.edit(full.revision, Edit::ExpandGroup { id: group, rect: None }, None).unwrap().0;
+    assert_eq!(expanded_full.groups[0].rect, Rect { x: 2, y: 1, w: 3, h: 4 });
+    assert_eq!(expanded_full.cards.iter().find(|c| c.id == big_id).unwrap().place, grid(1, 1, Some(group)));
+    expanded_full.validate().unwrap();
+
+    // Memory survives serialization round-trip.
+    let mut reloaded: Layout = serde_json::from_str(&serde_json::to_string(&folded).unwrap()).unwrap();
+    reloaded.migrate().unwrap();
+    reloaded.validate().unwrap();
+    assert_eq!(reloaded.groups[0].last_expanded, folded.groups[0].last_expanded);
+}
+
+#[test]
+fn expanding_without_memory_lays_members_out_by_hand_and_respects_workspace_isolation() {
+    // A folder that arrived from a sync has no memory of an expanded shape.
+    let layout = Layout::default();
+    let layout = add(&layout, grid(0, 0, None));
+    let layout = add(&layout, grid(1, 0, None));
+    let layout = add(&layout, grid(2, 0, None));
+    let layout = add(&layout, grid(3, 0, None));
+    let layout = add(&layout, grid(4, 0, None));
+    let (layout, group) = layout.edit(layout.revision, Edit::CreateFolder {
+        workspace: 1, title: "Tools".into(), mode: DisplayMode::Compact,
+        rect: Rect { x: 4, y: 2, w: 1, h: 1 }, members: vec![1, 2, 3, 4, 5],
+    }, None).unwrap();
+    let group = group.unwrap();
+    assert_eq!(layout.groups[0].last_expanded, None);
+    let expanded = layout.edit(layout.revision, Edit::ExpandGroup { id: group, rect: None }, None).unwrap().0;
+    // Five single-cell members choose a near-square 3×2 shape in hand order.
+    assert_eq!(expanded.groups[0].rect, Rect { x: 4, y: 2, w: 3, h: 2 });
+    assert_eq!(expanded.groups[0].display_mode, DisplayMode::Expanded);
+    assert_eq!(expanded.members(group).len(), 5);
+    expanded.validate().unwrap();
+
+    // An item in workspace 2 at the same coordinates must NOT block workspace 1's expansion.
+    let base = add(&Layout::default(), grid(0, 0, None));
+    let (ws1_folder, fid) = base.edit(base.revision, Edit::CreateFolder {
+        workspace: 1, title: "W1".into(), mode: DisplayMode::Compact,
+        rect: Rect { x: 0, y: 0, w: 1, h: 1 }, members: vec![1],
+    }, None).unwrap();
+    let fid = fid.unwrap();
+    let (ws2_created, _) = ws1_folder.edit(ws1_folder.revision, Edit::CreateWorkspace { title: "Two".into() }, None).unwrap();
+    let ws2 = ws2_created.workspaces[1].id;
+    let ws2_card = ws2_created.edit(ws2_created.revision, Edit::Add {
+        selection: 0, title: "Other".into(),
+        place: Place::Grid { workspace: ws2, group: None, x: 1, y: 0 },
+        duplicate: true,
+    }, Some(Target::Web { url: "https://ws2.example".into() })).unwrap().0;
+    let opened = ws2_card.edit(ws2_card.revision, Edit::ExpandGroup { id: fid, rect: None }, None).unwrap().0;
+    assert_eq!(opened.groups[0].rect, Rect { x: 0, y: 0, w: 1, h: 1 });
+    assert_eq!(opened.groups[0].display_mode, DisplayMode::Expanded);
+}
+
+#[test]
+fn folding_an_empty_area_or_a_folder_is_refused() {
+    let layout = Layout::default();
+    let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: 1, title: "Empty".into(), rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
+    }, None).unwrap();
+    let group = group.unwrap();
+    assert_eq!(
+        layout.edit(layout.revision, Edit::FoldGroup { id: group }, None).unwrap_err(),
+        LayoutError::Invalid
+    );
+    // A folder has nothing to fold: it is already folded.
+    let bare = add(&Layout::default(), grid(0, 0, None));
+    let (folder, id) = bare.edit(bare.revision, Edit::CreateFolder {
+        workspace: 1, title: "Tools".into(), mode: DisplayMode::Compact,
+        rect: Rect { x: 4, y: 0, w: 1, h: 1 }, members: vec![1],
+    }, None).unwrap();
+    assert_eq!(
+        folder.edit(folder.revision, Edit::FoldGroup { id: id.unwrap() }, None).unwrap_err(),
+        LayoutError::Invalid
+    );
+}
+
+
+
+
+
+
+
+

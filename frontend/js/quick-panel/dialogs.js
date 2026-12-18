@@ -2,7 +2,7 @@ import * as view from "./view.js";
 import {editInline} from "./inline-edit.js";
 import {action, control, option, text} from "./controls.js";
 import {
-    dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, modeCandidate,
+    dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, members, modeCandidate,
     previewCard, SINGLE,
 } from "./layout.js";
 import {placeLabel} from "./labels.js";
@@ -313,13 +313,17 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
     function rename(item) {
         const node = nodeOf(item.id);
         if (!node) return;
+        const isGroup = state().layout?.groups.some(group => group.id === item.id) ?? false;
         // Dock icons have no visible text, so their input opens above the icon.
+        // A group has its name as the whole heading (or label inside a compact
+        // folder tile), so the input covers that and may be empty.
         const label = node.querySelector(".qp-card-name");
         const covers = label?.getClientRects().length ? label : node.querySelector(".qp-card-art") ?? node;
         const align = covers !== label ? node.classList.contains("qp-group-heading") ? "center" : "above" : "bottom";
         editInline({
             anchor: node, label: covers, align, value: item.title,
             save: title => commit({kind: "rename", id: item.id, title}),
+            allowEmpty: isGroup,
         });
     }
 
@@ -354,27 +358,85 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
     }
 
     function groupRect(group, mode, at) {
-        groupForm(forms, {
-            group, mode, at,
-            apply: (rect, title) => mode === "create"
-                ? commit({kind: "create_group", title, rect})
-                : commit({kind: "set_group_rect", id: group.id, rect}),
+        groupForm(forms, {group, mode, at,
+            apply: rect => commit({kind: "set_group_rect", id: group.id, rect}),
         });
     }
 
-    /** An area becomes a folder: a large one where it has room, else a small one, else wherever the user says. */
-    function fold(group, at) {
+    /** Move a group to another workspace: its members go with it, and it lands
+     *  where that workspace has room for it. When multiple other workspaces
+     *  exist, let the user pick one from an anchor popover. */
+    function moveGroupWorkspace(group, at) {
         const {layout} = state();
-        const fit = ["large", "compact"]
-            .map(mode => [mode, modeCandidate(layout, group, mode, view.viewport())]).find(([, rect]) => rect);
-        return fit ? changeMode(group, fit[0], at, fit[1]) : changeMode(group, "large", at);
+        const others = (layout?.workspaces ?? []).filter(ws => ws.id !== group.workspace);
+        if (others.length < 1) return Promise.resolve(false);
+        if (others.length === 1) {
+            return commit({kind: "move_group_workspace", id: group.id, workspace: others[0].id, rect: null},
+                {focus: null});
+        }
+        const anchor = at ?? nodeOf(group.id) ?? view.optionsButton;
+        openPopover({
+            anchor,
+            title: tr("chooseWorkspace"),
+            cancel: false,
+            build({body}) {
+                const list = document.createElement("div");
+                list.className = "qp-group-offer";
+                for (const ws of others) {
+                    const choice = document.createElement("button");
+                    choice.type = "button";
+                    choice.textContent = ws.title;
+                    choice.addEventListener("click", () => {
+                        closePopover();
+                        void commit({kind: "move_group_workspace", id: group.id, workspace: ws.id, rect: null},
+                            {focus: null});
+                    });
+                    list.append(choice);
+                }
+                body.append(list);
+                list.firstElementChild?.focus();
+            },
+        });
+        return Promise.resolve(false);
     }
 
-    /** Give a group another shape where it stands, or where it fits, or ask where that should be. */
+    /** Give a group another shape where it stands; when it must move, preview
+     *  and confirm before committing; when nothing fits, open the placement form. */
     function changeMode(group, mode, at, rect = null) {
-        const {layout} = state();
+        const snapshot = state();
+        const {layout, epoch: originEpoch, activeWorkspaceId: originWorkspace} = snapshot;
         const target = rect ?? modeCandidate(layout, group, mode, view.viewport());
-        if (target) return commit({kind: "set_group_mode", id: group.id, mode, rect: target});
+        if (target) {
+            const inPlace = target.x === group.rect.x && target.y === group.rect.y;
+            if (inPlace) {
+                return commit({kind: "set_group_mode", id: group.id, mode, rect: target});
+            }
+            const originRevision = layout.revision;
+            view.showRects([target], true);
+            view.revealRect(target);
+            openPopover({
+                anchor: at ?? nodeOf(group.id) ?? view.optionsButton,
+                avoid: view.previewNodes(),
+                title: tr(mode === "expanded" ? "expandFolder" : mode === "large" ? "makeLarge" : "makeCompact"),
+                onClose: () => { view.clearPreview(); },
+                build({message, confirm}) {
+                    message.textContent = tr("noShapeForMembers", {count: members(layout, group).length});
+                    const save = confirm(async () => {
+                        const latest = state();
+                        if (latest.epoch !== originEpoch
+                            || latest.activeWorkspaceId !== originWorkspace
+                            || latest.layout?.revision !== originRevision) {
+                            closePopover();
+                            return;
+                        }
+                        closePopover();
+                        await commit({kind: "set_group_mode", id: group.id, mode, rect: target});
+                    }, tr("moveHere"));
+                    save.focus();
+                },
+            });
+            return Promise.resolve(false);
+        }
         groupForm(forms, {
             group, mode: "mode", display: mode, at,
             title: tr(mode === "expanded" ? "expandFolder" : mode === "large" ? "makeLarge" : "makeCompact"),
@@ -583,6 +645,7 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
         actions.firstElementChild.focus();
     }
 
-    return {pickTarget, offerSelection, settleDrop, choosePlace, rename, resizeCard, groupRect, fold, changeMode,
+    return {pickTarget, offerSelection, settleDrop, choosePlace, rename, resizeCard, groupRect,
+        moveGroupWorkspace, changeMode,
         dissolve, matchAll, showSource};
 }

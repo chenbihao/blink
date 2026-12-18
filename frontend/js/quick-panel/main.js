@@ -18,6 +18,7 @@ import {
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
 import {createFolders} from "./folders.js";
+import {createGroup, expandGroup, foldGroup} from "./groups.js";
 import {cancelEdit, editInline, isEditing} from "./inline-edit.js";
 import {placeLabel, undoLabel} from "./labels.js";
 import {density} from "./density.js";
@@ -57,6 +58,13 @@ const scrollMemory = new Map();
 const failed = new Set();
 const opening = new Set();
 const currentWorkspaceId = () => activeWorkspace(layout, activeWorkspaceId).id;
+/** The group a menu or a keyboard act is on: the focused one, else the one
+ *  the pointer asked about, else none. */
+const currentGroupId = () => {
+    const focused = Number(document.activeElement?.dataset?.object);
+    if (focused && layout.groups.some(group => group.id === focused)) return focused;
+    return null;
+};
 const state = () => ({
     epoch,
     layout: view.visibleLayout(workspaceView(layout, activeWorkspaceId)),
@@ -103,6 +111,15 @@ const forgetAlt = markHeldModifiers(window, document.documentElement, {
     accept: event => !!epoch && sidebarKeysAvailable() && !typing(event) && !event.isComposing && event.keyCode !== 229,
 });
 const folders = createFolders({state, usage: () => usage, failed: () => failed, opening: () => opening});
+const groups = {
+    state: (group = null, at = null) => ({
+        ...state(),
+        group,
+        groupId: group?.id ?? currentGroupId(),
+        at,
+        highlight: ids => view.highlight(ids),
+    }),
+};
 
 function noteViewport() {
     if (viewportFrame != null) return;
@@ -129,7 +146,7 @@ function switchWorkspace(id, {persist = true, focusTab = false} = {}) {
     const prev = currentWorkspaceId();
     if (prev === id) return false;
     scrollMemory.set(prev, {left: view.workspace.scrollLeft, top: view.workspace.scrollTop});
-    if (folders.isOpen()) closePopover();
+    if (isPopoverOpen()) closePopover();
     cancelEdit();
     activeWorkspaceId = id;
     // The dock belongs to every workspace: switching redraws the grid only,
@@ -317,8 +334,12 @@ function notice(edit, result, added) {
     if (edit.kind === "dissolve") return [tr("dissolved"), actions];
     if (edit.kind === "rebind_batch") return [tr("matched", {count: edit.bindings.length}), actions];
     if (edit.kind === "drop") return [tr("dropAdded", {count: added.length}), actions];
-    if (edit.kind === "create_folder") return [tr("folderCreated", {title: edit.title}), actions];
+    if (edit.kind === "create_folder") {
+        return [edit.title ? tr("folderCreated", {title: edit.title}) : tr("folderCreatedUnnamed"), actions];
+    }
     if (edit.kind === "set_group_mode") return [tr("groupModeSet", {mode: tr("mode_" + edit.mode)}), actions];
+    if (edit.kind === "fold_group") return [tr("folded"), actions];
+    if (edit.kind === "expand_group") return [tr("expanded"), actions];
     if (edit.kind === "create_workspace") return [tr("workspaceCreated", {title: edit.title}), actions];
     if (edit.kind === "remove_workspace") return [tr("workspaceDeleted"), actions];
     if (edit.kind === "move_card_to_workspace" || edit.kind === "move_group_workspace") {
@@ -553,21 +574,23 @@ function menuItems(id, event) {
     }
     if (group && editable()) {
         const folder = isFolder(group);
+        const multiWorkspace = (layout.workspaces?.length ?? 0) > 1;
         return [
             item(folder ? "addToFolder" : "addToGroup", () => dialogs.pickTarget({group: id, at})),
             item("rename", () => dialogs.rename(group)),
+            ...(multiWorkspace ? [item("moveWorkspace", () => dialogs.moveGroupWorkspace(group, at))] : []),
             ...(folder ? [
+                item("expandFolder", () => expandGroup(groups.state(group, at))),
                 item(group.display_mode === "large" ? "makeCompact" : "makeLarge",
                     () => dialogs.changeMode(group, group.display_mode === "large" ? "compact" : "large", at)),
-                item("expandFolder", () => dialogs.changeMode(group, "expanded", at)),
+                item("moveFolder", () => dialogs.groupRect(group, "move", at)),
                 item(byHand(group) ? "sortByUse" : "sortManual",
                     () => setSortMode(group, byHand(group) ? "frequent" : "manual")),
-                item("moveFolder", () => dialogs.groupRect(group, "move", at)),
             ] : [
                 item("moveGroup", () => dialogs.groupRect(group, "move", at)),
                 item("resize", () => dialogs.groupRect(group, "resize", at)),
                 // An empty area has nothing to put in a folder.
-                ...(members(layout, group).length ? [item("foldFolder", () => dialogs.fold(group, at))] : []),
+                ...(members(layout, group).length ? [item("foldFolder", () => foldGroup(groups.state(group, at)))] : []),
             ]),
             item("dissolve", () => dialogs.dissolve(group, at)),
         ];
@@ -591,7 +614,11 @@ function menuItems(id, event) {
     return [
         ...(!editable() ? [] : [
             item("add", () => dialogs.pickTarget({preferred, at})),
-            item("newGroup", () => dialogs.groupRect(null, "create", at)),
+            // One tap makes a 2×2 there, or where the board has room (0.31.20).
+            item("newGroup", () => {
+                const clicked = event.target.closest("#grid") && Number.isFinite(col) && Number.isFinite(row);
+                void createGroup({...groups.state(), at: clicked ? {x: Math.max(0, col), y: Math.max(0, row)} : null});
+            }),
             ...(history ? [{label: tr("undoAction", {action: undoLabel(history)}), run: undo}] : []),
         ]),
         item(layout.locked ? "unlock" : "lock", lock),
@@ -820,12 +847,12 @@ view.options.addEventListener("click", event => {
     if (tier) { void setDensity(tier); return; }
     const action = button?.id;
     if (!action) return;
-    // "New group" opens a form anchored on this button: closing the menu first
-    // let some WebView2 builds close the form with it (0.31.17). The form
-    // opens, then the menu closes behind it.
+    // "New group" makes one where the board has room, anchored on this
+    // button: the menu closes behind it, as the other actions do.
     if (action === "group") {
-        dialogs.groupRect(null, "create");
         view.options.hidePopover();
+        view.optionsButton.focus({preventScroll: true});
+        createGroup(groups.state());
         return;
     }
     view.options.hidePopover();
@@ -860,15 +887,35 @@ resolution.addEventListener("change", function rescaled() {
 });
 
 document.addEventListener("click", event => {
-    // A folder's tile, name or "more" cell opens what it holds.
-    const opened = Number(event.target.closest("[data-folder-open]")?.dataset.folderOpen);
-    if (layout?.groups.some(group => group.id === opened && isFolder(group))) {
+    // A folder's preview, expand button or "+N All" cell opens what it holds.
+    // Clicking a folder's name with the pointer only focuses it so a second
+    // click can rename it instead of opening the flyout; keyboard Enter/Space
+    // (event.detail === 0) on the folder name still opens the flyout.
+    const edited = isEditing() && !event.target.closest("#inline-input");
+    const opener = event.target.closest("[data-folder-open]");
+    const opened = Number(opener?.dataset.folderOpen);
+    const onFolderName = !!event.target.closest(".qp-folder-name, .qp-folder-label");
+    if (!edited && (!onFolderName || event.detail === 0)
+        && layout?.groups.some(group => group.id === opened && isFolder(group))) {
         folders.toggle(opened);
         return;
     }
     const id = Number(event.target.closest(".qp-card")?.dataset.object);
     const card = layout?.cards.find(card => card.id === id);
-    if (card) void activate(card);
+    if (card && !edited) void activate(card);
+});
+
+// Double-clicking a group's or folder's name edits it inline; a single click
+// only focuses, and locked boards do not allow renaming.
+document.addEventListener("dblclick", event => {
+    if (!editable() || busy || event.target.closest("#inline-input") || isEditing()) return;
+    const target = event.target.closest(".qp-group-heading, .qp-folder-tile");
+    const id = Number(target?.dataset.object);
+    const group = id && layout?.groups.find(item => item.id === id);
+    if (group) {
+        event.preventDefault();
+        dialogs.rename(group);
+    }
 });
 
 // A WebView drop reaching the DOM must never navigate the panel away.

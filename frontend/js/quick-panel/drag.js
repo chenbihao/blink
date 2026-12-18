@@ -306,7 +306,8 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
         if (under) armDwell(under); else clearDwell();
         if (drag.stack) {
             view.showRects([drag.stack.rect], true, "qp-folder-preview");
-            drag.edit = {kind: "create_folder", title: tr("newFolder"), mode: drag.stack.mode,
+            // Stacking loose cards creates an unnamed folder (0.31.20).
+            drag.edit = {kind: "create_folder", title: "", mode: drag.stack.mode,
                 rect: drag.stack.rect, members: drag.stack.members};
             return;
         }

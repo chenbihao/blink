@@ -557,7 +557,7 @@ fn area(title: &str, rect: Rect) -> Layout {
             Edit::CreateGroup {
                 workspace: 1,
                 title: title.into(),
-                rect,
+                rect: Some(rect),
             },
             None,
         )
@@ -967,27 +967,34 @@ fn a_card_added_to_a_workspace_another_device_deleted_stays_with_it() {
 #[test]
 fn an_old_format_snapshot_reads_and_a_new_write_is_v3() {
     // What a build before whole-cell groups wrote: a 4x3 group whose members
-    // sit in the rows below its heading.
+    // sit in the rows below its heading (y=1 and y=2 if migrated from v1/v2).
     let rect = Rect { x: 0, y: 0, w: 4, h: 3 };
     let local = area("Tools", rect);
-    let local = add(&local, file("a.txt"), "A", inside(1, 0, 0));
-    let local = add(&local, file("b.txt"), "B", inside(1, 1, 0));
+    let local = add(&local, file("a.txt"), "A", inside(1, 0, 1));
+    let local = add(&local, file("b.txt"), "B", inside(1, 1, 1));
     let wire = project(&local, A);
-    // Save it the way the older build did: no display mode, v2 envelope.
+    // Save it the way the older build did: no display mode.
     let mut saved = serde_json::to_value(&wire).unwrap();
     for group in saved["groups"].as_object_mut().unwrap().values_mut() {
         group.as_object_mut().unwrap().remove("display_mode");
     }
-    // The version of the envelope lives in the snapshot wrapper, not here;
-    // what marks this as what an older build wrote is the group's shape.
     let saved: PortableLayout = serde_json::from_value(saved).unwrap();
     saved.validate().unwrap();
     assert_eq!(saved.groups[&format!("{A}-1")].rect, rect);
-    // It reads back with the whole rect, members where they were.
+    // It reads back with the whole rect, members where they were, and row 2 free.
     let remote = saved.into_local(&Layout::default(), B, None).unwrap();
     assert_eq!(remote.groups[0].rect, rect);
-    assert_eq!(remote.cards[0].place, inside(1, 0, 0));
-    assert_eq!(remote.cards[1].place, inside(1, 1, 0));
+    assert_eq!(remote.groups[0].display_mode, DisplayMode::Expanded);
+    assert_eq!(remote.cards[0].place, inside(1, 0, 1));
+    assert_eq!(remote.cards[1].place, inside(1, 1, 1));
+    let with_bottom = remote.edit(remote.revision, Edit::Add {
+        selection: 0,
+        title: "C".into(),
+        place: inside(1, 0, 2),
+        duplicate: true,
+    }, Some(file("c.txt"))).unwrap().0;
+    assert_eq!(with_bottom.cards[2].place, inside(1, 0, 2));
+    with_bottom.validate().unwrap();
 
     // What this build writes is v3, and it round-trips.
     let wire = project(&local, A);
@@ -996,9 +1003,95 @@ fn an_old_format_snapshot_reads_and_a_new_write_is_v3() {
     let written = saved_from_json(&json);
     assert_eq!(written.groups[&format!("{A}-1")].rect, rect);
     let back = written.into_local(&Layout::default(), B, None).unwrap();
-    assert_eq!(back.cards[0].place, inside(1, 0, 0));
-    assert_eq!(back.cards[1].place, inside(1, 1, 0));
+    assert_eq!(back.cards[0].place, inside(1, 0, 1));
+    assert_eq!(back.cards[1].place, inside(1, 1, 1));
     back.validate().unwrap();
+}
+
+#[test]
+fn empty_group_names_round_trip_and_merge_across_primary_and_secondary_workspaces() {
+    // Primary workspace: named -> empty, empty -> named, path/URL sanitization still applies.
+    let base = Layout::default();
+    let (base, g1) = base.edit(0, Edit::CreateGroup {
+        workspace: 1, title: "Work".into(), rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
+    }, None).unwrap();
+    let g1 = g1.unwrap();
+    let (base, _) = base.edit(base.revision, Edit::CreateWorkspace { title: "Second".into() }, None).unwrap();
+    let ws2 = base.workspaces[1].id;
+    let (base, g2) = base.edit(base.revision, Edit::CreateGroup {
+        workspace: ws2, title: "".into(), rect: Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
+    }, None).unwrap();
+    let g2 = g2.unwrap();
+    let base_wire = project(&base, A);
+    assert_eq!(base_wire.groups[&format!("{A}-{g1}")].title, "Work");
+    assert_eq!(base_wire.workspaces.items[&format!("{A}-{ws2}")].groups[&format!("{A}-{g2}")].title, "");
+
+    // Round-trip into another device preserves both empty and non-empty names.
+    let on_b = base_wire.into_local(&Layout::default(), B, None).unwrap();
+    let b_g1 = on_b.groups.iter().find(|g| g.workspace == on_b.default_workspace_id()).unwrap().id;
+    let b_ws2 = on_b.workspaces[1].id;
+    let b_g2 = on_b.groups.iter().find(|g| g.workspace == b_ws2).unwrap().id;
+    assert_eq!(on_b.groups.iter().find(|g| g.id == b_g2).unwrap().title, "");
+
+    // Local clears primary group to "", remote renames secondary empty group to "Media".
+    let local = on_b.edit(on_b.revision, Edit::Rename { id: b_g1, title: "".into() }, None).unwrap().0;
+    let remote = on_b.edit(on_b.revision, Edit::Rename { id: b_g2, title: "Media".into() }, None).unwrap().0;
+    let merged = merge(&base_wire, &project(&local, B), &project(&remote, B), &BTreeMap::new())
+        .layout
+        .unwrap();
+    assert_eq!(merged.groups[&format!("{A}-{g1}")].title, "");
+    assert_eq!(merged.workspaces.items[&format!("{A}-{ws2}")].groups[&format!("{A}-{g2}")].title, "Media");
+    let applied = merged.into_local(&on_b, B, None).unwrap();
+    assert_eq!(applied.groups.iter().find(|g| g.id == b_g1).unwrap().title, "");
+    assert_eq!(applied.groups.iter().find(|g| g.id == b_g2).unwrap().title, "Media");
+
+    // Conflicting rename on an empty group (one clears to "", one names it) surfaces a Title conflict.
+    let clear_base = applied.clone();
+    let clear_base_wire = project(&clear_base, B);
+    let l_renamed = clear_base.edit(clear_base.revision, Edit::Rename { id: b_g2, title: "Local".into() }, None).unwrap().0;
+    let r_cleared = clear_base.edit(clear_base.revision, Edit::Rename { id: b_g2, title: "".into() }, None).unwrap().0;
+    let conflict = merge(&clear_base_wire, &project(&l_renamed, B), &project(&r_cleared, B), &BTreeMap::new());
+    assert!(conflict.conflicts.iter().any(|c| matches!(c.field, Field::Title)));
+}
+
+#[test]
+fn expanded_memory_stays_local_and_drops_stale_members_after_sync() {
+    let base = area("Tools", Rect { x: 0, y: 0, w: 3, h: 3 });
+    let base = add(&base, file("a.txt"), "A", inside(1, 0, 0));
+    let base = add(&base, file("b.txt"), "B", inside(1, 2, 1));
+    let folded = base.edit(base.revision, Edit::FoldGroup { id: 1 }, None).unwrap().0;
+    assert!(folded.groups[0].last_expanded.is_some());
+
+    // Projected portable layout never carries local memory.
+    let wire = project(&folded, A);
+    let json = serde_json::to_string(&wire).unwrap();
+    assert!(!json.contains("last_expanded"));
+
+    // Arriving on another device brings no memory.
+    let on_b = wire.into_local(&Layout::default(), B, None).unwrap();
+    assert_eq!(on_b.groups[0].last_expanded, None);
+
+    // Remote removes card A (id 2) while local still has memory for both A (2) and B (3).
+    let remote = base.edit(base.revision, Edit::Remove { id: 2 }, None).unwrap().0;
+    let merged = merge(&project(&base, A), &wire, &project(&remote, A), &BTreeMap::new())
+        .layout
+        .unwrap();
+    let synced = merged.into_local(&folded, A, None).unwrap();
+    let removed_id = folded.cards.iter().find(|c| c.title == "A").unwrap().id;
+    let kept_id = folded.cards.iter().find(|c| c.title == "B").unwrap().id;
+    let mem = synced.groups[0].last_expanded.as_ref().expect("card B still matches");
+    assert!(mem.cells.contains_key(&kept_id));
+    assert!(!mem.cells.contains_key(&removed_id), "removed member must be dropped from memory");
+
+    // Remote expands a folded group while local kept it folded with memory: local memory is cleared.
+    let folded_wire = project(&folded, A);
+    let remote_expanded = folded.edit(folded.revision, Edit::ExpandGroup { id: 1, rect: None }, None).unwrap().0;
+    let merged_open = merge(&folded_wire, &folded_wire, &project(&remote_expanded, A), &BTreeMap::new())
+        .layout
+        .unwrap();
+    let synced_open = merged_open.into_local(&folded, A, None).unwrap();
+    assert_eq!(synced_open.groups[0].display_mode, DisplayMode::Expanded);
+    assert_eq!(synced_open.groups[0].last_expanded, None);
 }
 
 fn saved_from_json(json: &str) -> PortableLayout {
