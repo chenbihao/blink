@@ -14,23 +14,28 @@
     --qp-frame-radius: var(--radius-lg);
     --qp-control-radius: var(--radius-md);
     --qp-toolbar-control: 32px;
-    /* What a card holds is drawn in proportion to its cell: 36px at the smallest tier. A card's
-       name does not grow with the cell. At one size it takes the same share of a cell at every
-       tier, so a larger cell holds more of a long name — 5, 6 and 7 CJK characters — where a
-       name that grew with it held the same few at all three. */
-    --qp-card-art: calc(36px * var(--qp-scale));
+    /* A card's name does not grow with the cell: at one size it takes the
+       same share of a cell at every tier, so a larger cell holds more of a
+       long name — 5, 6 and 7 CJK characters — where a name that grew with it
+       held the same few at all three.
+       The grid's icon is a share of the cell on its own (32/40/48px), so the
+       first row of a group keeps room for its heading above the icon; the
+       Dock keeps its own share, and so do the folder tiles. */
+    --qp-grid-icon: calc(var(--qp-cell) * 0.5);
+    --qp-dock-icon: calc(36px * var(--qp-scale));
     --qp-card-name: var(--text-xs);
     --qp-card-small: var(--text-xs);
     --qp-card-font: calc(var(--text-sm) * var(--qp-scale));
-    /* The strip an area's heading takes off the top of its rect. Half a cell
-       leaves its cells on the grid while the heading stays a single line. */
-    --qp-group-head: calc(var(--qp-cell) * 0.5);
+    /* The top inset of the first row of cells, where an area's heading is
+       drawn inside its own rect. It takes no row of its own, so every row of
+       the rect is a place for a member. */
+    --qp-group-head: 14px;
     /* Folder parts follow the cell, so a density change moves them along. */
     --qp-folder-pad: var(--space-xs);
     --qp-folder-gap: var(--space-xs);
     --qp-folder-caption: calc(var(--qp-cell) * 0.375);
     --qp-tile-art: calc(var(--qp-cell) * 0.5);
-    --qp-micro-icon: calc(var(--qp-card-art) * 0.34);
+    --qp-micro-icon: calc(var(--qp-grid-icon) * 0.34);
     --qp-flyout-cell: calc(var(--qp-cell) * 0.875);
     --qp-line: color-mix(in srgb, var(--text) 12%, transparent);
     --qp-dot: color-mix(in srgb, var(--text) 23%, transparent);
@@ -310,8 +315,8 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-group::before {
     content: '';
     position: absolute;
-    /* The frame ends after the last row of cells, not at the rect's bottom edge. */
-    inset: var(--space-xs) var(--space-xs) calc(var(--qp-cell) - var(--qp-group-head) + var(--space-xs));
+    /* The frame is the whole rect: heading, cells and all. */
+    inset: var(--space-xs);
     border: 1px solid var(--qp-line);
     border-radius: var(--qp-frame-radius);
     background: color-mix(in srgb, var(--qp-group) 60%, transparent);
@@ -327,7 +332,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-window .qp-group-heading {
     position: absolute;
     inset: var(--space-xs) var(--space-xs) auto;
-    height: calc(var(--qp-group-head) - 2 * var(--space-xs));
+    height: calc(var(--qp-cell) * 0.25);
     width: calc(100% - 2 * var(--space-xs));
     padding-inline: var(--space-md);
     gap: var(--space-sm);
@@ -350,14 +355,14 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-workspace[data-locked] .qp-group-heading { cursor: default; }
 .qp-group-body {
     position: absolute;
-    inset: var(--qp-group-head) 0 0;
+    inset: 0;
 }
 
 .qp-group-resize {
     position: absolute;
     z-index: 2;
     right: var(--space-xs);
-    bottom: calc(var(--qp-cell) - var(--qp-group-head) + var(--space-xs));
+    bottom: var(--space-xs);
     width: 14px;
     height: 14px;
     border: solid var(--text-sub);
@@ -395,11 +400,11 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-window .qp-workspace .qp-card:hover { background: transparent; }
 .qp-workspace .qp-card:hover .qp-card-art { box-shadow: 0 0 0 var(--space-xs) var(--accent-bg); }
 .qp-card[aria-busy="true"] { opacity: .75; }
-.qp-card-art {
+#grid .qp-card-art {
     display: grid;
     place-items: center;
-    width: var(--qp-card-art);
-    height: var(--qp-card-art);
+    width: var(--qp-grid-icon);
+    height: var(--qp-grid-icon);
     flex: none;
     border-radius: var(--qp-control-radius);
     pointer-events: none;
@@ -427,7 +432,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-card .qp-card-state { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: var(--qp-card-small); color: var(--warning); line-height: 1; }
 .qp-card[data-missing] { gap: 1px; }
 .qp-window .qp-workspace .qp-card[data-missing] { gap: var(--space-2xs); }
-.qp-card[data-missing] .qp-card-art, .qp-card[data-missing] .qp-card-icon { width: calc(var(--qp-cell) * 0.25); height: calc(var(--qp-cell) * 0.25); }
+.qp-card[data-missing] .qp-card-art, .qp-card[data-missing] .qp-card-icon { width: calc(var(--qp-grid-icon) * 0.5); height: calc(var(--qp-grid-icon) * 0.5); }
 .qp-card[data-missing] img { filter: grayscale(1); }
 .qp-card[data-missing] .qp-card-icon { color: var(--text-sub); }
 .qp-card[data-missing] .qp-card-name { line-height: 1; }
@@ -500,7 +505,6 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 .qp-folder-cell { position: relative; min-width: 0; min-height: 0; }
 .qp-window .qp-folder-cell .qp-card {
-    --qp-card-art: var(--qp-tile-art);
     justify-content: center;
     padding: var(--space-2xs);
     border-radius: var(--qp-control-radius);
@@ -553,7 +557,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-folder-cell .qp-card.qp-target { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--accent); }
 
 .qp-dock-row {
-    --qp-dock-slot-width: calc(var(--qp-card-art) + var(--space-lg));
+    --qp-dock-slot-width: calc(var(--qp-dock-icon) + var(--space-lg));
     display: flex;
     align-items: stretch;
     justify-content: center;
@@ -593,6 +597,10 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 
 .qp-window .qp-dock-slot .qp-card {
     border: 0;
+}
+#dock .qp-card-art, #overflow .qp-card-art {
+    width: var(--qp-dock-icon);
+    height: var(--qp-dock-icon);
 }
 
 #dock .qp-dock-slot .qp-card {

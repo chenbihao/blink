@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 import {
     activeWorkspace, areaPlace, canvasSize, CELL, dockPlace, dropOutcome, expandPlan, folderPlace,
-    folderSlot, gridPlace, groupHead, members, modeCandidate, shownMembers, SINGLE, stackCandidate, stream,
+    folderSlot, gridPlace, members, modeCandidate, shownMembers, SINGLE, stackCandidate, stream,
     validGroup, workspaceView,
 } from "./layout.js";
 
@@ -97,8 +97,9 @@ test("a member released on its own folder goes to the end of its list, and on a 
 });
 
 test("a point over an area lands on the row of cells under it, wherever the area stands", () => {
-    // `y` is the point's distance from the top of the grid.
-    const under = (rect, row) => rect.y * CELL + groupHead + row * CELL + 10;
+    // `y` is the point's distance from the top of the grid. The heading is
+    // drawn inside the first row, so nothing is subtracted from the area's rows.
+    const under = (rect, row) => rect.y * CELL + row * CELL + 10;
     for (const top of [0, 1, 2, 5]) {
         const area = {title: "Work", id: 7, rect: {x: 2, y: top, w: 4, h: 3}, display_mode: "expanded"};
         for (const row of [0, 1]) {
@@ -107,7 +108,7 @@ test("a point over an area lands on the row of cells under it, wherever the area
         // On the heading strip, above its cells: the first row.
         assert.deepEqual(areaPlace(area, 3, top, top * CELL + 5), gridPlace(7, 1, 0));
     }
-    // The grab point keeps its place in the card: here the second row of a 1×2 card.
+    // The grab point keeps its place in the card: here the second row of a 1ￗ2 card.
     const area = {title: "Work", id: 7, rect: {x: 2, y: 3, w: 4, h: 3}, display_mode: "expanded"};
     assert.deepEqual(areaPlace(area, 3, 5, under(area.rect, 1), {x: 0, y: 1}), gridPlace(7, 1, 0));
     // Loose cells count rows from the top of the canvas.
@@ -147,10 +148,12 @@ test("laying members out fills row by row and skips only what does not fit", () 
 
     const folder = {title: "Tools", id: 1, rect: {x: 0, y: 0, w: 2, h: 2}, display_mode: "large"};
     const layout = {columns: 12, rows: 8, groups: [folder], cards: [at(1, 1, 0, 0), at(2, 1, 1, 0), at(3, 1, 2, 0)]};
-    assert.deepEqual(expandPlan(layout, folder, {x: 0, y: 0, w: 2, h: 2}), {valid: false, placements: {1: {x: 0, y: 0}, 2: {x: 1, y: 0}, 3: null}});
-    assert.deepEqual(expandPlan(layout, folder, {x: 0, y: 0, w: 2, h: 3}),
+    // The whole rect is cells: three members fit a 2x2 area where the heading
+    // used to take a row of its own.
+    assert.deepEqual(expandPlan(layout, folder, {x: 0, y: 0, w: 2, h: 2}),
         {valid: true, placements: {1: {x: 0, y: 0}, 2: {x: 1, y: 0}, 3: {x: 0, y: 1}}});
-});
+    assert.deepEqual(expandPlan(layout, folder, {x: 0, y: 0, w: 2, h: 3}),
+        {valid: true, placements: {1: {x: 0, y: 0}, 2: {x: 1, y: 0}, 3: {x: 0, y: 1}}});});
 
 test("switching a group's mode finds a rect where it stands, or further away, or gives up", () => {
     const compact = {title: "Tools", id: 1, rect: {x: 0, y: 0, w: 1, h: 1}, display_mode: "compact"};
@@ -163,10 +166,11 @@ test("switching a group's mode finds a rect where it stands, or further away, or
     // Nothing fits anywhere.
     assert.equal(modeCandidate({columns: 1, rows: 1, groups: [compact], cards: open.cards}, compact, "large", {x: 0, y: 0, w: 1, h: 1}), null);
 
-    // An area starts near square and takes the rows its members need.
+    // An area starts near square and takes the rows its members need; the
+    // heading takes no row of its own, so five members need three rows of 3.
     const five = {...open, cards: [1, 2, 3, 4, 5].map(id => at(id, 1, id - 1, 0))};
-    assert.deepEqual(modeCandidate(five, {...compact, display_mode: "large"}, "expanded", viewport), {x: 0, y: 0, w: 3, h: 3});
-    assert.deepEqual(modeCandidate(open, compact, "expanded", viewport), {x: 0, y: 0, w: 1, h: 2});
+    assert.deepEqual(modeCandidate(five, {...compact, display_mode: "large"}, "expanded", viewport), {x: 0, y: 0, w: 3, h: 2});
+    assert.deepEqual(modeCandidate(open, compact, "expanded", viewport), {x: 0, y: 0, w: 1, h: 1});
 });
 
 test("workspaceView filters grid cards and groups by workspace while keeping global Dock", () => {
@@ -200,8 +204,8 @@ test("a folder is exactly as large as its mode and its members move with it", ()
     assert.equal(validGroup(layout, {x: 0, y: 0, w: 2, h: 2}, null, "compact"), false);
     assert.equal(validGroup(layout, {x: 0, y: 0, w: 2, h: 2}, null, "large"), true);
     assert.equal(validGroup(layout, {x: 0, y: 0, w: 3, h: 2}, null, "large"), false);
-    // An area needs a heading row and a body row.
-    assert.equal(validGroup(layout, {x: 0, y: 0, w: 1, h: 1}, null), false);
+    // An area's whole rect is cells: even a 1x1 one holds one card.
+    assert.equal(validGroup(layout, {x: 0, y: 0, w: 1, h: 1}, null), true);
     assert.equal(validGroup(layout, {x: 0, y: 0, w: 1, h: 2}, null), true);
     const area = {title: "Area", id: 1, rect: {x: 0, y: 0, w: 2, h: 3}, display_mode: "expanded"};
     const wide = {columns: 12, rows: 8, groups: [area], cards: [at(1, 1, 0, 0, {w: 2, h: 2})]};

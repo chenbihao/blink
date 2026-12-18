@@ -14,8 +14,10 @@ pub use matching::{Confidence, confidence, same_kind};
 pub use target::{PinCandidate, PinResult, ShortcutTarget, Target, display_title, shell_app_path};
 pub use undo::{Undo, UndoInfo, UndoKind};
 
-/// Version 5 added named workspaces with independent grids sharing one Dock.
-pub const SCHEMA_VERSION: u32 = 5;
+/// Version 6 gave an expanded group its whole rect as member cells: the
+/// heading is drawn inside the first row of cells instead of taking a row of
+/// its own, so a 2ￗ2 group holds four cards where 5 held three.
+pub const SCHEMA_VERSION: u32 = 6;
 pub const OPEN_CAPABILITY: &str = "open_quick_panel";
 pub const CHORD_ID: &str = "quick_panel";
 pub const MAX_WORKSPACES: usize = 16;
@@ -319,9 +321,13 @@ impl Layout {
         })
     }
 
-    /// Upgrade a schema v1..=v4 layout in place to v5 with a default workspace.
+    /// Upgrade a schema v1..=v5 layout in place to v6. Everything the older
+    /// versions hold is kept as it is: a group's members keep their relative
+    /// cells, and the rows its heading used to take are simply free again —
+    /// nothing is moved, and an old layout opens with a little spare room
+    /// under each group.
     pub fn migrate(&mut self) -> Result<(), LayoutError> {
-        if matches!(self.schema_version, 1..=4) {
+        if matches!(self.schema_version, 1..=5) {
             let ws_id = if let Some(first) = self.workspaces.first() {
                 first.id
             } else {
@@ -391,15 +397,16 @@ impl Layout {
                 return Err(LayoutError::Invalid);
             };
             let rect = group.rect;
-            // A folder is exactly as large as its mode. An area needs a
-            // heading row and at least one row below it.
+            // A folder is exactly as large as its mode. An area's whole rect
+            // is cells: its heading is drawn inside the first row, so even a
+            // 1ￗ1 area holds one card.
             let shaped = group
                 .display_mode
                 .size()
-                .map_or(rect.h >= 2, |size| (rect.w, rect.h) == size);
+                .is_none_or(|size| (rect.w, rect.h) == size);
             if !valid_id(group.id)
                 || !ids.insert(group.id)
-                || !valid_title(&group.title)
+                || !valid_group_title(&group.title)
                 || !shaped
                 || !rect.fits(ws_w, ws_h)
             {
@@ -446,7 +453,9 @@ impl Layout {
                                 positions.entry(id).or_default().push(x);
                                 continue;
                             }
-                            (rect.w, rect.h - 1)
+                            // An area's whole rect is cells, so its members
+                            // may start in any row of it, including the first.
+                            (rect.w, rect.h)
                         }
                         None => (ws_w, ws_h),
                     };
@@ -578,8 +587,11 @@ impl Layout {
                 Some(id)
             }
             Edit::Rename { id, title } => {
-                if let Some(group) = next.groups.iter_mut().find(|g| g.id == id) {
-                    group.title = title;
+                // A group may be named to nothing: an unnamed group keeps its
+                // cells and its handles. A card or workspace must keep a name.
+                let group = next.groups.iter_mut().find(|g| g.id == id);
+                if let Some(group) = group {
+                    group.title = title.trim().to_owned();
                 } else {
                     next.card_mut(id)?.title = title;
                 }
@@ -619,7 +631,7 @@ impl Layout {
                 next.groups.push(Group {
                     id,
                     workspace,
-                    title,
+                    title: title.trim().to_owned(),
                     rect,
                     display_mode: DisplayMode::Expanded,
                 });
@@ -652,7 +664,7 @@ impl Layout {
                 next.groups.push(Group {
                     id,
                     workspace,
-                    title,
+                    title: title.trim().to_owned(),
                     rect,
                     display_mode: mode,
                 });
@@ -1225,8 +1237,18 @@ impl Layout {
     }
 }
 
+/// A card's or workspace's title: it must say something, and stay printable
+/// and short.
 fn valid_title(title: &str) -> bool {
-    !title.trim().is_empty() && title.chars().count() <= 128 && !title.chars().any(char::is_control)
+    !title.trim().is_empty()
+        && title.chars().count() <= 128
+        && !title.chars().any(char::is_control)
+}
+
+/// A group's title may be empty (a group the user has not named yet). It still
+/// stays printable and short when it says something.
+fn valid_group_title(title: &str) -> bool {
+    title.chars().count() <= 128 && !title.chars().any(char::is_control)
 }
 
 fn occupy(

@@ -168,7 +168,9 @@ impl Layout {
                 x: 0,
                 y: 0,
                 w: rect.w,
-                h: rect.h - 1,
+                // An area's whole rect is cells: the heading is drawn inside
+                // the first row, so the last row is a place to drop too.
+                h: rect.h,
             }
         } else {
             viewport

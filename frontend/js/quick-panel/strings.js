@@ -63,6 +63,7 @@ const labels = {
     newFolder: ["新建文件夹", "New folder"],
     folderCreated: ["已创建「{title}」", "Created \"{title}\""],
     folderOpen: ["打开「{title}」（{count} 项）", "Open \"{title}\" ({count})"],
+    folderOpenUnnamed: ["打开未命名分组（{count} 项）", "Open the unnamed group ({count})"],
     folderMore: ["+{count}", "+{count}"],
     addToFolder: ["添加到文件夹", "Add to folder"],
     moveFolder: ["移动文件夹", "Move folder"],
@@ -81,6 +82,7 @@ const labels = {
     moveToBack: ["移到末尾", "Move to back"],
     folderPlace: ["{area} · 第 {index} 项", "{area} · item {index}"],
     dissolved: ["已解散分组", "Group dissolved"],
+    unnamedGroup: ["未命名分组", "Unnamed group"],
     removed: ["已移除快捷方式", "Shortcut removed"], placed: ["已放到 {place}", "Placed in {place}"],
     copied: ["已复制目标路径", "Target path copied"], copyFailed: ["复制失败，请重试", "Copy failed. Try again."],
     // A shortcut file stands for something else; where that is, the host reads from the file.

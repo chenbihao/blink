@@ -5,7 +5,7 @@ import {installPanel} from "./panel-test-support.mjs";
 
 installPanel();
 const layout = await import("./layout.js");
-const {DENSITIES, CARD_ART, DOCK_ICON_GAP} = await import("./density.js");
+const {DENSITIES, DOCK_ICON_GAP, GRID_ICON} = await import("./density.js");
 const density = await import("./density.js");
 const view = await import("./view.js");
 const {tr} = await import("./strings.js");
@@ -82,7 +82,9 @@ test("a card asks for the icon file its tier and the display's scale need", () =
         assert.ok(src.startsWith("http://blink-icon.localhost/C%3A%2Ftools%2Fa.txt?size="));
         return Number(src.slice(src.lastIndexOf("=") + 1));
     };
-    for (const [scale, sizes] of [[1, [64, 64, 64]], [1.5, [64, 64, 128]], [2, [128, 128, 128]]]) {
+    // The grid's icon is half a cell: 32/40/48 CSS px, so the file it asks
+    // for follows the cell and the display's scale.
+    for (const [scale, sizes] of [[1, [64, 64, 64]], [1.5, [64, 64, 128]], [2, [64, 128, 128]]]) {
         globalThis.devicePixelRatio = scale;
         ["small", "medium", "large"].forEach((name, index) => {
             view.applyDensity(name);
@@ -122,9 +124,11 @@ test("the CSS draws each tier as the layout and the icon choice measure it", () 
         // What a card holds scales by exactly the cell's own growth.
         assert.equal(tier.number("--qp-scale:"), DENSITIES[name].cell / 64, name);
     }
-    // The card's art is 36px at the smallest tier, the share of a cell the icon choice assumes.
-    const art = Number(rule(panel, ":root {").text.match(/--qp-card-art:\s*calc\((\d+(?:\.\d+)?)px\s*\*\s*var\(--qp-scale\)\)/)?.[1]);
-    assert.equal(art, CARD_ART * 64);
+    // The grid's icon is half a cell at every tier, the share the icon choice
+    // assumes; the Dock keeps its own share.
+    const root = rule(panel, ":root {");
+    const gridIcon = root.text.match(/--qp-grid-icon:\s*calc\(var\(--qp-cell\)\s*\*\s*(\d+(?:\.\d+)?)\)/)?.[1];
+    assert.equal(Number(gridIcon), GRID_ICON);
     // A card's name is one size at every tier, so a larger cell holds more of it. Were it to
     // grow with the cell, all three would hold the same few characters.
     assert.match(rule(panel, ":root {").text, /--qp-card-name:\s*var\(--text-xs\)/);
@@ -134,7 +138,7 @@ test("the CSS draws each tier as the layout and the icon choice measure it", () 
     const largeSpace = rule(stylesheet("tokens/space.css"), ":root {").px("--space-lg:");
     // The window's padding is the gutter on either side, as the narrow threshold counts it.
     assert.equal(largeSpace, 16);
-    assert.match(rule(panel, ".qp-dock-row {").text, /--qp-dock-slot-width:\s*calc\(var\(--qp-card-art\) \+ var\(--space-lg\)\)/);
+    assert.match(rule(panel, ".qp-dock-row {").text, /--qp-dock-slot-width:\s*calc\(var\(--qp-dock-icon\) \+ var\(--space-lg\)\)/);
     assert.equal(largeSpace, DOCK_ICON_GAP);
 });
 

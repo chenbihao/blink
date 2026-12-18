@@ -142,7 +142,7 @@ export function groupForm({state}, {group, mode, display = group?.display_mode ?
             const x = moving ? number(tr("column"), rect.x + 1, 1, layout.columns, body) : null;
             const y = moving ? number(tr("row"), rect.y + 1, 1, layout.rows, body) : null;
             const w = sizing ? number(tr("width"), rect.w, 1, layout.columns, body) : null;
-            const h = sizing ? number(tr("height"), rect.h, 2, layout.rows, body) : null;
+            const h = sizing ? number(tr("height"), rect.h, 1, layout.rows, body) : null;
             const candidate = () => ({
                 x: x ? x.valueAsNumber - 1 : rect.x, y: y ? y.valueAsNumber - 1 : rect.y,
                 w: w ? w.valueAsNumber : rect.w, h: h ? h.valueAsNumber : rect.h,
@@ -154,7 +154,8 @@ export function groupForm({state}, {group, mode, display = group?.display_mode ?
                 // An area's frame is shorter than its rect; a folder's is the rect.
                 const valid = validGroup(current, target, group?.id, display)
                     && (display !== "expanded" || !reshaping || expandPlan(current, group, target).valid);
-                const shown = display === "expanded" ? view.groupFrame(target) : target;
+                // An area's frame is its whole rect; a folder's is the rect.
+                const shown = target;
                 if (Object.values(target).every(Number.isFinite)) view.showRects([shown], valid);
                 else view.clearPreview();
                 if (valid) view.revealRect(target);

@@ -13,10 +13,6 @@ export const isFolder = group => !!group?.display_mode && group.display_mode !==
 export const groupOf = (layout, id) => layout.groups.find(group => group.id === id) ?? null;
 export const inFolder = (layout, place) => place.kind === "grid" && isFolder(groupOf(layout, place.group));
 
-// Where an area's cells begin below its heading, in pixels. The view keeps it
-// in step with the `--qp-group-head` token.
-export let groupHead = 28;
-export const setGroupHead = pixels => { if (pixels > 0) groupHead = pixels; };
 
 export function canvasSize(layout, viewport, expansion) {
     let columns = Math.max(viewport.w, expansion.columns ?? 0);
@@ -68,6 +64,9 @@ export const gridPlace = (group, x, y, workspace) => (
     workspace == null ? {kind: "grid", group, x, y} : {kind: "grid", workspace, group, x, y}
 );
 export const dockPlace = index => ({kind: "dock", index});
+/** A card's place as Rust reads it: a grid place always carries its workspace. */
+export const wirePlace = place => place.kind === "grid" && place.workspace == null
+    ? {...place, workspace: 1} : place;
 export const dockCards = layout => layout.cards.filter(card => card.place.kind === "dock")
     .sort((a, b) => a.place.index - b.place.index);
 export const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w
@@ -78,19 +77,21 @@ const fits = (rect, w, h) => rect.x >= 0 && rect.y >= 0 && rect.w > 0 && rect.h 
 export function bounds(layout, group) {
     if (group == null) return {w: layout.columns, h: layout.rows};
     const rect = layout.groups.find(item => item.id === group)?.rect;
-    return rect ? {w: rect.w, h: rect.h - 1} : {w: 0, h: 0};
+    // An area's whole rect is cells; a folder's is its mode's own box.
+    return rect ? {w: rect.w, h: rect.h} : {w: 0, h: 0};
 }
 
 /** A member cell's position on the canvas, in whole cells. */
 export function canvasPlace(layout, place) {
     const group = groupOf(layout, place.group);
-    return gridPlace(null, place.x + (group?.rect.x ?? 0), place.y + (group ? group.rect.y + 1 : 0));
+    return gridPlace(null, place.x + (group?.rect.x ?? 0), place.y + (group ? group.rect.y : 0));
 }
 
-/** A cell's position on the canvas for drawing, with the heading an area has above its cells. */
+/** A cell's position on the canvas for drawing. In an area the heading is
+ * drawn inside the first row, so a member's row is its own. */
 export function positionRect(layout, place, span) {
     const {x, y} = canvasPlace(layout, place);
-    return {x, y: place.group == null ? y : y - 1 + groupHead / CELL, ...span};
+    return {x, y, ...span};
 }
 
 /** A group's members in the order it shows them: a folder by position, an area row by row. */
@@ -137,11 +138,12 @@ export function folderSlot(layout, folder, card, {index, object} = {}, usage = n
 
 /**
  * Where a point over an area, or over loose cells, lands. `y` is its distance
- * from the top of the grid in pixels. An area's heading is a strip off the top
- * of its rect, so a point on it lands on the first row of cells.
+ * from the top of the grid in pixels. An area's whole rect is cells, and its
+ * heading is drawn inside the first row, so a point on that row lands on the
+ * first row of cells.
  */
 export function areaPlace(group, col, row, y, offset = {x: 0, y: 0}) {
-    const inner = group ? Math.max(0, Math.floor((y - group.rect.y * CELL - groupHead) / CELL)) : row;
+    const inner = group ? Math.max(0, Math.floor((y - group.rect.y * CELL) / CELL)) : row;
     return gridPlace(group?.id ?? null, col - (group?.rect.x ?? 0) - offset.x, inner - offset.y);
 }
 
@@ -178,7 +180,9 @@ export function previewCard(layout, place, span, card = null, swap = false) {
  */
 export function validGroup(layout, rect, id = null, mode = "expanded") {
     const size = FOLDER_SIZES[mode];
-    const shaped = size ? rect.w === size[0] && rect.h === size[1] : rect.h >= 2;
+    // A folder is exactly as large as its mode; an area's whole rect is cells,
+    // so even a 1ￗ1 area holds one card.
+    const shaped = size ? rect.w === size[0] && rect.h === size[1] : rect.h >= 1;
     if (!shaped || !fits(rect, layout.columns, layout.rows)
         || layout.groups.some(group => group.id !== id && overlaps(rect, group.rect))) return false;
     const reshaping = layout.groups.find(group => group.id === id)?.display_mode !== mode;
@@ -186,7 +190,7 @@ export function validGroup(layout, rect, id = null, mode = "expanded") {
         if (card.place.kind !== "grid") return true;
         const cardRect = {...card.place, ...card.span};
         if (card.place.group == null) return !overlaps(rect, cardRect);
-        if (card.place.group === id) return !!size || reshaping || fits(cardRect, rect.w, rect.h - 1);
+        if (card.place.group === id) return !!size || reshaping || fits(cardRect, rect.w, rect.h);
         return true;
     });
 }
@@ -218,7 +222,7 @@ export function stream(spans, width, height = MAX_ROWS) {
 /** Whether a group's members fit an area's cells, and where each goes. */
 export function expandPlan(layout, group, rect) {
     const list = members(layout, group);
-    const places = rect.h >= 2 ? stream(list.map(card => card.span), rect.w, rect.h - 1) : [];
+    const places = rect.h >= 1 ? stream(list.map(card => card.span), rect.w, rect.h) : [];
     const placements = Object.fromEntries(list.map((card, index) => [card.id, places[index]]));
     return {valid: places.every(Boolean), placements};
 }
@@ -260,7 +264,7 @@ export function modeCandidate(layout, group, mode, viewport) {
         return widths.map(w => {
             const places = stream(spans, w);
             const rows = Math.max(1, ...places.map((place, index) => place ? place.y + spans[index].h : 0));
-            return {x, y, w, h: rows + 1};
+            return {x, y, w, h: rows};
         });
     };
     const ok = rect => validGroup(layout, rect, group.id, mode) && (sizes || expandPlan(layout, group, rect).valid);

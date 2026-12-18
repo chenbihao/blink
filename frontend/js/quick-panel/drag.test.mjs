@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {CELL, gridPlace, groupHead} from "./layout.js";
+import {CELL, gridPlace} from "./layout.js";
 import {installPanel} from "./panel-test-support.mjs";
 
 // The drag reads the real view, so it needs the DOM the view loads with.
@@ -49,18 +49,19 @@ test("a drop into an area lands on the row of cells under the pointer, wherever 
     const origin = {left: 100, top: 200};
     grid.box = {...origin, right: origin.left + 30 * CELL, bottom: origin.top + 20 * CELL};
     try {
-        for (const top of [0, 1, 3]) {
-            const area = {id: 7, title: "Work", display_mode: "expanded", rect: {x: 2, y: top, w: 4, h: 3}};
-            const layout = {columns: 30, rows: 20, groups: [area], cards: []};
-            const into = down => dropPlaceAt(layout, origin.left + 2 * CELL + 10, origin.top + top * CELL + down);
-            // On the heading strip: the first row of cells.
-            assert.deepEqual(into(5), gridPlace(7, 0, 0));
-            assert.deepEqual(into(groupHead + 10), gridPlace(7, 0, 0));
-            assert.deepEqual(into(groupHead + CELL + 10), gridPlace(7, 0, 1));
-            // A loose cell beside it counts its rows from the top of the canvas.
-            assert.deepEqual(dropPlaceAt(layout, origin.left + 7 * CELL + 10, origin.top + (top + 2) * CELL + 10),
-                gridPlace(null, 7, top + 2));
-        }
+        // A grid place carries the workspace it lands in, as Rust reads it.
+        const area = {id: 7, title: "Work", display_mode: "expanded", workspace: 1, rect: {x: 2, y: 0, w: 4, h: 3}};
+        const layout = {columns: 30, rows: 20, activeWorkspaceId: 1, workspaces: [{id: 1, title: "默认"}],
+            groups: [area], cards: []};
+        const into = down => dropPlaceAt(layout, origin.left + 2 * CELL + 10, origin.top + down);
+        // The heading is drawn inside the first row, so a point on it lands on
+        // the first row of cells — and the row below it is that row's own.
+        assert.deepEqual(into(5), gridPlace(7, 0, 0, 1));
+        assert.deepEqual(into(14 + 10), gridPlace(7, 0, 0, 1));
+        assert.deepEqual(into(14 + CELL + 10), gridPlace(7, 0, 1, 1));
+        // A loose cell beside it counts its rows from the top of the canvas.
+        assert.deepEqual(dropPlaceAt(layout, origin.left + 7 * CELL + 10, origin.top + 2 * CELL + 10),
+            gridPlace(null, 7, 2, 1));
     } finally {
         grid.box = workspace.box;
     }
@@ -69,7 +70,8 @@ test("a drop into an area lands on the row of cells under the pointer, wherever 
 test("resting on a card promises a folder with that card only while the pointer is on it", t => {
     t.mock.timers.enable({apis: ["setTimeout"]});
     const single = (id, x) => ({id, title: `Card ${id}`, span: {w: 1, h: 1}, place: gridPlace(null, x, 0)});
-    show({columns: 12, rows: 6, groups: [], bindings: {}, sync: {}, cards: [single(1, 0), single(2, 1), single(3, 2)]});
+    show({columns: 12, rows: 6, activeWorkspaceId: 1, workspaces: [{id: 1, title: "默认"}],
+        groups: [], bindings: {}, sync: {}, cards: [single(1, 0), single(2, 1), single(3, 2)]});
     const dragged = tileOf(3);
     // Carry the third card from its own cell...
     const pickUp = () => {
@@ -90,7 +92,7 @@ test("resting on a card promises a folder with that card only while the pointer 
     hold(1, 0);
     assert.equal(promised(), undefined);
     pointer("pointerup", dragged, middle(1), middle(0));
-    assert.deepEqual(edits, [{kind: "move", id: 3, place: gridPlace(null, 1, 0)}]);
+    assert.deepEqual(edits, [{kind: "move", id: 3, place: gridPlace(null, 1, 0, 1)}]);
 
     // Resting on the second card as long promises a folder with it instead.
     edits.length = 0;
@@ -191,6 +193,51 @@ test("a drag resting on another workspace's tab switches there, and a release on
         hooks.switchWorkspace = () => false;
         other.remove();
         own.remove();
+        cancelDrag();
+    }
+});
+
+test("a drop carried across workspaces lands in the workspace on show, not the first", t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const workspace = id => ({id, title: `Workspace ${id}`});
+    const tab = id => {
+        const tab = document.createElement("button");
+        tab.className = "qp-workspace-tab";
+        tab.dataset.workspaceId = String(id);
+        panel.body.append(tab);
+        return tab;
+    };
+    const other = tab(2), own = tab(1);
+    hooks.switchWorkspace = id => {
+        shown.layout = {...shown.layout, activeWorkspaceId: id};
+        return true;
+    };
+    // The panel is showing the second workspace; a drag over the first tab
+    // switches there after the wait, and a release on the grid lands in it.
+    const layout = () => ({columns: 12, rows: 6, groups: [], bindings: {}, sync: {}, activeWorkspaceId: 2,
+        workspaces: [workspace(1), workspace(2)],
+        cards: [{id: 1, title: "Card", span: {w: 1, h: 1}, place: {...gridPlace(null, 0, 0), workspace: 2}}]});
+    const onto = over => {
+        document.under = over;
+        pointer("pointermove", over, middle(3), -20);
+    };
+    try {
+        show(layout());
+        const dragged = tileOf(1);
+        pointer("pointerdown", dragged, middle(0), middle(0));
+        // Dwelling on the first workspace's tab brings that workspace on show.
+        onto(own);
+        t.mock.timers.tick(400);
+        assert.equal(shown.layout.activeWorkspaceId, 1);
+        // A release on the grid of the workspace now shown carries that one.
+        document.under = null;
+        pointer("pointermove", dragged, middle(1), middle(0));
+        pointer("pointerup", dragged, middle(1), middle(0));
+        assert.deepEqual(edits, [{kind: "move", id: 1, place: gridPlace(null, 1, 0, 1)}]);
+        assert.deepEqual(feedbacks, []);
+    } finally {
+        hooks.switchWorkspace = () => false;
+        other.remove();
         cancelDrag();
     }
 });

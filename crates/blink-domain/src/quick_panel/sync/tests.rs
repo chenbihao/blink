@@ -707,7 +707,7 @@ fn expanding_on_one_device_lays_out_what_another_appended() {
     // With a single cell there is no way to keep them inside. That is a
     // placement to decide on, and either side can give way.
     let local = project(&edit(&base_local, Edit::SetGroupMode {
-        id: 2, mode: DisplayMode::Expanded, rect: Rect { x: 0, y: 0, w: 1, h: 2 },
+        id: 2, mode: DisplayMode::Expanded, rect: Rect { x: 0, y: 0, w: 1, h: 1 },
     }, None), A);
     let plan = merge(&base, &local, &remote, &BTreeMap::new());
     assert!(matches!(plan.conflicts.as_slice(),
@@ -962,4 +962,45 @@ fn a_card_added_to_a_workspace_another_device_deleted_stays_with_it() {
     assert_eq!(cards.len(), 1);
     assert!(cards.values().all(|card| card.title == "New"));
     merged.validate().unwrap();
+}
+
+#[test]
+fn an_old_format_snapshot_reads_and_a_new_write_is_v3() {
+    // What a build before whole-cell groups wrote: a 4x3 group whose members
+    // sit in the rows below its heading.
+    let rect = Rect { x: 0, y: 0, w: 4, h: 3 };
+    let local = area("Tools", rect);
+    let local = add(&local, file("a.txt"), "A", inside(1, 0, 0));
+    let local = add(&local, file("b.txt"), "B", inside(1, 1, 0));
+    let wire = project(&local, A);
+    // Save it the way the older build did: no display mode, v2 envelope.
+    let mut saved = serde_json::to_value(&wire).unwrap();
+    for group in saved["groups"].as_object_mut().unwrap().values_mut() {
+        group.as_object_mut().unwrap().remove("display_mode");
+    }
+    // The version of the envelope lives in the snapshot wrapper, not here;
+    // what marks this as what an older build wrote is the group's shape.
+    let saved: PortableLayout = serde_json::from_value(saved).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.groups[&format!("{A}-1")].rect, rect);
+    // It reads back with the whole rect, members where they were.
+    let remote = saved.into_local(&Layout::default(), B, None).unwrap();
+    assert_eq!(remote.groups[0].rect, rect);
+    assert_eq!(remote.cards[0].place, inside(1, 0, 0));
+    assert_eq!(remote.cards[1].place, inside(1, 1, 0));
+
+    // What this build writes is v3, and it round-trips.
+    let wire = project(&local, A);
+    let json = serde_json::to_string(&wire).unwrap();
+    assert!(json.contains(r#""display_mode":"expanded""#));
+    let written = saved_from_json(&json);
+    assert_eq!(written.groups[&format!("{A}-1")].rect, rect);
+    let back = written.into_local(&Layout::default(), B, None).unwrap();
+    assert_eq!(back.cards[0].place, inside(1, 0, 0));
+    assert_eq!(back.cards[1].place, inside(1, 1, 0));
+    back.validate().unwrap();
+}
+
+fn saved_from_json(json: &str) -> PortableLayout {
+    serde_json::from_str(json).unwrap()
 }

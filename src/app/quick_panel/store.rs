@@ -862,6 +862,66 @@ mod tests {
     }
 
     #[test]
+    fn an_old_whole_rect_layout_migrates_without_moving_any_card() {
+        // What a build before whole-cell groups wrote: a 4x3 group whose members
+        // sit in the rows below its heading, and a card outside it.
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().into());
+        let target = file("inside");
+        store.edit(0, Edit::CreateGroup {
+            workspace: 1,
+            title: "Work".into(),
+            rect: Rect { x: 2, y: 1, w: 4, h: 3 },
+        }, None).unwrap();
+        for (x, y) in [(0, 0), (1, 0), (0, 1)] {
+            let revision = store.snapshot().layout.as_ref().unwrap().revision;
+            store.edit(revision, Edit::Add {
+                selection: 0,
+                title: "Inside".into(),
+                place: Place::Grid { workspace: 1, group: Some(1), x, y },
+                duplicate: true,
+            }, Some(target.clone())).unwrap();
+        }
+        let revision = store.snapshot().layout.as_ref().unwrap().revision;
+        store.edit(revision, Edit::Add {
+            selection: 0,
+            title: "Outside".into(),
+            place: Place::Grid { workspace: 1, group: None, x: 0, y: 0 },
+            duplicate: true,
+        }, Some(file("outside"))).unwrap();
+        let before = store.snapshot().layout.clone().unwrap();
+        // Save it the way the older build did: v5, with the heading's row.
+        let mut legacy = serde_json::to_value(&before).unwrap();
+        legacy["schema_version"] = serde_json::json!(5);
+        write_json(&directory.path().join("state.json"), &legacy).unwrap();
+        let backup = directory.path().join("state.previous.json");
+        write_json(&backup, &legacy).unwrap();
+
+        let reopened = Store::new(directory.path().into());
+        let layout = reopened.snapshot().layout.clone().unwrap();
+        assert_eq!(layout.schema_version, SCHEMA_VERSION);
+        // The members keep their relative cells; nothing is moved or reflowed.
+        assert_eq!(layout.cards[0].place, Place::Grid { workspace: 1, group: Some(1), x: 0, y: 0 });
+        assert_eq!(layout.cards[1].place, Place::Grid { workspace: 1, group: Some(1), x: 1, y: 0 });
+        assert_eq!(layout.cards[2].place, Place::Grid { workspace: 1, group: Some(1), x: 0, y: 1 });
+        assert_eq!(layout.cards[3].place, Place::Grid { workspace: 1, group: None, x: 0, y: 0 });
+        assert_eq!(layout.groups[0].rect, Rect { x: 2, y: 1, w: 4, h: 3 });
+        // The rows the heading used to take are free again: the third row of
+        // the group holds a card now.
+        let third = reopened.edit(layout.revision, Edit::Add {
+            selection: 0,
+            title: "Fits".into(),
+            place: Place::Grid { workspace: 1, group: Some(1), x: 0, y: 2 },
+            duplicate: true,
+        }, Some(target)).unwrap().layout;
+        assert_eq!(third.cards.last().unwrap().place, Place::Grid { workspace: 1, group: Some(1), x: 0, y: 2 });
+        third.validate().unwrap();
+        // What is on disk is the current version, and so is the backup copy.
+        let saved = std::fs::read_to_string(directory.path().join("state.json")).unwrap();
+        assert!(saved.contains("\"schema_version\": 6"));
+    }
+
+    #[test]
     fn launch_counts_and_sort_orders_never_change_the_layout() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().into());

@@ -23,7 +23,8 @@ import {placeLabel, undoLabel} from "./labels.js";
 import {density} from "./density.js";
 import {hideLabel} from "./name-label.js";
 import {
-    activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members, workspaceView,
+    activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members,
+    wirePlace, workspaceView,
 } from "./layout.js";
 import {attachMenu} from "./menu.js";
 import {matchable, needsMatch} from "./match.js";
@@ -289,9 +290,12 @@ function withWorkspace(edit) {
     return edit;
 }
 
+// Rust reads a grid place's workspace as a u32: `null` would be rejected at
+// the IPC boundary, so every grid place leaves the panel with its workspace.
 function commit(edit, options) {
     const normalized = withWorkspace(edit);
-    return commitLayout((epoch, revision) => editQuickPanel(epoch, revision, normalized), normalized, options);
+    const wire = normalized.place?.kind === "grid" ? {...normalized, place: wirePlace(normalized.place)} : normalized;
+    return commitLayout((epoch, revision) => editQuickPanel(epoch, revision, wire), wire, options);
 }
 
 // Resolves once the commit in flight has landed, so what follows starts from

@@ -330,8 +330,8 @@ fn dissolve_commits_all_members_and_group_removal_together() {
         .unwrap()
         .0;
     assert!(dissolved.groups.is_empty());
-    // The member keeps its cell: group (1,1) + card (1,0) → workspace (2, 2).
-    assert_eq!(dissolved.cards[0].place, grid(2, 2, None));
+    // The member keeps its cell: group (1,1) + card (1,0) → workspace (2, 1).
+    assert_eq!(dissolved.cards[0].place, grid(2, 1, None));
     // One Ctrl+Z restores the group and the member's original place.
     let (back, focus) = dissolved.restored(&layout).unwrap();
     assert_eq!((back.groups.len(), back.cards[0].place, focus), (1, grid(1, 0, Some(group)), Some(2)));
@@ -478,23 +478,27 @@ fn folding_and_expanding_map_between_cells_and_a_list_in_row_order() {
         large.edit(large.revision, Edit::SetGroupMode { id: 1, mode: DisplayMode::Expanded, rect: LARGE }, None).unwrap_err(),
         LayoutError::NoSpace
     );
-    // A wide member keeps its size and takes the first gap that fits it.
-    let wide = Rect { x: 5, y: 0, w: 4, h: 3 };
+    // A wide member keeps its size and takes the first gap that fits it. The
+    // whole rect is cells now, so a 2x4 area holds the 2x2 member and two more.
+    let wide = Rect { x: 5, y: 0, w: 2, h: 4 };
     let mut layout = expanded.edit(expanded.revision, Edit::CreateGroup { workspace: 1, title: "Wide".into(), rect: wide }, None).unwrap().0;
-    for (x, y, span) in [(0, 0, Span::SINGLE), (1, 0, Span { w: 2, h: 2 }), (3, 0, Span::SINGLE), (0, 1, Span::SINGLE)] {
+    for (x, y, span) in [(0, 0, Span::SINGLE), (1, 0, Span { w: 2, h: 2 }), (0, 1, Span::SINGLE)] {
         let next = add(&layout, grid(x, y, Some(7)));
         let id = next.next_id - 1;
-        layout = next.edit(next.revision, Edit::Resize { id, span }, None).unwrap().0;
+        // The 2x2 member fills the only gap a 2x2 can start in; the rest are 1x1.
+        layout = if span == Span::SINGLE {
+            next.edit(next.revision, Edit::Resize { id, span }, None).unwrap().0
+        } else { next };
     }
     let list = layout.edit(layout.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Compact, rect: Rect { x: 5, y: 0, w: 1, h: 1 } }, None).unwrap().0;
-    assert_eq!(inside(&list, 7), [(8, 0), (9, 1), (10, 2), (11, 3)]);
-    let narrow = Rect { x: 5, y: 0, w: 2, h: 4 };
+    assert_eq!(inside(&list, 7), [(8, 0), (9, 1), (10, 2)]);
+    let narrow = Rect { x: 5, y: 0, w: 2, h: 1 };
     assert_eq!(
         list.edit(list.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Expanded, rect: narrow }, None).unwrap_err(),
         LayoutError::NoSpace
     );
     let back = list.edit(list.revision, Edit::SetGroupMode { id: 7, mode: DisplayMode::Expanded, rect: wide }, None).unwrap().0;
-    assert_eq!(back.cards[5..9], layout.cards[5..9]);
+    assert_eq!(back.cards[5..8], layout.cards[5..8]);
     // Nothing in it, nothing to fold.
     let empty = Layout::default().edit(0, Edit::CreateGroup { workspace: 1, title: "Empty".into(), rect: area }, None).unwrap().0;
     assert_eq!(
@@ -738,12 +742,105 @@ fn dissolving_a_group_in_workspace_two_keeps_members_in_workspace_two() {
     // Dissolve.
     let dissolved = layout.edit(layout.revision, Edit::Dissolve { id: group }, None).unwrap().0;
     assert!(dissolved.groups.is_empty());
-    // The member stays in workspace 2.
+    // The member stays in workspace 2 at its own cell: group (0,0) + card (0,0) → (0, 0).
     let member = dissolved.cards.iter().find(|c| c.id == 2).unwrap();
     match member.place {
         Place::Grid { workspace, group: None, x, y } => {
-            assert_eq!((workspace, x, y), (ws2, 0, 1));
+            assert_eq!((workspace, x, y), (ws2, 0, 0));
         }
         _ => panic!("expected a grid place in workspace 2"),
+    }
+}
+
+#[test]
+fn an_area_can_be_one_cell_and_every_member_of_a_group_fills_its_whole_rect() {
+    // A 2x2 group holds four single-cell cards where three used to fit.
+    let mut layout = Layout::default().edit(0, Edit::CreateGroup {
+        workspace: 1,
+        title: "Work".into(),
+        rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+    }, None).unwrap().0;
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let revision = layout.revision;
+        layout = add(&layout, grid(x, y, Some(1)));
+        assert_eq!(layout.cards.len(), (x + y * 2) as usize + 1);
+    }
+    layout.validate().unwrap();
+    assert_eq!(layout.cards.len(), 4);
+
+    // A single row, a single column and a single cell all work.
+    for rect in [Rect { x: 0, y: 0, w: 4, h: 1 }, Rect { x: 0, y: 0, w: 1, h: 4 }, Rect { x: 0, y: 0, w: 1, h: 1 }] {
+        let layout = Layout::default().edit(0, Edit::CreateGroup {
+            workspace: 1,
+            title: "One".into(),
+            rect,
+        }, None).unwrap().0;
+        layout.validate().unwrap();
+        let placed = add(&layout, grid(0, 0, Some(1)));
+        assert_eq!(placed.cards[0].place, grid(0, 0, Some(1)));
+    }
+}
+
+#[test]
+fn dissolving_keeps_every_members_pixels_exactly() {
+    // The acceptance's exact case: group origin (2,1), member at relative (1,2).
+    let mut layout = Layout::default();
+    for (x, y) in [(0, 0), (1, 0), (4, 0)] {
+        layout = add(&layout, grid(x, y, None));
+    }
+    let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: 1,
+        title: "Work".into(),
+        rect: Rect { x: 2, y: 1, w: 2, h: 3 },
+    }, None).unwrap();
+    let group = group.unwrap();
+    let layout = add(&layout, grid(1, 2, Some(group)));
+    let dissolved = layout.edit(layout.revision, Edit::Dissolve { id: group }, None).unwrap().0;
+    let member = dissolved.cards.iter().find(|card| {
+        matches!(card.place, Place::Grid { group: None, x: 3, y: 3, .. })
+    }).unwrap_or_else(|| {
+        panic!("expected the member at workspace (3,3), got {:?}", dissolved.cards);
+    });
+    assert_eq!(dissolved.groups.len(), 0);
+    // One Ctrl+Z puts everything back where it was.
+    let back = dissolved.restored(&layout).unwrap().0;
+    assert_eq!(back.groups.len(), 1);
+    assert_eq!(back.cards.last().unwrap().place, grid(1, 2, Some(group)));
+}
+
+#[test]
+fn a_group_name_may_be_empty_but_a_card_or_workspace_may_not() {
+    // Creating with a blank name stores an empty string, whatever the padding.
+    let layout = Layout::default().edit(0, Edit::CreateGroup {
+        workspace: 1,
+        title: "   ".into(),
+        rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+    }, None).unwrap().0;
+    assert_eq!(layout.groups[0].title, "");
+    layout.validate().unwrap();
+
+    // Clearing a name is a rename like any other, and so is giving one.
+    let named = layout.edit(1, Edit::Rename { id: 1, title: " Work ".into() }, None).unwrap().0;
+    assert_eq!(named.groups[0].title, "Work");
+    let blank = named.edit(2, Edit::Rename { id: 1, title: "\n\t ".into() }, None).unwrap().0;
+    assert_eq!(blank.groups[0].title, "");
+    blank.validate().unwrap();
+
+    // A card or a workspace without a name is still refused.
+    assert_eq!(
+        blank.edit(3, Edit::Rename { id: 2, title: "  ".into() }, None).unwrap_err(),
+        LayoutError::Invalid
+    );
+    assert_eq!(
+        blank.edit(3, Edit::CreateWorkspace { title: " ".into() }, None).unwrap_err(),
+        LayoutError::Invalid
+    );
+
+    // Control characters and over-long names stay refused for a group too.
+    for title in ["a\u{1}b", &"x".repeat(129)] {
+        assert_eq!(
+            blank.edit(blank.revision, Edit::Rename { id: 1, title: title.into() }, None).unwrap_err(),
+            LayoutError::Invalid
+        );
     }
 }

@@ -135,10 +135,11 @@ impl Layout {
     }
 
     /// Move a group's members into the cells of an expanded body, keeping
-    /// their order.
+    /// their order. The whole rect is cells, so even a 1ￗ1 body holds one
+    /// member.
     pub(super) fn expand(&mut self, group: u32, order: &[u32], rect: super::Rect) -> Result<(), super::LayoutError> {
         use super::LayoutError;
-        if !rect.fits(MAX_COLUMNS, MAX_ROWS) || rect.h < 2 {
+        if !rect.fits(MAX_COLUMNS, MAX_ROWS) {
             return Err(LayoutError::NoSpace);
         }
         let members = order
@@ -152,7 +153,7 @@ impl Layout {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let workspace = self.group(group).ok_or(LayoutError::Invalid)?.workspace;
-        let placed = stream(&members, (rect.w, rect.h - 1)).ok_or(LayoutError::NoSpace)?;
+        let placed = stream(&members, (rect.w, rect.h)).ok_or(LayoutError::NoSpace)?;
         for (id, x, y) in placed {
             self.card_mut(id)?.place = Place::Grid {
                 workspace,
@@ -243,13 +244,14 @@ impl Layout {
         let mut placements: Vec<(u32, Place)> = Vec::with_capacity(members.len());
         for (card_id, span) in &members {
             let place = if !is_folded {
-                // Expanded: group.x + card.x, group.y + 1 + card.y
+                // Expanded: group.x + card.x, group.y + card.y — the group's
+                // whole rect is cells, so the heading adds no offset.
                 let card = self.cards.iter().find(|c| c.id == *card_id).unwrap();
                 let Place::Grid { x, y, .. } = card.place else {
                     return Err(LayoutError::Invalid);
                 };
                 let wx = group_rect.x + x;
-                let wy = group_rect.y + 1 + y;
+                let wy = group_rect.y + y;
                 let rect = span.rect(wx, wy);
                 // Check the rect is free (it should be, since we freed the group).
                 let mut free = true;

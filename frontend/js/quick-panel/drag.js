@@ -280,8 +280,8 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
         const {layout, group, card} = drag;
         if (target.rect) {
             const valid = validGroup(layout, target.rect, group.id, group.display_mode);
-            // An area's frame is shorter than its rect; a folder's is the rect.
-            const shown = group.display_mode === "expanded" ? view.groupFrame(target.rect) : target.rect;
+            // An area's frame is its whole rect; a folder's is the rect.
+            const shown = target.rect;
             const drawable = {...shown, w: Math.max(1, shown.w), h: Math.max(1, shown.h)};
             view.showRects([drawable], valid);
             if (valid) {

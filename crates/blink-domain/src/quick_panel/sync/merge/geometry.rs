@@ -88,7 +88,9 @@ pub(super) fn resolve(
             let rect = card.span.rect(*x, *y);
             let nested = group.as_deref().and_then(|group| {
                 let frame = layout.groups.get(group)?.rect;
-                grid.find_space(Some(group), (frame.w, frame.h - 1), rect)
+                // An area's whole rect is cells, so a member may sit in any
+                // row of it, including the first.
+                grid.find_space(Some(group), (frame.w, frame.h), rect)
                     .map(|free| (Some(group.to_owned()), free))
             });
             let (group, rect) = nested.or_else(|| {
@@ -186,7 +188,7 @@ fn reflow(layout: &mut PortableLayout) -> bool {
         .groups
         .iter()
         .filter(|(_, group)| !group.display_mode.folded())
-        .map(|(id, group)| (id.clone(), (group.rect.w, group.rect.h - 1)))
+        .map(|(id, group)| (id.clone(), (group.rect.w, group.rect.h)))
         .collect();
     for (id, body) in areas {
         let list: Vec<_> = members(layout, &id);
@@ -228,8 +230,9 @@ fn bounds(groups: &BTreeMap<String, SharedGroup>, place: &SharedPlace) -> Option
         group: Some(id), ..
     } = place
     {
+        // An area's whole rect is cells; a folder's is its mode's own box.
         let rect = groups.get(id)?.rect;
-        return Some((rect.w, rect.h - 1));
+        return Some((rect.w, rect.h));
     }
     Some((MAX_COLUMNS, MAX_ROWS))
 }

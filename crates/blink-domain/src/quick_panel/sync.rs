@@ -14,9 +14,11 @@ use super::{
     Workspace, target,
 };
 
-/// Version 2 added a group's display mode. Devices still share it with the
-/// builds that add workspaces, so it must stay readable across them.
-pub const FORMAT_VERSION: u32 = 2;
+/// Version 3 gave an expanded group its whole rect as cells, so its members
+/// may fill every row of it. Devices still share the older formats: v1/v2 are
+/// read and their groups simply open with the rows their headings used to take
+/// free again, and rewritten in this format at the next upload.
+pub const FORMAT_VERSION: u32 = 3;
 /// Snapshots written before folders existed. They upgrade in memory and are
 /// rewritten in the current format at the next upload.
 pub const FIRST_FORMAT_VERSION: u32 = 1;

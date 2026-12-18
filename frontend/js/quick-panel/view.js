@@ -1,10 +1,10 @@
 import {getCurrentWindow} from "../shared/tauri.js";
 import {renderIcon} from "../shared/icon.js";
 import {
-    activeWorkspace, canvasSize, CELL, dockCards, groupHead, inFolder, isFolder, MAX_WORKSPACES,
-    positionRect, setGroupHead, shownMembers, workspaceView,
+    activeWorkspace, canvasSize, CELL, dockCards, inFolder, isFolder, MAX_WORKSPACES,
+    positionRect, shownMembers, workspaceView,
 } from "./layout.js";
-import {CARD_ART, density, DOCK_ICON_GAP, iconSize, narrowBelow, setDensity} from "./density.js";
+import {density, DOCK_ICON_GAP, GRID_ICON, iconSize, narrowBelow, setDensity} from "./density.js";
 import {matchable} from "./match.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
@@ -243,16 +243,6 @@ function renderDensity() {
     if (caption) caption.textContent = tr("iconSize");
 }
 
-// An area's heading may be sized by a calc(); only a laid-out box resolves it.
-function headingHeight() {
-    const probe = document.createElement("div");
-    probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;height:var(--qp-group-head)";
-    grid.append(probe);
-    const pixels = probe.getBoundingClientRect().height;
-    probe.remove();
-    return pixels;
-}
-
 function renderWorkspaces(rawLayout, activeId, locked) {
     if (!workspacesNav || !workspaceTabs || !workspaceAdd) return;
     workspacesNav.setAttribute("aria-label", tr("workspaces"));
@@ -314,8 +304,8 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
     grid.replaceChildren();
     updateCanvas();
     if (layout) {
-        // An area's cells begin under its heading. The token follows the density.
-        setGroupHead(headingHeight());
+        // An area's whole rect is cells: the heading is drawn inside the first
+        // row, and every row of the rect is a place for a member.
         const bodies = new Map();
         for (const group of layout.groups) {
             const frame = position(document.createElement("section"), group.rect);
@@ -324,7 +314,7 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
                 continue;
             }
             frame.classList.add("qp-group");
-            const header = button(group.title, null);
+            const header = button(group.title || tr("unnamedGroup"), null);
             header.dataset.object = group.id;
             header.dataset.group = group.id;
             header.className = "qp-group-heading";
@@ -384,7 +374,7 @@ function artwork(card, layout, className = "qp-card-art") {
     art.append(fallback);
     if (target && target.kind !== "web") {
         // A micro cell is a quarter of the art, under either icon file at any scale.
-        const side = className === "qp-card-art" ? CELL * CARD_ART : 0;
+        const side = className === "qp-card-art" ? CELL * GRID_ICON : 0;
         img.src = iconUrl(targetLocation(target)) + "?size=" + iconSize(side);
         art.append(img);
     }
@@ -435,7 +425,8 @@ function folder(frame, group, layout, failed, opening, usage) {
         for (const card of cards.slice(0, 4)) preview.append(artwork(card, layout, "qp-micro-cell"));
         return preview;
     };
-    const label = tr("folderOpen", {title: group.title, count: list.length});
+    const label = group.title ? tr("folderOpen", {title: group.title, count: list.length})
+        : tr("folderOpenUnnamed", {count: list.length});
     if (group.display_mode === "compact") {
         const tile = button(group.title, null, false);
         tile.className = "qp-card qp-folder-tile";
@@ -499,7 +490,7 @@ export const groupNode = id => grid.querySelector(`[data-object="${id}"]`);
 
 export function renderDock(layout, failed, opening) {
     const cards = layout ? dockCards(layout) : [];
-    const slotWidth = CELL * CARD_ART + DOCK_ICON_GAP;
+    const slotWidth = CELL * GRID_ICON + DOCK_ICON_GAP;
     const available = Math.max(1, Math.floor((row.clientWidth - 2) / slotWidth));
     const next = cards.length > available ? Math.max(0, available - 1) : available;
     if (next === capacity) return;
@@ -622,9 +613,6 @@ function mark(rects, valid, className = "") {
         grid.append(marker);
     }
 }
-
-/** An area's rect as its frame is drawn: the heading strip and its rows of cells, without the strip left below. */
-export const groupFrame = rect => ({...rect, h: rect.h - 1 + groupHead / CELL});
 
 export function showRects(rects, valid, className = "") {
     clearPreview();
