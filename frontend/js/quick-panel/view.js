@@ -8,7 +8,7 @@ import {density, DOCK_ICON, DOCK_ICON_GAP, GRID_ICON, iconSize, narrowBelow, set
 import {matchable} from "./match.js";
 import {tr} from "./strings.js";
 import {iconUrl, targetLocation} from "./targets.js";
-import {holdLabels, releaseLabels, setLabel} from "./name-label.js";
+import {hideLabel, holdLabels, releaseLabels, setLabel} from "./name-label.js";
 import {groupName} from "./labels.js";
 
 export const byId = id => document.getElementById(id);
@@ -275,6 +275,9 @@ function renderWorkspaces(rawLayout, activeId, locked) {
  * the dock (0.31.17 — rebuilding it flashed the row for a frame).
  */
 export function render(rawLayout, locked, failed, opening, usage, activeWorkspaceId = null, skipDock = false) {
+    // The board is about to be new nodes. A name on show was put next to the old ones, and
+    // may stand over the text of one of them: it goes, and that text comes back.
+    hideLabel();
     const layout = workspaceView(rawLayout, activeWorkspaceId);
     renderedLayout = layout;
     const active = document.activeElement;
@@ -404,6 +407,9 @@ export function cardButton(card, layout, failed, opening) {
     const control = button(said, null, false);
     control.className = "qp-card";
     control.dataset.object = card.id;
+    // Where the card shows its name, the panel's name for it stands over that name, when the
+    // name is cut off (name-label.js); where it shows none, as in the Dock, it is said beside it.
+    control.dataset.labelOver = "";
     control.draggable = false;
     if (opening.has(card.id)) control.setAttribute("aria-busy", "true");
     const name = document.createElement("span");
@@ -527,6 +533,8 @@ export function renderDock(layout, failed, opening) {
     if (next === capacity) return;
     capacity = next;
     const current = document.activeElement?.closest(".qp-dock-slot")?.querySelector("[data-object]");
+    // The Dock's cards are new nodes too: a name on show for one of the old ones goes.
+    hideLabel();
     dock.replaceChildren();
     overflow.replaceChildren();
     for (const card of cards) {

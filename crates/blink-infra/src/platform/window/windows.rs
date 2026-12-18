@@ -1024,13 +1024,26 @@ pub fn on_focused(focused: bool) {
 /// DWMWCP_ROUND = 2，让系统 DWM 绘制圆角，与 CSS border-radius 同步，
 /// 避免窗口四角露出不透明背景。
 pub fn enable_rounded_corners(hwnd: HWND) {
-    // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
-    let pref: u32 = 2; // DWMWCP_ROUND
+    set_corner_preference(hwnd, 2);
+}
+
+/// 明确不要系统圆角（Windows 11+）。Win10 不支持此 API，静默忽略。
+///
+/// 给页面自己裁四角的透明窗口用：工作台的页面与磨砂层按同一个半径裁切，窗口却留着
+/// `WS_CAPTION` / `WS_THICKFRAME`（tao 的无边框做法），系统默认仍会按它自己的 8px 圆角
+/// 给整个窗口画一圈半透明窗框。页面的圆角比它多切掉的四个角里就露出这圈窗框。只设
+/// `DWMWA_BORDER_COLOR` 去不掉它，要整个偏好关掉（0.31.21 实机确认）。
+pub fn disable_rounded_corners(hwnd: HWND) {
+    set_corner_preference(hwnd, 1);
+}
+
+/// DWMWA_WINDOW_CORNER_PREFERENCE = 33；偏好值 DWMWCP_DONOTROUND = 1，DWMWCP_ROUND = 2。
+fn set_corner_preference(hwnd: HWND, preference: u32) {
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const u32 as *const _,
+            &preference as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
     }

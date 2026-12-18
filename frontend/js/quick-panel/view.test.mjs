@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import {test} from "node:test";
 import {installPanel} from "./panel-test-support.mjs";
 
@@ -73,4 +74,19 @@ test("with nothing to land on, the keyboard goes to what comes first on the boar
     byId("grid").querySelector('[data-object="5"]').focus();
     view.focusObject(null);
     assert.equal(document.activeElement.dataset.object, "3");
+});
+
+test("the window's corners are a number of their own, apart from the frames inside it", () => {
+    const sheet = readFileSync(new URL("../../css/views/quick-panel.css", import.meta.url), "utf8");
+    // Set in plain pixels: the glass layer under the page is cut to the same number, which it
+    // keeps in Rust, where a test compares the two.
+    assert.match(sheet, /:root \{[^}]*--qp-window-radius: \d+px;/s);
+    assert.match(sheet, /\.qp-window \{[^}]*border-radius: var\(--qp-window-radius\);/s);
+    // What is inside the window — an area, a folder, a dialog, a notice — keeps to the theme's token.
+    for (const block of [".qp-group::before {", ".qp-folder::before {", ".qp-dialog {", ".qp-feedback {"]) {
+        const body = sheet.slice(sheet.indexOf(block), sheet.indexOf("}", sheet.indexOf(block)));
+        assert.match(body, /border-radius: var\(--qp-frame-radius\)/, block);
+        assert.doesNotMatch(body, /--qp-window-radius/, block);
+    }
+    assert.equal(sheet.match(/var\(--qp-window-radius\)/g).length, 1, "the window alone is cut to it");
 });

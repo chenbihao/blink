@@ -470,7 +470,10 @@ fn build(app: &AppHandle, anchor: Option<(i32, i32)>) -> tauri::Result<WebviewWi
         .drag_and_drop(false)
         .build()?;
     if let Ok(hwnd) = window.hwnd() {
-        crate::infra::platform::window::enable_rounded_corners(windows::Win32::Foundation::HWND(
+        // 四角只由页面和磨砂层来画。窗口留着 WS_CAPTION / WS_THICKFRAME（tao 的无边框做法），
+        // 系统的圆角偏好会给整个窗口画一圈半透明窗框，从页面圆角比系统圆角多切掉的四个角里
+        // 露出来（0.31.21 实机确认）。
+        crate::infra::platform::window::disable_rounded_corners(windows::Win32::Foundation::HWND(
             hwnd.0 as _,
         ));
     }

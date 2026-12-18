@@ -11,6 +11,11 @@
     --qp-dock-h: 56px;
     --qp-sidebar-width: 192px;
     --qp-gutter: var(--space-lg);
+    /* The corners of the window itself, and nothing inside it. The page and the native glass
+       under it are both cut to this one number, which the glass layer keeps in Rust
+       (main_glass.rs, where a test compares the two); the frames inside — an area's, a
+       folder's, a dialog's, a notice's — follow the theme's token instead. */
+    --qp-window-radius: 16px;
     --qp-frame-radius: var(--radius-lg);
     --qp-control-radius: var(--radius-md);
     --qp-toolbar-control: 32px;
@@ -89,7 +94,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     padding: var(--qp-gutter);
     position: relative;
     overflow: hidden;
-    border-radius: var(--qp-frame-radius);
+    border-radius: var(--qp-window-radius);
     background: var(--bg-glass);
     box-shadow: inset 0 0 0 1px var(--qp-line);
 }
@@ -992,6 +997,9 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     overflow: visible;
     pointer-events: none;
 }
+/* A card's name on show stands over the card's own text. That text keeps its room and goes out
+   of sight until the name goes; the card stays where the pointer is, under the name. */
+.qp-card.qp-name-shown :is(.qp-card-name, .qp-card-state) { visibility: hidden; }
 
 /* Inline rename */
 .qp-inline-input {

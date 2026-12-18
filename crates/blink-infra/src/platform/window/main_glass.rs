@@ -39,7 +39,7 @@ enum Surface {
     Main,
     /// `.context-menu`，`--radius-md`
     ContextMenu,
-    /// `.qp-window`，`--radius-lg`
+    /// `.qp-window`，`--qp-window-radius`
     QuickPanel,
 }
 
@@ -455,6 +455,53 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn the_panel_glass_is_cut_to_the_corners_the_page_draws() {
+        let css = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../frontend/css/views/quick-panel.css"
+        ))
+        .expect("the workbench's stylesheet is in the repository");
+        let radius = css
+            .split("--qp-window-radius:")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .and_then(|value| value.trim().strip_suffix("px"))
+            .and_then(|pixels| pixels.parse::<f32>().ok());
+        // 页面与磨砂层都铺满整个客户区：页面圆角比磨砂层更圆，页面之外会露出裸磨砂；
+        // 磨砂层更圆，则会从磨砂层里透出桌面。
+        assert_eq!(radius, Some(Surface::QuickPanel.radius()));
+    }
+
+    #[test]
+    #[ignore = "asks DWM for the corner preference it keeps, which Windows 11 alone does"]
+    fn a_window_can_be_left_to_draw_its_own_corners() {
+        use super::super::windows::{disable_rounded_corners, enable_rounded_corners};
+        use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetWindowAttribute};
+
+        let probe = Probe(vec![hidden_window(w!("blink corners"), 200, 200)]);
+        let hwnd = probe.0[0];
+        let kept = || {
+            let mut value: u32 = 0;
+            unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &mut value as *mut u32 as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .ok()
+            .expect("Windows 11 keeps a corner preference for a window");
+            value
+        };
+        // 主窗口等仍由系统画圆角；工作台的窗口明确不要，四角只由页面和磨砂层来画。
+        enable_rounded_corners(hwnd);
+        assert_eq!(kept(), 2);
+        disable_rounded_corners(hwnd);
+        assert_eq!(kept(), 1);
     }
 
     #[test]
