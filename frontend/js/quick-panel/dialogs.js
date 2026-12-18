@@ -1,8 +1,8 @@
 import * as view from "./view.js";
 import {editInline} from "./inline-edit.js";
-import {action, control, number, option, text} from "./controls.js";
+import {action, control, option, text} from "./controls.js";
 import {
-    dissolvePlan, dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, modeCandidate,
+    dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, modeCandidate,
     previewCard, SINGLE,
 } from "./layout.js";
 import {placeLabel} from "./labels.js";
@@ -383,50 +383,9 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
         return Promise.resolve(false);
     }
 
-    /** Every member keeps or finds a cell, so the group dissolves without asking. */
+    /** Dissolve a group: the host places every member on the grid. */
     function dissolve(group, at) {
-        const {rest, outside, members, placements, valid} = dissolvePlan(state().layout, group);
-        const edit = {kind: "dissolve", id: group.id, placements};
-        const options = {focus: members[0]?.id};
-        if (valid) return commit(edit, options);
-        // Some members have nowhere to go: let the user place each one.
-        openPopover({
-            anchor: at ?? nodeOf(group.id), title: tr("dissolve"),
-            avoid: view.previewNodes(),
-            onClose: () => view.clearPreview(),
-            build({body, message, confirm}) {
-                text(tr("dissolveCount", {count: members.length}), body);
-                const fields = members.map(card => {
-                    const set = document.createElement("fieldset");
-                    const legend = document.createElement("legend");
-                    legend.textContent = card.title;
-                    set.append(legend);
-                    body.append(set);
-                    return {card, x: number(tr("column"), placements[card.id].x + 1, 1, rest.columns, set),
-                        y: number(tr("row"), placements[card.id].y + 1, 1, rest.rows, set)};
-                });
-                const save = confirm(() => commit(edit, options));
-                function update() {
-                    const checked = {...rest, cards: [...outside]};
-                    let ok = true;
-                    for (const {card, x, y} of fields) {
-                        const place = gridPlace(null, x.valueAsNumber - 1, y.valueAsNumber - 1);
-                        placements[card.id] = place;
-                        ok = Number.isInteger(place.x) && Number.isInteger(place.y)
-                            && previewCard(checked, place, card.span).valid && ok;
-                        checked.cards.push({...card, place});
-                    }
-                    view.showRects(fields.map(({card}) => ({...placements[card.id], ...card.span}))
-                        .filter(rect => Number.isFinite(rect.x) && Number.isFinite(rect.y)), ok);
-                    message.textContent = ok ? "" : tr("dissolveSpace");
-                    save.disabled = !ok;
-                    keepClear(view.previewNodes());
-                }
-                for (const {x, y} of fields) [x, y].forEach(field => field.addEventListener("input", update));
-                update();
-            },
-        });
-        return Promise.resolve(false);
+        return commit({kind: "dissolve", id: group.id}, {focus: null});
     }
 
     /**

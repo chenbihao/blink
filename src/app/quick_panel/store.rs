@@ -725,10 +725,7 @@ mod tests {
             place: Place::Grid { workspace: 1, group: Some(1), x: 0, y: 0 },
             duplicate: false,
         }, Some(file("inside"))).unwrap().layout;
-        let dissolved = store.edit(2, Edit::Dissolve {
-            id: 1,
-            placements: [(2, Place::Grid { workspace: 1, group: None, x: 0, y: 0 })].into(),
-        }, None).unwrap().layout;
+        let dissolved = store.edit(2, Edit::Dissolve { id: 1 }, None).unwrap().layout;
         assert!(dissolved.groups.is_empty());
         let commit = store.undo(dissolved.revision).unwrap();
         assert_eq!(commit.reverted, Some(UndoInfo { kind: UndoKind::Dissolve, count: 1 }));

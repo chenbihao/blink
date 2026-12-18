@@ -252,9 +252,9 @@ pub enum Edit {
         mode: DisplayMode,
         rect: Rect,
     },
+    /// Remove a group and place every member on the grid in one edit.
     Dissolve {
         id: u32,
-        placements: HashMap<u32, Place>,
     },
     CreateWorkspace {
         title: String,
@@ -703,40 +703,8 @@ impl Layout {
                 group.display_mode = mode;
                 Some(id)
             }
-            Edit::Dissolve { id, placements } => {
-                let index = next
-                    .groups
-                    .iter()
-                    .position(|g| g.id == id)
-                    .ok_or(LayoutError::Invalid)?;
-                let group_ws = next.groups.remove(index).workspace;
-                let mut updated = 0;
-                for card in &mut next.cards {
-                    if matches!(card.place, Place::Grid { group: Some(group), .. } if group == id) {
-                        let place = *placements.get(&card.id).ok_or(LayoutError::Invalid)?;
-                        let Place::Grid {
-                            workspace,
-                            group: None,
-                            x,
-                            y,
-                        } = place
-                        else {
-                            return Err(LayoutError::Invalid);
-                        };
-                        let target_ws = if workspace == 0 { group_ws } else { workspace };
-                        card.place = Place::Grid {
-                            workspace: target_ws,
-                            group: None,
-                            x,
-                            y,
-                        };
-                        updated += 1;
-                    }
-                }
-                if updated != placements.len() {
-                    return Err(LayoutError::Invalid);
-                }
-                None
+            Edit::Dissolve { id } => {
+                next.dissolve_group(id)?
             }
             Edit::CreateWorkspace { title } => {
                 if next.workspaces.len() >= MAX_WORKSPACES {

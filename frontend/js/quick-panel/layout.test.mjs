@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {
-    activeWorkspace, areaPlace, canvasSize, CELL, dissolvePlan, dockPlace, dropOutcome, expandPlan, folderPlace,
+    activeWorkspace, areaPlace, canvasSize, CELL, dockPlace, dropOutcome, expandPlan, folderPlace,
     folderSlot, gridPlace, groupHead, members, modeCandidate, shownMembers, SINGLE, stackCandidate, stream,
     validGroup, workspaceView,
 } from "./layout.js";
@@ -28,40 +28,6 @@ test("offscreen cards and groups remain reachable at their occupied extents", ()
 test("manual expansion affects only the placement preview", () => {
     assert.deepEqual(canvasSize(layout, narrow, {rows: 10}), {columns: 9, rows: 10});
     assert.deepEqual(canvasSize(layout, narrow, {}), {columns: 9, rows: 4});
-});
-
-test("dissolving only asks for positions when a member has nowhere to go", () => {
-    const grouped = {
-        ...layout,
-        groups: [{id: 1, title: "Work", rect: {x: 0, y: 0, w: 3, h: 3}}],
-        cards: [
-            {id: 1, title: "A", span: {w: 1, h: 1}, place: gridPlace(1, 0, 0)},
-            {id: 2, title: "B", span: {w: 1, h: 1}, place: gridPlace(1, 1, 0)},
-            {id: 3, title: "C", span: {w: 1, h: 1}, place: gridPlace(null, 5, 5)},
-        ],
-    };
-    const free = dissolvePlan(grouped, grouped.groups[0]);
-    assert.equal(free.valid, true);
-    assert.deepEqual(free.outside.map(card => card.id), [3]);
-    // Members keep the cells they occupied inside the group.
-    assert.deepEqual(free.placements, {1: gridPlace(null, 0, 1), 2: gridPlace(null, 1, 1)});
-
-    // In a consistent layout every member's cell is free once the frame is
-    // gone. The fallback only matters for a layout that is already overlapped.
-    const jammed = {
-        columns: 2, rows: 2,
-        groups: [{id: 1, title: "Work", rect: {x: 0, y: 0, w: 2, h: 2}}],
-        cards: [
-            {id: 1, title: "A", span: {w: 2, h: 1}, place: gridPlace(1, 0, 0)},
-            {id: 2, title: "B", span: {w: 1, h: 1}, place: gridPlace(1, 0, 0)},
-            {id: 3, title: "C", span: {w: 1, h: 1}, place: gridPlace(null, 0, 0)},
-            {id: 4, title: "D", span: {w: 1, h: 1}, place: gridPlace(null, 1, 0)},
-        ],
-    };
-    const stuck = dissolvePlan(jammed, jammed.groups[0]);
-    assert.equal(stuck.valid, false);
-    // The larger member claims the only row; the other falls back to its own cell.
-    assert.deepEqual(stuck.placements, {1: gridPlace(null, 0, 1), 2: gridPlace(null, 0, 1)});
 });
 
 test("only a drop that needs a decision comes back as anything but direct", () => {
@@ -252,19 +218,4 @@ test("a folder is exactly as large as its mode and its members move with it", ()
     assert.equal(validGroup(full, {x: 6, y: 2, w: 2, h: 2}, 2, "large"), true);
     assert.equal(validGroup(full, {x: 6, y: 0, w: 2, h: 2}, 2, "large"), false);
     assert.equal(validGroup(full, {x: 4, y: 0, w: 1, h: 1}, 2, "compact"), true);
-});
-
-test("dissolving a folder streams its members out from where it stood", () => {
-    const folder = {title: "Tools", id: 1, rect: {x: 2, y: 1, w: 2, h: 2}, display_mode: "large"};
-    const layout = {columns: 6, rows: 8, groups: [folder], cards: [
-        at(1, 1, 0, 0), at(2, 1, 1, 0), at(3, 1, 2, 0, {w: 2, h: 1}),
-        at(4, null, 4, 1), at(5, null, 0, 1), at(6, null, 1, 1),
-    ]};
-    const plan = dissolvePlan(layout, folder);
-    assert.equal(plan.valid, true);
-    assert.deepEqual(plan.members.map(card => card.id), [1, 2, 3]);
-    // No room left to the right of the wide one on that row, so it drops to the
-    // row below at the folder's column rather than jumping to the free cells at the far left.
-    assert.deepEqual(plan.placements, {1: gridPlace(null, 2, 1), 2: gridPlace(null, 3, 1), 3: gridPlace(null, 2, 2)});
-    assert.deepEqual(plan.outside.map(card => card.id), [4, 5, 6]);
 });

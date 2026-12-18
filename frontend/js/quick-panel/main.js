@@ -565,7 +565,7 @@ function menuItems(id, event) {
                 // An empty area has nothing to put in a folder.
                 ...(members(layout, group).length ? [item("foldFolder", () => dialogs.fold(group, at))] : []),
             ]),
-            item("dissolve", () => dialogs.dissolve(group, at), true),
+            item("dissolve", () => dialogs.dissolve(group, at)),
         ];
     }
     const wsTab = event.target.closest?.(".qp-workspace-tab");

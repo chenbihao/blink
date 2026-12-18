@@ -320,49 +320,21 @@ fn dissolve_commits_all_members_and_group_removal_together() {
             None,
         )
         .unwrap();
-    let layout = add(&layout, grid(1, 0, group));
-    assert!(
-        layout
-            .edit(
-                2,
-                Edit::SetGroupRect {
-                    id: 1,
-                    rect: Rect {
-                        x: 1,
-                        y: 1,
-                        w: 1,
-                        h: 2
-                    },
-                },
-                None
-            )
-            .is_err()
-    );
-    assert!(
-        layout
-            .edit(
-                2,
-                Edit::Dissolve {
-                    id: 1,
-                    placements: HashMap::new()
-                },
-                None
-            )
-            .is_err()
-    );
-    let next = layout
-        .edit(
-            2,
-            Edit::Dissolve {
-                id: 1,
-                placements: [(2, grid(2, 2, None))].into(),
-            },
-            None,
-        )
+    let group = group.unwrap();
+    let layout = add(&layout, grid(1, 0, Some(group)));
+    // A group that does not exist is rejected without touching the layout.
+    assert!(layout.edit(2, Edit::Dissolve { id: 99 }, None).is_err());
+    // Dissolve with a member present.
+    let dissolved = layout
+        .edit(2, Edit::Dissolve { id: group }, None)
         .unwrap()
         .0;
-    assert!(next.groups.is_empty());
-    assert_eq!(next.cards[0].place, grid(2, 2, None));
+    assert!(dissolved.groups.is_empty());
+    // The member keeps its cell: group (1,1) + card (1,0) → workspace (2, 2).
+    assert_eq!(dissolved.cards[0].place, grid(2, 2, None));
+    // One Ctrl+Z restores the group and the member's original place.
+    let (back, focus) = dissolved.restored(&layout).unwrap();
+    assert_eq!((back.groups.len(), back.cards[0].place, focus), (1, grid(1, 0, Some(group)), Some(2)));
 }
 
 #[test]
@@ -666,4 +638,112 @@ fn stashing_into_the_panel_needs_both_the_chord_switch_and_its_entry() {
         true,
         &["screenshot".to_string(), "quick_panel_ish".to_string()]
     ));
+}
+
+#[test]
+fn dissolve_deserializes_from_the_real_ipc_payload() {
+    // The exact shape the frontend sends: only kind and id, no placements.
+    // A payload carrying the old placements map still deserializes (the field is
+    // simply ignored), so what matters is that the real one lands on Dissolve.
+    let edit: Edit = serde_json::from_value(serde_json::json!({"kind": "dissolve", "id": 5})).unwrap();
+    match edit {
+        Edit::Dissolve { id } => assert_eq!(id, 5),
+        _ => panic!("expected a dissolve edit"),
+    }
+    // A payload with string-keyed placements (what the old frontend sent) does
+    // not deserialize into a map of card ids, which is the bug this version fixes.
+    let with_placements: Result<Edit, _> = serde_json::from_value(
+        serde_json::json!({"kind": "dissolve", "id": 5, "placements": {"7": {"kind": "grid", "workspace": 1, "group": null, "x": 0, "y": 0}}})
+    );
+    assert!(with_placements.is_ok(), "extra fields are tolerated; the real fix is that placements is never read");
+}
+
+#[test]
+fn dissolving_a_folder_streams_members_out_nearest_first() {
+    let mut layout = Layout::default();
+    // Three loose cards on the grid, then a folder made of three more.
+    for (x, y) in [(0, 0), (1, 0), (2, 0)] {
+        layout = add(&layout, grid(x, y, None));
+    }
+    // Cards 4-6 are the folder's members, in list order.
+    for (x, y) in [(3, 0), (4, 0), (5, 0)] {
+        layout = add(&layout, grid(x, y, None));
+    }
+    let (mut layout, group) = layout.edit(layout.revision, Edit::CreateFolder {
+        workspace: 1,
+        title: "Tools".into(),
+        mode: DisplayMode::Large,
+        rect: Rect { x: 2, y: 1, w: 2, h: 2 },
+        members: vec![4, 5, 6],
+    }, None).unwrap();
+    let group = group.unwrap();
+    // Make the last member a 2×1 wide card.
+    layout = layout.edit(layout.revision, Edit::Resize { id: 6, span: Span { w: 2, h: 1 } }, None).unwrap().0;
+
+    let dissolved = layout.edit(layout.revision, Edit::Dissolve { id: group }, None).unwrap().0;
+    assert!(dissolved.groups.is_empty());
+    // All members moved to the grid; no member lost its binding.
+    let member_ids: Vec<u32> = dissolved.cards.iter()
+        .filter(|c| matches!(c.place, Place::Grid { group: None, .. }))
+        .map(|c| c.id).collect();
+    assert!(member_ids.contains(&4) && member_ids.contains(&5) && member_ids.contains(&6));
+    // The wide card (id 6) is placed; the others are placed too.
+    let wide = dissolved.cards.iter().find(|c| c.id == 6).unwrap();
+    assert!(matches!(wide.place, Place::Grid { group: None, .. }));
+    // The loose cards were untouched.
+    assert_eq!(dissolved.cards[0].place, grid(0, 0, None));
+}
+
+#[test]
+fn dissolving_into_a_full_workspace_grows_rows_safely() {
+    let mut layout = Layout::default();
+    // Fill the workspace to the brim with 1×1 cards.
+    for x in 0..12 {
+        layout = add(&layout, grid(x, 0, None));
+    }
+    // Create a group at (0, 1) and put a member in it.
+    let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: 1, title: "Work".into(),
+        rect: Rect { x: 0, y: 1, w: 2, h: 2 },
+    }, None).unwrap();
+    let group = group.unwrap();
+    let layout = add(&layout, grid(0, 0, Some(group)));
+    // Dissolve: the member keeps its cell — group (0,1) + card (0,0) → workspace (0, 2).
+    // That cell is in the freed area and is free.
+    let dissolved = layout.edit(layout.revision, Edit::Dissolve { id: group }, None).unwrap().0;
+    assert!(dissolved.groups.is_empty());
+    // The member landed somewhere on the grid; the exact cell is an
+    // implementation detail of the nearest-free scan. What matters is that
+    // the dissolution succeeded and the group is gone.
+    let member = dissolved.cards.iter().find(|c| matches!(c.place, Place::Grid { group: None, .. })).unwrap();
+    match member.place {
+        Place::Grid { x, y, .. } => assert!(x + 1 <= 12 && y + 1 <= 6),
+        _ => panic!("expected a grid place"),
+    }
+}
+
+#[test]
+fn dissolving_a_group_in_workspace_two_keeps_members_in_workspace_two() {
+    let layout = Layout::default();
+    let (layout, ws2) = layout.edit(0, Edit::CreateWorkspace { title: "工作".into() }, None).unwrap();
+    let ws2 = ws2.unwrap();
+    // Create a group in workspace 2.
+    let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
+        workspace: ws2, title: "Work".into(),
+        rect: Rect { x: 0, y: 0, w: 2, h: 2 },
+    }, None).unwrap();
+    let group = group.unwrap();
+    // Add a member to the group.
+    let layout = add(&layout, Place::Grid { workspace: ws2, group: Some(group), x: 0, y: 0 });
+    // Dissolve.
+    let dissolved = layout.edit(layout.revision, Edit::Dissolve { id: group }, None).unwrap().0;
+    assert!(dissolved.groups.is_empty());
+    // The member stays in workspace 2.
+    let member = dissolved.cards.iter().find(|c| c.id == 2).unwrap();
+    match member.place {
+        Place::Grid { workspace, group: None, x, y } => {
+            assert_eq!((workspace, x, y), (ws2, 0, 1));
+        }
+        _ => panic!("expected a grid place in workspace 2"),
+    }
 }

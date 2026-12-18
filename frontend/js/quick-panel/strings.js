@@ -134,8 +134,6 @@ const labels = {
     expand: ["向下扩展网格", "Extend grid down"], expandRight: ["向右扩展网格", "Extend grid right"],
     noSpace: ["此处无法放置，请选择其他位置。", "Choose another position. This one does not fit."],
     restorePosition: ["原位置已被占用，请为快捷方式选择位置。", "The original position is occupied. Choose another."],
-    dissolveCount: ["将 {count} 个快捷方式移到未分组网格。", "Move {count} shortcuts to the ungrouped grid."],
-    dissolveSpace: ["请为每张卡片选择无冲突的位置。", "Choose a free position for each shortcut."],
     recovery: ["布局读取失败。可查看上一版布局并恢复备份。", "Layout could not be read. You can view and restore the previous layout."],
     unreadable: ["无法读取布局。请检查工作台数据后重启 Blink。", "The layout is unreadable. Check the Workbench data and restart Blink."],
     newer: ["此布局需要更新版本的 Blink。", "This layout requires a newer version of Blink."],

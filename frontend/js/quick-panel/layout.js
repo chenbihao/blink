@@ -224,28 +224,6 @@ export function expandPlan(layout, group, rect) {
 }
 
 /**
- * The first free cell for a size, reading outward from `from`: the columns
- * from the origin's to the right edge, in its row and the rows below; then
- * the columns to the left of it; then the rows above.
- */
-export function freeFrom(layout, span, from) {
-    const free = (x, y) => previewCard(layout, gridPlace(null, x, y), span).valid;
-    const start = Math.max(0, from.x);
-    const last = layout.rows - span.h; // the lowest row the size still fits in
-    const top = Math.min(Math.max(0, from.y), last + 1);
-    const scan = (rows, fromX, toX) => {
-        for (const y of rows) {
-            for (let x = fromX; x + span.w <= toX; x++) if (free(x, y)) return gridPlace(null, x, y);
-        }
-        return null;
-    };
-    const below = Array.from({length: Math.max(0, last + 1 - top)}, (_, index) => top + index);
-    const above = Array.from({length: top}, (_, index) => top - 1 - index);
-    return scan(below, start, layout.columns) ?? scan(below, 0, start)
-        ?? scan(above, start, layout.columns) ?? scan(above, 0, start);
-}
-
-/**
  * The folder stacking a dragged card onto `target` makes. The target keeps its
  * cell where it can: a 2×2 folder is tried in the four positions that keep
  * the target inside, then a 1×1 one on the target's own cell.
@@ -329,31 +307,6 @@ export function groupCandidate(layout, viewport) {
         if (candidate) return candidate;
     }
     return {x: viewport.x, y: viewport.y, w: 3, h: 3};
-}
-
-/**
- * Where each member goes when a group is dissolved. An area's members keep
- * the cells they had. A folder's stream out from where it stood, each at its
- * own size.
- */
-export function dissolvePlan(layout, group) {
-    const list = members(layout, group);
-    const outside = layout.cards.filter(card => card.place.group !== group.id);
-    const rest = {...layout, groups: layout.groups.filter(item => item.id !== group.id), cards: [...outside]};
-    const folder = isFolder(group);
-    // The largest go first, so the rest can fill what is left around them.
-    const ordered = folder ? list : [...list].sort((a, b) => b.span.w * b.span.h - a.span.w * a.span.h);
-    const placements = {};
-    let valid = true;
-    for (const card of ordered) {
-        const original = folder ? group.rect : canvasPlace(layout, card.place);
-        const place = gridPlace(null, original.x, original.y);
-        const candidate = previewCard(rest, place, card.span).valid ? place : freeFrom(rest, card.span, original);
-        valid = valid && !!candidate;
-        placements[card.id] = candidate ?? place;
-        if (candidate) rest.cards.push({...card, place: candidate});
-    }
-    return {rest, outside, members: ordered, placements, valid};
 }
 
 /**
