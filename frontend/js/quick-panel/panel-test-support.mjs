@@ -227,6 +227,7 @@ function page() {
     const element = (id, tag = "div", parent = body) => {
         const node = new Element(tag);
         if (id) {
+            node.id = id;
             node.setAttribute("id", id);
             byId.set(id, node);
         }
@@ -234,10 +235,11 @@ function page() {
         return node;
     };
     // `label` is the name of what is rested on (name-label.js): a manual popover, closed until drawn.
-    for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "options-add", "group",
-        "lock", "title", "close", "keep-on-top", "match", "label"]) {
+    for (const id of ["workspace", "grid", "dock", "overflow", "more", "options", "options-button", "options-add",
+        "lock", "title", "close", "keep-on-top", "hide-on-blur", "match", "label"]) {
         element(id);
     }
+    element("group", "button", byId.get("options"));
     element("title-text", "span", byId.get("title"));
     // The density tiers of the options menu.
     element("density-label", "span");
@@ -339,7 +341,7 @@ export function installPanel() {
     });
     const grid = byId.get("grid"), workspace = byId.get("workspace");
     // A 13×9 viewport with the grid at its origin, and nothing where the dock row is.
-    const viewport = {left: 0, top: 0, right: 13 * CELL, bottom: 9 * CELL, width: 13 * CELL, height: 9 * CELL};
+    const viewport = {x: 0, y: 0, left: 0, top: 0, right: 13 * CELL, bottom: 9 * CELL, width: 13 * CELL, height: 9 * CELL};
     workspace.box = viewport;
     Object.assign(workspace, {clientWidth: viewport.width, clientHeight: viewport.height, scrollLeft: 0, scrollTop: 0});
     grid.box = viewport;

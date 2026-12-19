@@ -23,7 +23,7 @@ export const density = () => current;
 export const DOCK_ICON_GAP = 16;
 
 /**
- * The grid's icon is half a cell (32/40/48px) so an expanded group's first row
+ * The grid's icon is half a cell (32/38/44px) so an expanded group's first row
  * keeps room for its heading above the icon; the Dock keeps its own share
  * (36/42.75/49.5px). Kept in step with --qp-grid-icon / --qp-dock-icon.
  */

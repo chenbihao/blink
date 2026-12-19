@@ -7,17 +7,14 @@
 // says it. Cut off, the name comes in full over the name, in its place, and the text it
 // stands over is out of sight until the name goes (0.31.21).
 
-// How long the pointer rests before the name shows, so a sweep across the board says nothing,
-// and how long a name on show may wait for the pointer to come back to what it names.
-export const SHOW_DELAY = 350;
+// Show on entry. A brief grace period on exit avoids flicker at the edge.
 export const HIDE_DELAY = 80;
 const GAP = 4;
 const EDGE = 8;
 
 const label = document.getElementById("label");
 const shown = () => label.matches(":popover-open");
-// What the pointer is on and has a name: on show, or waiting for its rest.
-let rested, showTimer, hideTimer;
+let hideTimer;
 // What the name on show is for, and the card whose own text it stands over — which is out of
 // sight while it does.
 let saidFor, covered;
@@ -52,9 +49,10 @@ export function setLabel(element, text) {
 }
 
 export function hideLabel() {
-    clearTimeout(showTimer);
-    rested = null;
-    takeOff();
+    clearTimeout(hideTimer);
+    giveBack();
+    saidFor = null;
+    if (shown()) label.hidePopover();
 }
 
 /** Names stay off for as long as they are held: a drag is under way, and a pointer on the move is no rest. */
@@ -102,24 +100,23 @@ function giveBack() {
     covered = null;
 }
 
-/** The name on show goes, with what waited to put it away. */
-function takeOff() {
-    clearTimeout(hideTimer);
-    giveBack();
-    saidFor = null;
-    if (shown()) label.hidePopover();
-}
-
-function draw(next) {
+function draw(next, pointer = false) {
+    if (next === saidFor) {
+        clearTimeout(hideTimer);
+        return;
+    }
     const over = standsOver(next);
-    // Whole, with nothing the matter cut off: the card says it all. What is on show for
-    // something else, the pointer's, goes on.
-    if (over === false || saidFor === next) return;
+    // A whole name needs no label. Keyboard focus there can coexist with a
+    // pointer label elsewhere, but moving the pointer here replaces it.
+    if (over === false) {
+        if (pointer && saidFor) hideLabel();
+        return;
+    }
     // Another's name was on show: this one takes its place, with nothing closed and opened
     // between the two.
     clearTimeout(hideTimer);
     giveBack();
-    saidFor = rested = next;
+    saidFor = next;
     if (over) {
         covered = next;
         next.classList.add("qp-name-shown");
@@ -137,43 +134,19 @@ function draw(next) {
     Object.assign(label.style, {left: `${left}px`, top: `${top}px`});
 }
 
-/** The pointer is on `next`: its name once it has rested there, unless it has gone elsewhere first. */
-function rest(next) {
-    clearTimeout(showTimer);
-    rested = next;
-    if (next) showTimer = setTimeout(() => { if (!held() && next.isConnected) draw(next); }, SHOW_DELAY);
-}
-
-/** What is on show goes after a moment, long enough for the pointer to come back to it. What
- * is waiting for its rest goes on waiting. */
-function soonGone() {
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => { if (shown()) takeOff(); }, HIDE_DELAY);
-}
-
 document.addEventListener("pointerover", event => {
     const next = named(event.target);
-    if (next === rested) return;
-    // Back to what is on show within its moment of grace: it stays, with nothing drawn again —
-    // and so nothing that flickers.
-    if (next && next === saidFor) {
-        clearTimeout(hideTimer);
-        rested = next;
-        return;
-    }
-    // Off what was on show and onto something else: that name goes, this one waits its rest.
-    if (shown()) soonGone();
-    rest(next);
+    if (!next?.isConnected || held() || next.contains(event.relatedTarget)) return;
+    draw(next, true);
 });
 
 document.addEventListener("pointerout", event => {
-    // Off what the pointer was on altogether — out of the window, or onto something that says
-    // nothing: what was on show for it goes, and what had not had its rest is not said.
-    const from = rested;
+    const from = saidFor;
     if (!from || named(event.target) !== from || from.contains(event.relatedTarget)) return;
-    rest(null);
     // A name the keyboard asked for stays with the keyboard.
-    if (from === saidFor && !from.matches(":focus-visible")) soonGone();
+    if (from.matches(":focus-visible")) return;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(hideLabel, HIDE_DELAY);
 });
 
 // The keyboard has no hover. A name is there at once for what the keyboard is on, when the

@@ -108,9 +108,37 @@ test("a new group is a 2×2 in view, falls back by Manhattan distance, and previ
     await Promise.resolve();
     await Promise.resolve();
     assert.deepEqual(edits, [{kind: "create_group", workspace: 1, title: "", rect: {x: 0, y: 6, w: 2, h: 2}}]);
+    // A partial last row needs only one new row, even with a loose card in column 0.
+    show({...fullBoard, groups: [group(1, "Full", {x: 0, y: 0, w: 12, h: 5})], cards: [card(2, 0, 5)]});
+    assert.equal(await createGroup({state, commit}), false);
+    document.getElementById("popover-actions").querySelector(".qp-primary").emit("click");
+    document.getElementById("popover-form").emit("submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(edits, [{kind: "create_group", workspace: 1, title: "", rect: {x: 1, y: 5, w: 2, h: 2}}]);
     view.workspace.clientWidth = 0;
     view.workspace.clientHeight = 0;
     closePopover();
+});
+
+test("expanding at the origin ignores relative member coordinates but respects loose cards and edges", async () => {
+    const folder = group(1, "", {x: 0, y: 0, w: 1, h: 1}, "compact",
+        {last_expanded: {w: 2, h: 2, cells: {3: [0, 0]}}});
+    const layout = {columns: 8, rows: 6, groups: [folder, group(2, "", {x: 3, y: 0, w: 2, h: 2})],
+        cards: [card(3, 0, 0, undefined, 1), card(4, 1, 0, undefined, 2)]};
+    show(layout);
+    assert.equal(await expandGroup({state, commit, group: folder}), true);
+    assert.deepEqual(edits, [{kind: "expand_group", id: 1, rect: {x: 0, y: 0, w: 2, h: 2}}]);
+    for (const blocked of [
+        {...layout, cards: [...layout.cards, card(5, 1, 0)]},
+        {...layout, groups: [{...folder, rect: {...folder.rect, x: 7}}, layout.groups[1]]},
+    ]) {
+        show(blocked);
+        assert.equal(await expandGroup({state, commit, group: blocked.groups[0]}), false);
+        assert.equal(isPopoverOpen(), true);
+        assert.equal(edits.length, 0);
+        closePopover();
+    }
 });
 
 test("folding remembers size and relative cells, expanding preserves holes and follows moved origin", async () => {
@@ -195,6 +223,9 @@ test("unnamed groups show no fake title at rest, expose data-unnamed, and use po
     assert.equal(groupName(layout, layout.groups[2]), "未命名分组（第 1 行，第 1 列），另有 2 个同名");
     assert.equal(groupName(layout, layout.groups[3]), "未命名分组（第 1 行，第 5 列），另有 2 个同名");
     assert.equal(groupName(layout, layout.groups[1]), "Work");
+    const sameName = {...layout, groups: [...layout.groups, group(5, "Work", {x: 8, y: 0, w: 2, h: 2})]};
+    assert.equal(groupName(sameName, layout.groups[1]), "Work（第 4 行，第 7 列）");
+    assert.equal(groupName(sameName, sameName.groups.at(-1)), "Work（第 1 行，第 9 列）");
     // placeLabel uses groupName fallback, never leaving an empty prefix.
     assert.equal(placeLabel(layout, {kind: "grid", group: 1, x: 0, y: 0}),
         "未命名分组（第 2 行，第 3 列），另有 2 个同名 · 第 1 列，第 1 行");
@@ -209,6 +240,7 @@ test("unnamed groups show no fake title at rest, expose data-unnamed, and use po
     assert.equal(unnamedHeading.querySelector("span").textContent, "");
     assert.equal(unnamedHeading.hasAttribute("data-unnamed"), true);
     assert.equal(unnamedHeading.dataset.hint, tr("doubleClickToName"));
+    assert.ok(unnamedHeading.querySelector(".qp-group-grip"));
     assert.equal(unnamedHeading.closest(".qp-group").dataset.group, "1");
 
     // Compact folder: preview first, name below, no fake title text.

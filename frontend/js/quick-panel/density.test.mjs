@@ -74,21 +74,22 @@ test("an icon comes from the smaller file that is not smaller than its box", () 
 });
 
 test("a card asks for the icon file its tier and the display's scale need", () => {
-    const icon = () => {
-        const card = {id: 1, title: "a", place: {kind: "grid", x: 0, y: 0}, span: {w: 1, h: 1}};
+    const icon = (kind = "grid") => {
+        const card = {id: 1, title: "a", place: {kind, x: 0, y: 0}, span: {w: 1, h: 1}};
         const bindings = {1: {kind: "file", path: "C:/tools/a.txt"}};
         const art = view.cardButton(card, {bindings}, new Set(), new Set()).children[0];
         const src = art.children[1].src;
         assert.ok(src.startsWith("http://blink-icon.localhost/C%3A%2Ftools%2Fa.txt?size="));
         return Number(src.slice(src.lastIndexOf("=") + 1));
     };
-    // The grid's icon is half a cell: 32/40/48 CSS px, so the file it asks
+    // The grid's icon is half a cell: 32/38/44 CSS px, so the file it asks
     // for follows the cell and the display's scale.
     for (const [scale, sizes] of [[1, [64, 64, 64]], [1.5, [64, 64, 128]], [2, [64, 128, 128]]]) {
         globalThis.devicePixelRatio = scale;
         ["small", "medium", "large"].forEach((name, index) => {
             view.applyDensity(name);
             assert.equal(icon(), sizes[index], `${name} at ${scale}x`);
+            assert.equal(icon("dock"), density.iconSize(density.DENSITIES[name].cell * density.DOCK_ICON, scale));
         });
     }
     // A card with no icon of its own, such as a website, asks for none.
@@ -132,6 +133,16 @@ test("the CSS draws each tier as the layout and the icon choice measure it", () 
     const dockIcon = root.text.match(/--qp-dock-icon:\s*calc\((\d+(?:\.\d+)?)px\s*\*\s*var\(--qp-scale\)\)/)?.[1];
     assert.equal(Number(dockIcon), DOCK_ICON * 64);
     assert.ok(!panel.includes("var(--qp-card-art)"), "quick-panel.css must not reference removed --qp-card-art");
+    // The fallback and loaded image must share one cell even outside #grid.
+    assert.match(panel, /\n\.qp-card-art\s*\{[^}]*display:\s*grid/);
+    assert.match(panel, /\.qp-card-art > \*\s*\{\s*grid-area:\s*1 \/ 1/);
+    assert.match(rule(panel, ".qp-window .qp-workspace .qp-card {").text, /padding-top:\s*var\(--qp-group-head\)/);
+    assert.match(rule(panel, ".qp-window .qp-group-heading {").text, /height:\s*var\(--qp-group-head\)/);
+    // Two pixels on either side, restored as margin to preserve the row's caption baseline.
+    const grouped = rule(panel, ".qp-group-body .qp-card:not([data-missing]) .qp-card-art {").text;
+    assert.match(grouped, /--qp-group-icon:\s*calc\(var\(--qp-grid-icon\) - 2 \* var\(--space-2xs\)\)/);
+    assert.match(grouped, /margin-block:\s*var\(--space-2xs\)/);
+    assert.equal(rule(stylesheet("tokens/space.css"), ":root {").px("--space-2xs:"), 2);
     // A card's name is one size at every tier, so a larger cell holds more of it. Were it to
     // grow with the cell, all three would hold the same few characters.
     assert.match(rule(panel, ":root {").text, /--qp-card-name:\s*var\(--text-xs\)/);

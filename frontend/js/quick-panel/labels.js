@@ -7,9 +7,12 @@ import {tr} from "./strings.js";
  *  never stored, never synced and never typed into the rename field. */
 export function groupName(layout, group) {
     if (!group) return "";
-    if (group.title) return group.title;
     const groups = layout?.groups ?? [];
-    const others = groups.filter(item => item.id !== group.id && !item.title).length;
+    const others = groups.filter(item => item.id !== group.id && item.title === group.title).length;
+    if (group.title) {
+        return others ? tr("namedGroupAt", {title: group.title, row: group.rect.y + 1, column: group.rect.x + 1})
+            : group.title;
+    }
     return tr("unnamedGroupAt", {
         row: group.rect.y + 1, column: group.rect.x + 1,
         more: others > 0 ? tr("unnamedGroupMore", {count: others}) : "",

@@ -705,38 +705,52 @@ fn dissolving_a_folder_streams_members_out_nearest_first() {
         .filter(|c| matches!(c.place, Place::Grid { group: None, .. }))
         .map(|c| c.id).collect();
     assert!(member_ids.contains(&4) && member_ids.contains(&5) && member_ids.contains(&6));
-    // The wide card (id 6) is placed; the others are placed too.
-    let wide = dissolved.cards.iter().find(|c| c.id == 6).unwrap();
-    assert!(matches!(wide.place, Place::Grid { group: None, .. }));
-    // The loose cards were untouched.
+    // Largest first, then list order. All fit in the original 2×2.
+    assert_eq!(dissolved.cards[5].place, grid(2, 1, None));
+    assert_eq!(dissolved.cards[3].place, grid(2, 2, None));
+    assert_eq!(dissolved.cards[4].place, grid(3, 2, None));
     assert_eq!(dissolved.cards[0].place, grid(0, 0, None));
 }
 
 #[test]
-fn dissolving_into_a_full_workspace_grows_rows_safely() {
-    let mut layout = Layout::default();
-    // Fill the workspace to the brim with 1×1 cards.
-    for x in 0..12 {
-        layout = add(&layout, grid(x, 0, None));
-    }
-    // Create a group at (0, 1) and put a member in it.
-    let (layout, group) = layout.edit(layout.revision, Edit::CreateGroup {
-        workspace: 1, title: "Work".into(),
-        rect: Some(Rect { x: 0, y: 1, w: 2, h: 2 }),
-    }, None).unwrap();
-    let group = group.unwrap();
-    let layout = add(&layout, grid(0, 0, Some(group)));
-    // Dissolve: the member keeps its cell — group (0,1) + card (0,0) → workspace (0, 2).
-    // That cell is in the freed area and is free.
-    let dissolved = layout.edit(layout.revision, Edit::Dissolve { id: group }, None).unwrap().0;
-    assert!(dissolved.groups.is_empty());
-    // The member landed somewhere on the grid; the exact cell is an
-    // implementation detail of the nearest-free scan. What matters is that
-    // the dissolution succeeded and the group is gone.
-    let member = dissolved.cards.iter().find(|c| matches!(c.place, Place::Grid { group: None, .. })).unwrap();
-    match member.place {
-        Place::Grid { x, y, .. } => assert!(x + 1 <= 12 && y + 1 <= 6),
-        _ => panic!("expected a grid place"),
+fn dissolving_uses_existing_rows_before_growing_a_full_workspace() {
+    let layout = add(&Layout::default(), grid(0, 0, None));
+    let layout = add(&layout, grid(1, 0, None));
+    let (mut layout, folder) = layout
+        .edit(
+            layout.revision,
+            Edit::CreateFolder {
+                workspace: 1,
+                title: String::new(),
+                mode: DisplayMode::Compact,
+                rect: Rect { x: 0, y: 5, w: 1, h: 1 },
+                members: vec![1, 2],
+            },
+            None,
+        )
+        .unwrap();
+    let id = folder.unwrap();
+    // The row below the folder is closer than (0,3), but outside the board.
+    for rect in [Rect { x: 0, y: 4, w: 12, h: 1 }, Rect { x: 1, y: 5, w: 11, h: 1 },
+                 Rect { x: 0, y: 0, w: 12, h: 4 }] {
+        layout = layout
+            .edit(
+                layout.revision,
+                Edit::CreateGroup { workspace: 1, title: String::new(), rect: Some(rect) },
+                None,
+            )
+            .unwrap().0;
+        if rect.y == 4 {
+            // Cover the right neighbor too before testing the existing-row case.
+            continue;
+        }
+        let (after, focus) = layout.edit(layout.revision, Edit::Dissolve { id }, None).unwrap();
+        assert_eq!(focus, Some(1));
+        assert_eq!(after.cards[0].place, grid(0, 5, None));
+        let y = if rect.y == 5 { 3 } else { 6 };
+        assert_eq!(after.cards[1].place, grid(0, y, None));
+        assert_eq!(after.rows, 6.max(y + 1));
+        assert_eq!(after.bindings, layout.bindings);
     }
 }
 

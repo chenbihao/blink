@@ -79,6 +79,7 @@ const labels = {
     mode_expanded: ["分组", "group"],
     groupModeSet: ["已改为{mode}", "Now a {mode}"],
     folded: ["已收纳为文件夹", "Folded into a folder"], expanded: ["已展开为分组", "Expanded into a group"],
+    namedGroupAt: ["{title}（第 {row} 行，第 {column} 列）", "{title} (row {row}, column {column})"],
     unnamedGroupAt: ["未命名分组（第 {row} 行，第 {column} 列）{more}",
         "Unnamed group (row {row}, column {column}){more}"],
     unnamedGroupMore: ["，另有 {count} 个同名", ", and {count} more like it"],

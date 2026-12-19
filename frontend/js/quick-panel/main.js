@@ -58,13 +58,6 @@ const scrollMemory = new Map();
 const failed = new Set();
 const opening = new Set();
 const currentWorkspaceId = () => activeWorkspace(layout, activeWorkspaceId).id;
-/** The group a menu or a keyboard act is on: the focused one, else the one
- *  the pointer asked about, else none. */
-const currentGroupId = () => {
-    const focused = Number(document.activeElement?.dataset?.object);
-    if (focused && layout.groups.some(group => group.id === focused)) return focused;
-    return null;
-};
 const state = () => ({
     epoch,
     layout: view.visibleLayout(workspaceView(layout, activeWorkspaceId)),
@@ -111,15 +104,6 @@ const forgetAlt = markHeldModifiers(window, document.documentElement, {
     accept: event => !!epoch && sidebarKeysAvailable() && !typing(event) && !event.isComposing && event.keyCode !== 229,
 });
 const folders = createFolders({state, usage: () => usage, failed: () => failed, opening: () => opening});
-const groups = {
-    state: (group = null, at = null) => ({
-        ...state(),
-        group,
-        groupId: group?.id ?? currentGroupId(),
-        at,
-        highlight: ids => view.highlight(ids),
-    }),
-};
 
 function noteViewport() {
     if (viewportFrame != null) return;
@@ -580,7 +564,7 @@ function menuItems(id, event) {
             item("rename", () => dialogs.rename(group)),
             ...(multiWorkspace ? [item("moveWorkspace", () => dialogs.moveGroupWorkspace(group, at))] : []),
             ...(folder ? [
-                item("expandFolder", () => expandGroup(groups.state(group, at))),
+                item("expandFolder", () => expandGroup({state, commit, group})),
                 item(group.display_mode === "large" ? "makeCompact" : "makeLarge",
                     () => dialogs.changeMode(group, group.display_mode === "large" ? "compact" : "large", at)),
                 item("moveFolder", () => dialogs.groupRect(group, "move", at)),
@@ -590,7 +574,7 @@ function menuItems(id, event) {
                 item("moveGroup", () => dialogs.groupRect(group, "move", at)),
                 item("resize", () => dialogs.groupRect(group, "resize", at)),
                 // An empty area has nothing to put in a folder.
-                ...(members(layout, group).length ? [item("foldFolder", () => foldGroup(groups.state(group, at)))] : []),
+                ...(members(layout, group).length ? [item("foldFolder", () => foldGroup({state, commit, group}))] : []),
             ]),
             item("dissolve", () => dialogs.dissolve(group, at)),
         ];
@@ -615,10 +599,7 @@ function menuItems(id, event) {
         ...(!editable() ? [] : [
             item("add", () => dialogs.pickTarget({preferred, at})),
             // One tap makes a 2×2 there, or where the board has room (0.31.20).
-            item("newGroup", () => {
-                const clicked = event.target.closest("#grid") && Number.isFinite(col) && Number.isFinite(row);
-                void createGroup({...groups.state(), at: clicked ? {x: Math.max(0, col), y: Math.max(0, row)} : null});
-            }),
+            item("newGroup", () => createGroup({state, commit, at: preferred})),
             ...(history ? [{label: tr("undoAction", {action: undoLabel(history)}), run: undo}] : []),
         ]),
         item(layout.locked ? "unlock" : "lock", lock),
@@ -847,17 +828,10 @@ view.options.addEventListener("click", event => {
     if (tier) { void setDensity(tier); return; }
     const action = button?.id;
     if (!action) return;
-    // "New group" makes one where the board has room, anchored on this
-    // button: the menu closes behind it, as the other actions do.
-    if (action === "group") {
-        view.options.hidePopover();
-        view.optionsButton.focus({preventScroll: true});
-        createGroup(groups.state());
-        return;
-    }
     view.options.hidePopover();
     view.optionsButton.focus({preventScroll: true});
-    if (action === "options-add") dialogs.pickTarget();
+    if (action === "group") void createGroup({state, commit});
+    else if (action === "options-add") dialogs.pickTarget();
     else if (action === "lock") void lock();
     else if (action === "keep-on-top") void toggleOnTop();
     else if (action === "hide-on-blur") void setHideOnBlur(!hideOnBlur);
@@ -893,9 +867,9 @@ document.addEventListener("click", event => {
     // (event.detail === 0) on the folder name still opens the flyout.
     const edited = isEditing() && !event.target.closest("#inline-input");
     const opener = event.target.closest("[data-folder-open]");
-    const opened = Number(opener?.dataset.folderOpen);
-    const onFolderName = !!event.target.closest(".qp-folder-name, .qp-folder-label");
-    if (!edited && (!onFolderName || event.detail === 0)
+    const name = event.target.closest(".qp-folder-name, .qp-folder-label");
+    const opened = Number(opener?.dataset.folderOpen ?? name?.dataset.group);
+    if (!edited && (!name || event.detail === 0)
         && layout?.groups.some(group => group.id === opened && isFolder(group))) {
         folders.toggle(opened);
         return;
@@ -909,7 +883,7 @@ document.addEventListener("click", event => {
 // only focuses, and locked boards do not allow renaming.
 document.addEventListener("dblclick", event => {
     if (!editable() || busy || event.target.closest("#inline-input") || isEditing()) return;
-    const target = event.target.closest(".qp-group-heading, .qp-folder-tile");
+    const target = event.target.closest(".qp-group-heading, .qp-folder-label")?.closest("[data-object]");
     const id = Number(target?.dataset.object);
     const group = id && layout?.groups.find(item => item.id === id);
     if (group) {

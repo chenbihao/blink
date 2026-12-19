@@ -1,6 +1,6 @@
 import * as view from "./view.js";
 import {
-    CELL, areaPlace, dockCards, dockPlace, folderPlace, folderSlot, gridPlace, groupOf, isFolder, members, overlaps,
+    CELL, areaPlace, dockCards, dockPlace, firstFree, folderPlace, folderSlot, gridPlace, groupOf, isFolder, members, overlaps,
     previewCard, stackCandidate, validGroup,
 } from "./layout.js";
 import {closePopover} from "./popover.js";
@@ -64,8 +64,14 @@ export function dropPlaceAt(layout, x, y, offset = {x: 0, y: 0}, card = null) {
             ? folderPlace(layout, group, card)
             : gridPlace(group.id, index, 0, layout.activeWorkspaceId ?? null);
     }
-    const place = areaPlace(group, col, row, y - view.grid.getBoundingClientRect().top, offset,
-        layout.activeWorkspaceId ?? null);
+    // A heading addresses the group as a whole. External batches are planned
+    // by the domain starting at (0, 0), even when that cell is already taken.
+    let place;
+    if (group && over?.closest(".qp-group-heading")) {
+        place = card ? firstFree(layout, group.id, card.span, null, card) : gridPlace(group.id, 0, 0);
+    } else {
+        place = areaPlace(group, col, row, y - view.grid.getBoundingClientRect().top, offset);
+    }
     // A grid place without a workspace would land in the first workspace on
     // commit; carry the one on show instead (0.31.17).
     if (place && place.kind === "grid" && place.workspace == null) {
@@ -273,6 +279,9 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
         if (!target) {
             clearDwell();
             view.clearPreview();
+            const heading = document.elementFromPoint(drag.x, drag.y)?.closest(".qp-group-heading");
+            const full = heading && groupOf(drag.layout, Number(heading.dataset.group));
+            if (drag.card && !drag.home && full && !isFolder(full)) view.showRects([full.rect], false);
             // Released where it was picked up, in the flyout: nothing to do and nothing to say.
             drag.still = !!drag.home;
             return;

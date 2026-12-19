@@ -5,15 +5,14 @@
 
 import * as view from "./view.js";
 import {
-    MAX_COLUMNS, MAX_ROWS, firstFreeRect, firstSpan, members, nearestCreateRect,
-    overlaps, planExpand, validGroup,
+    MAX_ROWS, firstFreeRect, firstSpan, members, nearestCreateRect, planExpand, validGroup,
 } from "./layout.js";
 import {closePopover, openPopover} from "./popover.js";
 import {tr} from "./strings.js";
 
 /** Where a new 2×2 stands: the cell a right-click asked for (when fully in
  *  view), else the nearest whole 2×2 in view by Manhattan distance (row-first),
- *  else the first whole 2×2 in view, else the first one the workspace has. */
+ *  else the first whole 2×2 in view. Offscreen placement needs confirmation. */
 export function createRect(layout, at, viewport = view.viewport()) {
     if (at) {
         const exact = {x: at.x, y: at.y, w: 2, h: 2};
@@ -26,37 +25,7 @@ export function createRect(layout, at, viewport = view.viewport()) {
         const near = nearestCreateRect(layout, at, viewport);
         if (near) return near;
     }
-    return firstSpan(layout, {w: 2, h: 2}, viewport)
-        ?? firstFreeRect(layout, {w: 2, h: 2});
-}
-
-function maxOccupiedBottom(layout) {
-    let bottom = 0;
-    for (const group of layout.groups) bottom = Math.max(bottom, group.rect.y + group.rect.h);
-    for (const card of layout.cards) {
-        if (card.place.kind === "grid" && card.place.group == null) {
-            bottom = Math.max(bottom, card.place.y + card.span.h);
-        }
-    }
-    return bottom;
-}
-
-function standsFree(layout, id, rect) {
-    if (rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0
-        || rect.x + rect.w > MAX_COLUMNS || rect.y + rect.h > MAX_ROWS) {
-        return false;
-    }
-    for (const other of layout.groups) {
-        if (other.id !== id && overlaps(rect, other.rect)) return false;
-    }
-    return layout.cards.every(card => {
-        if (card.place.kind === "grid" || card.place.group == null) {
-            if (card.place.kind !== "grid") return true;
-            const taken = {...card.place, ...card.span};
-            return !overlaps(rect, taken);
-        }
-        return true;
-    });
+    return firstSpan(layout, {w: 2, h: 2}, viewport);
 }
 
 async function commitNewGroup({state, commit, highlight}, rect, {expandRows = false} = {}) {
@@ -92,17 +61,7 @@ export async function createGroup({state, commit, highlight = view.highlight, at
     const snapshot = state();
     const {layout, recovery} = snapshot;
     if (!layout || layout.locked || recovery) return false;
-    const viewport = view.viewport();
-    const inView = at
-        ? (() => {
-            const exact = {x: at.x, y: at.y, w: 2, h: 2};
-            const fitsView = exact.x >= Math.max(0, viewport.x)
-                && exact.y >= Math.max(0, viewport.y)
-                && exact.x + 2 <= Math.min(layout.columns, viewport.x + viewport.w)
-                && exact.y + 2 <= Math.min(layout.rows, viewport.y + viewport.h);
-            return fitsView && validGroup(layout, exact) ? exact : nearestCreateRect(layout, at, viewport);
-        })()
-        : firstSpan(layout, {w: 2, h: 2}, viewport);
+    const inView = createRect(layout, at);
     if (inView) {
         return commitNewGroup({state, commit, highlight}, inView);
     }
@@ -147,13 +106,13 @@ export async function createGroup({state, commit, highlight = view.highlight, at
     }
 
     // Workspace has no free 2×2 either: offer extending rows down by the minimum needed.
-    const neededY = maxOccupiedBottom(layout);
-    if (neededY + 2 > MAX_ROWS) {
+    const extended = firstSpan({...layout, rows: MAX_ROWS}, {w: 2, h: 2},
+        {x: 0, y: layout.rows - 1, w: layout.columns, h: 3});
+    if (!extended) {
         view.feedback(tr("noSpace"), [], true);
         return false;
     }
-    const extended = {x: 0, y: neededY, w: 2, h: 2};
-    view.expandCanvas("rows", neededY + 2);
+    view.expandCanvas("rows", extended.y + extended.h);
     view.showRects([extended], true);
     view.revealRect(extended);
     openPopover({
@@ -178,11 +137,6 @@ export async function createGroup({state, commit, highlight = view.highlight, at
         },
     });
     return false;
-}
-
-/** Right-click helper sharing the same creation path as the toolbar button. */
-export function createAt(state, commit, highlight, at) {
-    return createGroup({state, commit, highlight, at});
 }
 
 /** Fold a non-empty expanded area into a 1×1 compact folder at its current top-left. */
@@ -218,7 +172,7 @@ function nearbyExpandRect(layout, folder, want, viewport) {
         for (let y = minY; y + want.h <= maxY; y++) {
             for (let x = minX; x + want.w <= maxX; x++) {
                 const cand = {x, y, w: want.w, h: want.h};
-                if (!standsFree(layout, folder.id, cand)) continue;
+                if (!validGroup(layout, cand, folder.id)) continue;
                 const dist = Math.abs(x - want.x) + Math.abs(y - want.y);
                 if (dist < bestDist) {
                     bestDist = dist;
@@ -231,17 +185,16 @@ function nearbyExpandRect(layout, folder, want, viewport) {
     return search(xStart, yStart, xEnd, yEnd) ?? search(0, 0, layout.columns, layout.rows);
 }
 
-/** Minimal row-extension placement keeping `want.x`. */
+/** Reuse the bottom rows, preferring the nearest column at each height. */
 function extendDownExpandRect(layout, folder, want) {
-    if (want.h > MAX_ROWS || want.w > layout.columns) return null;
-    for (let y = want.y; y + want.h <= MAX_ROWS; y++) {
-        const cand = {x: want.x, y, w: want.w, h: want.h};
-        if (standsFree(layout, folder.id, cand)) return cand;
-    }
-    const bottom = maxOccupiedBottom(layout);
-    if (bottom + want.h <= MAX_ROWS) {
-        const cand = {x: want.x, y: bottom, w: want.w, h: want.h};
-        if (standsFree(layout, folder.id, cand)) return cand;
+    const growing = {...layout, rows: MAX_ROWS};
+    const columns = Array.from({length: layout.columns - want.w + 1}, (_, x) => x)
+        .sort((a, b) => Math.abs(a - want.x) - Math.abs(b - want.x));
+    for (let y = Math.max(0, layout.rows - want.h + 1); y <= layout.rows && y + want.h <= MAX_ROWS; y++) {
+        for (const x of columns) {
+            const cand = {...want, x, y};
+            if (validGroup(growing, cand, folder.id)) return cand;
+        }
     }
     return null;
 }
@@ -265,7 +218,7 @@ export async function expandGroup({state, commit, group = null}) {
         view.feedback(tr("noSpace"), [], true);
         return false;
     }
-    if (standsFree(layout, folder.id, want)) {
+    if (validGroup(layout, want, folder.id)) {
         return commit({kind: "expand_group", id: folder.id, rect: want});
     }
 

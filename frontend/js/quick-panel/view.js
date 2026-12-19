@@ -332,7 +332,7 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
                 header.dataset.unnamed = "";
                 header.dataset.hint = tr("doubleClickToName");
             }
-            if (!locked) header.prepend(renderIcon("grip-vertical", "qp-group-grip"));
+            if (!locked) header.prepend(renderIcon("grip-vertical", {extraClass: "qp-group-grip"}));
             const body = document.createElement("div");
             body.className = "qp-group-body";
             frame.append(header, body);
@@ -389,7 +389,8 @@ function artwork(card, layout, className = "qp-card-art") {
     art.append(fallback);
     if (target && target.kind !== "web") {
         // A micro cell is a quarter of the art, under either icon file at any scale.
-        const side = className === "qp-card-art" ? CELL * GRID_ICON : 0;
+        const ratio = card.place.kind === "dock" ? DOCK_ICON : GRID_ICON;
+        const side = className === "qp-card-art" ? CELL * ratio : 0;
         img.src = iconUrl(targetLocation(target)) + "?size=" + iconSize(side);
         art.append(img);
     }

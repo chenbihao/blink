@@ -388,8 +388,24 @@ impl Layout {
         if w == 0 || h == 0 || w > ws.columns || h > MAX_ROWS {
             return None;
         }
-        let mut occupied: HashSet<(u32, u32)> = HashSet::new();
-        for group in self.groups.iter().filter(|group| group.workspace == workspace) {
+        let occupied = self.occupied_cells(workspace, None);
+        let max_x = ws.columns - w;
+        let max_y = MAX_ROWS - h;
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                if (y..y + h).all(|dy| (x..x + w).all(|dx| !occupied.contains(&(dx, dy)))) {
+                    return Some(Rect { x, y, w, h });
+                }
+            }
+        }
+        None
+    }
+
+    fn occupied_cells(&self, workspace: u32, skip_group: Option<u32>) -> HashSet<(u32, u32)> {
+        let mut occupied = HashSet::new();
+        for group in self.groups.iter().filter(|group| {
+            group.workspace == workspace && Some(group.id) != skip_group
+        }) {
             for dy in group.rect.y..group.rect.y + group.rect.h {
                 for dx in group.rect.x..group.rect.x + group.rect.w {
                     occupied.insert((dx, dy));
@@ -413,16 +429,7 @@ impl Layout {
                 }
             }
         }
-        let max_x = ws.columns - w;
-        let max_y = MAX_ROWS - h;
-        for y in 0..=max_y {
-            for x in 0..=max_x {
-                if (y..y + h).all(|dy| (x..x + w).all(|dx| !occupied.contains(&(dx, dy)))) {
-                    return Some(Rect { x, y, w, h });
-                }
-            }
-        }
-        None
+        occupied
     }
 
     /// Whether a rect stands free of everything but its own group in the same
@@ -454,206 +461,82 @@ impl Layout {
         })
     }
 
-    /// Remove a group and place every member on the grid in one edit.
-    ///
-    /// An expanded group's members keep the cells they occupied (converted to
-    /// workspace coordinates). A folder's members stream out from where it
-    /// stood: largest first, then by manual list order, each at its own size,
-    /// nearest first by Manhattan distance from the folder's top-left.
-    ///
-    /// The group's original area is freed before placing members, so a folder
-    /// can reclaim its own space. The workspace grows downward as needed to
-    /// fit members, up to MAX_ROWS. On failure the layout is left untouched
-    /// and the undo stack is not polluted.
-    pub(super) fn dissolve_group(&mut self, id: u32) -> Result<Option<u32>, super::LayoutError> {
-        use super::LayoutError;
+    /// Plan every destination before removing the group. Expanded members keep
+    /// their cells. Folders place larger spans first, preserving manual order
+    /// for ties. Focus follows the first original member in both cases.
+    pub(super) fn dissolve_group(&mut self, id: u32) -> Result<Option<u32>, LayoutError> {
         let group = self.group(id).ok_or(LayoutError::Invalid)?;
-        let group_ws = group.workspace;
-        let is_folded = group.display_mode.folded();
-        let group_rect = group.rect;
-
-        // Collect members in placement order: largest first, then manual list
-        // order for folders (which is the list position).
-        let mut members: Vec<(u32, Span)> = self
-            .members(id)
-            .into_iter()
-            .map(|card| (card.id, card.span))
-            .collect();
-        if !is_folded {
-            // Expanded: members keep their relative cells; no reordering needed.
-            // (members() already returns row-major for expanded groups.)
+        let workspace = group.workspace;
+        let origin = group.rect;
+        let mut members = self.members(id);
+        let focus = members.first().map(|card| card.id);
+        let mut placements = HashMap::with_capacity(members.len());
+        if group.display_mode.folded() {
+            let ws = self.workspace(workspace).ok_or(LayoutError::Invalid)?;
+            let mut rows = ws.rows;
+            let mut occupied = self.occupied_cells(workspace, Some(id));
+            members.sort_by_key(|card| std::cmp::Reverse(card.span.w * card.span.h));
+            for card in members {
+                let rect = dissolved_rect(origin, card.span, ws.columns, rows, &occupied)
+                    .ok_or(LayoutError::NoSpace)?;
+                rows = rows.max(rect.y + rect.h);
+                for y in rect.y..rect.y + rect.h {
+                    for x in rect.x..rect.x + rect.w {
+                        occupied.insert((x, y));
+                    }
+                }
+                placements.insert(card.id, (rect.x, rect.y));
+            }
         } else {
-            // Folder: largest first, then by list order (stable sort keeps order).
-            members.sort_by_key(|(_, span)| std::cmp::Reverse(span.w * span.h));
-        }
-
-        // Remove the group from the layout so its area is free.
-        self.groups.retain(|g| g.id != id);
-
-        // Build the occupied set for the workspace, excluding the group's
-        // members (which are about to move) but including everything else.
-        let mut occupied: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-        for card in &self.cards {
-            // The group's own members are heading for new cells, so their old
-            // list positions are not occupied for this pass.
-            if let Place::Grid { group: Some(owner), .. } = card.place
-                && owner == id
-            {
-                continue;
-            }
-            if let Place::Grid {
-                workspace: ws,
-                group: None,
-                x,
-                y,
-            } = card.place
-                && ws == group_ws
-            {
-                let rect = card.span.rect(x, y);
-                for dy in rect.y..rect.y + rect.h {
-                    for dx in rect.x..rect.x + rect.w {
-                        occupied.insert((dx, dy));
-                    }
-                }
-            }
-        }
-        // Other groups in the same workspace still occupy their cells.
-        for other in &self.groups {
-            if other.workspace == group_ws {
-                for dy in other.rect.y..other.rect.y + other.rect.h {
-                    for dx in other.rect.x..other.rect.x + other.rect.w {
-                        occupied.insert((dx, dy));
-                    }
-                }
-            }
-        }
-
-        // Place each member. For expanded groups, convert relative → workspace
-        // coordinates. For folders, find the nearest free rect.
-        let mut placements: Vec<(u32, Place)> = Vec::with_capacity(members.len());
-        for (card_id, span) in &members {
-            let place = if !is_folded {
-                // Expanded: group.x + card.x, group.y + card.y — the group's
-                // whole rect is cells, so the heading adds no offset.
-                let card = self.cards.iter().find(|c| c.id == *card_id).unwrap();
+            for card in members {
                 let Place::Grid { x, y, .. } = card.place else {
                     return Err(LayoutError::Invalid);
                 };
-                let wx = group_rect.x + x;
-                let wy = group_rect.y + y;
-                let rect = span.rect(wx, wy);
-                // Check the rect is free (it should be, since we freed the group).
-                let mut free = true;
-                for dy in rect.y..rect.y + rect.h {
-                    for dx in rect.x..rect.x + rect.w {
-                        if occupied.contains(&(dx, dy)) {
-                            free = false;
-                            break;
-                        }
-                    }
-                    if !free { break; }
-                }
-                if !free {
-                    // The original cell is occupied by something else; fall back
-                    // to nearest free rect.
-                    let fallback = self.find_nearest_free_rect(
-                        group_ws, *span, group_rect.x, group_rect.y, &occupied,
-                    )?;
-                    for dy in fallback.y..fallback.y + fallback.h {
-                        for dx in fallback.x..fallback.x + fallback.w {
-                            occupied.insert((dx, dy));
-                        }
-                    }
-                    Place::Grid { workspace: group_ws, group: None, x: fallback.x, y: fallback.y }
-                } else {
-                    for dy in rect.y..rect.y + rect.h {
-                        for dx in rect.x..rect.x + rect.w {
-                            occupied.insert((dx, dy));
-                        }
-                    }
-                    Place::Grid { workspace: group_ws, group: None, x: wx, y: wy }
-                }
-            } else {
-                // Folder: find nearest free rect by Manhattan distance from
-                // the folder's top-left, preferring the folder's own area.
-                let rect = self.find_nearest_free_rect(
-                    group_ws, *span, group_rect.x, group_rect.y, &occupied,
-                )?;
-                for dy in rect.y..rect.y + rect.h {
-                    for dx in rect.x..rect.x + rect.w {
-                        occupied.insert((dx, dy));
-                    }
-                }
-                Place::Grid { workspace: group_ws, group: None, x: rect.x, y: rect.y }
-            };
-            placements.push((*card_id, place));
-        }
-
-        // Apply placements and return focus on the first member.
-        let mut focus = None;
-        for (card_id, place) in placements {
-            if let Some(card) = self.cards.iter_mut().find(|c| c.id == card_id) {
-                card.place = place;
-                focus.get_or_insert(card_id);
+                placements.insert(card.id, (origin.x + x, origin.y + y));
             }
         }
-
+        self.groups.retain(|group| group.id != id);
+        for card in &mut self.cards {
+            if let Some(&(x, y)) = placements.get(&card.id) {
+                card.place = Place::Grid {
+                    workspace,
+                    group: None,
+                    x,
+                    y,
+                };
+            }
+        }
         Ok(focus)
     }
+}
 
-    /// Find the nearest free rect of size (w, h) in `workspace`, scanning by
-    /// Manhattan distance from `(origin_x, origin_y)`, preferring the origin's
-    /// own area first. The workspace grows downward as needed, up to MAX_ROWS.
-    fn find_nearest_free_rect(
-        &self,
-        workspace: u32,
-        span: Span,
-        origin_x: u32,
-        origin_y: u32,
-        occupied: &std::collections::HashSet<(u32, u32)>,
-    ) -> Result<Rect, LayoutError> {
-        let ws = self.workspace(workspace).ok_or(LayoutError::Invalid)?;
-        let w = span.w;
-        let h = span.h;
-        if w == 0 || h == 0 || w > MAX_COLUMNS || h > MAX_ROWS {
-            return Err(LayoutError::NoSpace);
-        }
-
-        // The search area: from column 0 to ws.columns, rows grow as needed.
-        // Start from the workspace's current rows and extend downward.
-        let max_x = ws.columns.saturating_sub(w).min(MAX_COLUMNS);
-        // Rows: start from 0, extend to MAX_ROWS if needed.
-        let max_y = MAX_ROWS.saturating_sub(h);
-
-        // Try positions in order of Manhattan distance from origin.
-        // Group candidates by distance, process from near to far.
-        // Within the same distance, prefer rows before columns (row-first).
-        // The origin's own area is tried first (distance 0).
-        let mut best: Option<(u32, Rect)> = None; // (distance, rect)
-        for y in 0..=max_y {
-            for x in 0..=max_x {
-                let rect = Rect { x, y, w, h };
-                // Check if the rect is free.
-                let free = (y..y + h).all(|dy| (x..x + w).all(|dx| !occupied.contains(&(dx, dy))));
-                if !free {
-                    continue;
-                }
-                let dist = (x.abs_diff(origin_x)).saturating_add(y.abs_diff(origin_y));
-                match best {
-                    None => best = Some((dist, rect)),
-                    Some((bd, _)) if dist < bd => best = Some((dist, rect)),
-                    Some((bd, br)) if dist == bd => {
-                        // Same distance: prefer row-first (smaller y first, then smaller x).
-                        if y < br.y || (y == br.y && x < br.x) {
-                            best = Some((dist, rect));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        best.map(|(_, rect)| rect).ok_or(LayoutError::NoSpace)
-    }
+/// Search the original frame first, then the existing board. Only a full
+/// board needs more rows. A span can straddle the old bottom edge.
+fn dissolved_rect(
+    origin: Rect,
+    span: Span,
+    columns: u32,
+    rows: u32,
+    occupied: &HashSet<(u32, u32)>,
+) -> Option<Rect> {
+    let nearest = |area: Rect| {
+        let right = area.x + area.w.checked_sub(span.w)?;
+        let bottom = area.y + area.h.checked_sub(span.h)?;
+        (area.y..=bottom)
+            .flat_map(|y| (area.x..=right).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                (y..y + span.h).all(|dy| (x..x + span.w).all(|dx| !occupied.contains(&(dx, dy))))
+            })
+            .min_by_key(|&(x, y)| (x.abs_diff(origin.x) + y.abs_diff(origin.y), y, x))
+            .map(|(x, y)| span.rect(x, y))
+    };
+    let board = Rect { x: 0, y: 0, w: columns, h: rows };
+    nearest(origin).or_else(|| nearest(board)).or_else(|| {
+        // Try each new bottom row in turn so growth is minimal.
+        (rows + 1..=MAX_ROWS.min(rows + span.h)).find_map(|end| {
+            nearest(Rect { y: end - span.h, h: span.h, ..board })
+        })
+    })
 }
 
 #[cfg(test)]

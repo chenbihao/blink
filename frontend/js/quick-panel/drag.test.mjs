@@ -67,6 +67,25 @@ test("a drop into an area lands on the row of cells under the pointer, wherever 
     }
 });
 
+test("a heading finds a whole free span, never swaps, and starts external batches at the origin", () => {
+    const group = {id: 7, display_mode: "expanded", rect: {x: 0, y: 0, w: 2, h: 2}};
+    const card = {id: 8, span: {w: 2, h: 1}, place: gridPlace(null, 3, 0, 2)};
+    const occupied = {id: 9, span: card.span, place: gridPlace(7, 0, 0, 2)};
+    const layout = {columns: 8, rows: 5, activeWorkspaceId: 2, groups: [group], cards: [card, occupied]};
+    const heading = document.createElement("button");
+    heading.className = "qp-group-heading";
+    document.under = heading;
+    try {
+        const x = grid.box.left + middle(1), y = grid.box.top + 5;
+        assert.deepEqual(dropPlaceAt(layout, x, y, undefined, card), gridPlace(7, 0, 1, 2));
+        assert.deepEqual(dropPlaceAt(layout, x, y), gridPlace(7, 0, 0, 2));
+        group.rect.h = 1;
+        assert.equal(dropPlaceAt(layout, x, y, undefined, card), null);
+    } finally {
+        document.under = null;
+    }
+});
+
 test("resting on a card promises a folder with that card only while the pointer is on it", t => {
     t.mock.timers.enable({apis: ["setTimeout"]});
     const single = (id, x) => ({id, title: `Card ${id}`, span: {w: 1, h: 1}, place: gridPlace(null, x, 0)});

@@ -23,18 +23,17 @@
        same share of a cell at every tier, so a larger cell holds more of a
        long name — 5, 6 and 7 CJK characters — where a name that grew with it
        held the same few at all three.
-       The grid's icon is a share of the cell on its own (32/40/48px), so the
+       The grid's icon is a share of the cell on its own (32/38/44px), so the
        first row of a group keeps room for its heading above the icon; the
        Dock keeps its own share, and so do the folder tiles. */
     --qp-grid-icon: calc(var(--qp-cell) * 0.5);
     --qp-dock-icon: calc(36px * var(--qp-scale));
     --qp-card-name: var(--text-xs);
     --qp-card-small: var(--text-xs);
-    --qp-card-font: calc(var(--text-sm) * var(--qp-scale));
     /* The top inset of the first row of cells, where an area's heading is
        drawn inside its own rect. It takes no row of its own, so every row of
        the rect is a place for a member. */
-    --qp-group-head: 14px;
+    --qp-group-head: calc(14px * var(--qp-scale));
     /* Folder parts follow the cell, so a density change moves them along. */
     --qp-folder-pad: var(--space-xs);
     --qp-folder-gap: var(--space-xs);
@@ -321,31 +320,34 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     content: '';
     position: absolute;
     /* The frame is the whole rect: heading, cells and all. */
-    inset: var(--space-xs);
+    inset: 0;
     border: 1px solid var(--qp-line);
     border-radius: var(--qp-frame-radius);
     background: color-mix(in srgb, var(--qp-group) 60%, transparent);
-    visibility: hidden;
+    opacity: 0.45;
     pointer-events: none;
 }
 
 .qp-grid:has(> .qp-preview) .qp-group::before,
-.qp-group:has(> .qp-group-heading:is(:hover, :focus-visible), > .qp-group-resize:hover)::before {
-    visibility: visible;
+.qp-group:is(:hover, :focus-within)::before {
+    opacity: 1;
 }
 
 .qp-window .qp-group-heading {
     position: absolute;
-    inset: var(--space-xs) var(--space-xs) auto;
-    height: calc(var(--qp-cell) * 0.25);
-    width: calc(100% - 2 * var(--space-xs));
-    padding-inline: var(--space-sm);
-    gap: var(--space-xs);
+    z-index: 1;
+    inset: 0 0 auto;
+    height: var(--qp-group-head);
+    width: 100%;
+    padding: 0 var(--space-xs);
+    border: 0;
+    gap: var(--space-2xs);
     justify-content: flex-start;
     overflow: hidden;
-    font-weight: 600;
-    font-size: var(--qp-card-font);
-    color: var(--text);
+    font-weight: 500;
+    font-size: var(--qp-card-name);
+    line-height: 1.15;
+    color: var(--text-sub);
     cursor: grab;
 }
 
@@ -383,7 +385,12 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     pointer-events: none;
     transition: opacity var(--transition-fast);
 }
-.qp-group-heading[data-unnamed]::before { padding-inline: var(--space-sm); }
+.qp-group-heading[data-unnamed]:not(.qp-folder-name)::before {
+    position: static;
+    order: 1;
+    overflow: hidden;
+}
+.qp-group-heading[data-unnamed]::after { display: none; }
 .qp-folder-name[data-unnamed]::before,
 .qp-folder-label[data-unnamed]::before { justify-content: center; }
 .qp-group-heading[data-unnamed]:hover::before,
@@ -434,20 +441,31 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     height: 100%;
     margin: 0;
     border: 0;
-    gap: calc(var(--space-sm) - var(--space-2xs));
+    /* Keep loose cards, compact folders and all group rows on the same baseline. */
+    padding-top: var(--qp-group-head);
+    gap: var(--space-2xs);
 }
 
 .qp-window .qp-workspace .qp-card:hover { background: transparent; }
 .qp-workspace .qp-card:hover .qp-card-art { box-shadow: 0 0 0 var(--space-xs) var(--accent-bg); }
 .qp-card[aria-busy="true"] { opacity: .75; }
-#grid .qp-card-art {
+.qp-card-art {
     display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
     place-items: center;
     width: var(--qp-grid-icon);
     height: var(--qp-grid-icon);
     flex: none;
     border-radius: var(--qp-control-radius);
     pointer-events: none;
+}
+/* In an expanded group, trade 2px on each side for breathing room.
+   The margin keeps the icon centre, caption and full-cell hit target fixed. */
+.qp-group-body .qp-card:not([data-missing]) .qp-card-art {
+    --qp-group-icon: calc(var(--qp-grid-icon) - 2 * var(--space-2xs));
+    width: var(--qp-group-icon);
+    height: var(--qp-group-icon);
+    margin-block: var(--space-2xs);
 }
 :is(.qp-card-art, .qp-micro-cell)[data-kind="directory"] { --qp-icon-ink: var(--warning); }
 :is(.qp-card-art, .qp-micro-cell)[data-kind="file"] { --qp-icon-ink: var(--text-sub); }
@@ -458,6 +476,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 .qp-card-art > * { grid-area: 1 / 1; }
 .qp-card-art .qp-card-icon { width: calc(var(--qp-cell) * 0.34375); height: calc(var(--qp-cell) * 0.34375); color: var(--qp-icon-ink, var(--accent)); }
+.qp-group-body .qp-card:not([data-missing]) .qp-card-icon { width: 68.75%; height: 68.75%; }
 .qp-card-art img { width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
 .qp-card-art[data-loaded] img { visibility: visible; }
 .qp-card-art[data-loaded] .qp-card-icon { visibility: hidden; }
@@ -604,7 +623,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-folder-open-btn .icon { font-size: var(--qp-card-small); }
 .qp-folder-open-btn:hover { color: var(--text); }
 .qp-folder-all { font-size: var(--qp-card-small); line-height: 1; color: var(--text-sub); }
-.qp-folder-label { position: relative; }
+.qp-folder-label { position: relative; width: 100%; min-height: 1.15em; }
 
 .qp-group-offer {
     display: grid;
@@ -677,10 +696,11 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-window .qp-dock-slot .qp-card {
     border: 0;
 }
-#dock .qp-card-art, #overflow .qp-card-art {
+#dock .qp-card-art {
     width: var(--qp-dock-icon);
     height: var(--qp-dock-icon);
 }
+#overflow .qp-card-art { width: 32px; height: 32px; }
 
 #dock .qp-dock-slot .qp-card {
     height: calc(100% - 2px);
@@ -690,7 +710,6 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     overflow: visible;
 }
 #dock .qp-card :is(.qp-card-name, .qp-card-state) { display: none; }
-#dock .qp-card[data-missing] .qp-card-art { width: var(--qp-dock-icon); height: var(--qp-dock-icon); }
 #dock .qp-card[data-missing]::before {
     content: '';
     position: absolute;
