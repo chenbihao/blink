@@ -18,13 +18,13 @@ import {
 import {attachDrag} from "./drag.js";
 import {attachExternalDrop} from "./external-drop.js";
 import {createFolders} from "./folders.js";
-import {createGroup, expandGroup, foldGroup} from "./groups.js";
+import {createGroup, foldGroup} from "./groups.js";
 import {cancelEdit, editInline, isEditing} from "./inline-edit.js";
 import {placeLabel, undoLabel} from "./labels.js";
 import {density} from "./density.js";
 import {hideLabel} from "./name-label.js";
 import {
-    activeWorkspace, CELL, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members,
+    activeWorkspace, CELL, expandCandidate, folderPlace, gridPlace, groupOf, isFolder, MAX_WORKSPACES, members,
     wirePlace, workspaceView,
 } from "./layout.js";
 import {attachMenu} from "./menu.js";
@@ -321,9 +321,10 @@ function notice(edit, result, added) {
     if (edit.kind === "create_folder") {
         return [edit.title ? tr("folderCreated", {title: edit.title}) : tr("folderCreatedUnnamed"), actions];
     }
-    if (edit.kind === "set_group_mode") return [tr("groupModeSet", {mode: tr("mode_" + edit.mode)}), actions];
-    if (edit.kind === "fold_group") return [tr("folded"), actions];
-    if (edit.kind === "expand_group") return [tr("expanded"), actions];
+    if (edit.kind === "set_group_mode" || edit.kind === "fold_group") {
+        return [tr("groupModeSet", {mode: tr(edit.mode === "large" ? "makeLarge" : "makeCompact")}), actions];
+    }
+    if (edit.kind === "expand_group") return [tr("expanded", {shape: `${edit.rect.w}×${edit.rect.h}`}), actions];
     if (edit.kind === "create_workspace") return [tr("workspaceCreated", {title: edit.title}), actions];
     if (edit.kind === "remove_workspace") return [tr("workspaceDeleted"), actions];
     if (edit.kind === "move_card_to_workspace" || edit.kind === "move_group_workspace") {
@@ -543,6 +544,7 @@ function menuItems(id, event) {
                     url => commit({kind: "share_url", id, url})))] : []),
             ...(layout.sync?.previous?.[id] ? [item("restoreBinding", () => commit({kind: "restore_binding", id}))] : []),
             ...(!editable() ? [] : [
+                {separator: true},
                 item("rename", () => dialogs.rename(card)),
                 ...(filed ? (byHand(owner) ? [
                     item("moveToFront", () => moveWithin(card, owner, true)),
@@ -552,30 +554,47 @@ function menuItems(id, event) {
                     title: tr("move"), span: card.span, card, preferred: card.place, at,
                     apply: place => commit({kind: "move", id, place}),
                 })),
+                {separator: true},
                 item("remove", () => commit({kind: "remove", id}), true),
             ]),
         ];
     }
     if (group && editable()) {
         const folder = isFolder(group);
-        const multiWorkspace = (layout.workspaces?.length ?? 0) > 1;
+        const display = [];
+        if (folder) {
+            const rect = expandCandidate(state().layout, group);
+            if (rect) display.push({
+                label: tr("expandFolder", {shape: `${rect.w}×${rect.h}`}),
+                run: () => dialogs.changeMode(group, "expanded"),
+            });
+        }
+        if (folder || members(layout, group).length) {
+            if (group.display_mode !== "large") {
+                display.push(item("makeLarge", () => dialogs.changeMode(group, "large")));
+            }
+            if (group.display_mode !== "compact") {
+                display.push(item("makeCompact", () => folder
+                    ? dialogs.changeMode(group, "compact") : foldGroup({state, commit, group})));
+            }
+        }
+        if (folder) {
+            const manual = byHand(group);
+            display.push(item(manual ? "sortByUse" : "sortManual",
+                () => setSortMode(group, manual ? "frequent" : "manual")));
+        } else {
+            display.push(item("resizeGroup", () => dialogs.groupRect(group, "resize", at)));
+        }
         return [
-            item(folder ? "addToFolder" : "addToGroup", () => dialogs.pickTarget({group: id, at})),
+            item("addToGroup", () => dialogs.pickTarget({group: id, at})),
             item("rename", () => dialogs.rename(group)),
-            ...(multiWorkspace ? [item("moveWorkspace", () => dialogs.moveGroupWorkspace(group, at))] : []),
-            ...(folder ? [
-                item("expandFolder", () => expandGroup({state, commit, group})),
-                item(group.display_mode === "large" ? "makeCompact" : "makeLarge",
-                    () => dialogs.changeMode(group, group.display_mode === "large" ? "compact" : "large", at)),
-                item("moveFolder", () => dialogs.groupRect(group, "move", at)),
-                item(byHand(group) ? "sortByUse" : "sortManual",
-                    () => setSortMode(group, byHand(group) ? "frequent" : "manual")),
-            ] : [
-                item("moveGroup", () => dialogs.groupRect(group, "move", at)),
-                item("resize", () => dialogs.groupRect(group, "resize", at)),
-                // An empty area has nothing to put in a folder.
-                ...(members(layout, group).length ? [item("foldFolder", () => foldGroup({state, commit, group}))] : []),
-            ]),
+            {separator: true},
+            ...display,
+            {separator: true},
+            item("moveGroup", () => dialogs.groupRect(group, "move", at)),
+            ...((layout.workspaces?.length ?? 0) > 1
+                ? [item("moveWorkspace", () => dialogs.moveGroupWorkspace(group, at))] : []),
+            {separator: true},
             item("dissolve", () => dialogs.dissolve(group, at)),
         ];
     }
@@ -861,29 +880,27 @@ resolution.addEventListener("change", function rescaled() {
 });
 
 document.addEventListener("click", event => {
-    // A folder's preview, expand button or "+N All" cell opens what it holds.
-    // Clicking a folder's name with the pointer only focuses it so a second
-    // click can rename it instead of opening the flyout; keyboard Enter/Space
-    // (event.detail === 0) on the folder name still opens the flyout.
-    const edited = isEditing() && !event.target.closest("#inline-input");
+    if (isEditing()) return;
+    // Native keyboard activation clicks the heading with detail 0. Pointer
+    // clicks only focus it, leaving both clicks of a rename on the heading.
     const opener = event.target.closest("[data-folder-open]");
-    const name = event.target.closest(".qp-folder-name, .qp-folder-label");
-    const opened = Number(opener?.dataset.folderOpen ?? name?.dataset.group);
-    if (!edited && (!name || event.detail === 0)
-        && layout?.groups.some(group => group.id === opened && isFolder(group))) {
-        folders.toggle(opened);
+    const heading = event.detail === 0 ? event.target.closest(".qp-group-heading") : null;
+    const opened = Number(opener?.dataset.folderOpen ?? heading?.dataset.group);
+    if (opened && layout && isFolder(groupOf(layout, opened))) {
+        // Only a pointer press can also light-dismiss the flyout it is on.
+        if (heading) folders.show(opened);
+        else folders.toggle(opened);
         return;
     }
     const id = Number(event.target.closest(".qp-card")?.dataset.object);
     const card = layout?.cards.find(card => card.id === id);
-    if (card && !edited) void activate(card);
+    if (card) void activate(card);
 });
 
-// Double-clicking a group's or folder's name edits it inline; a single click
-// only focuses, and locked boards do not allow renaming.
+// Double-click the heading to edit it in any view unless the board is locked.
 document.addEventListener("dblclick", event => {
     if (!editable() || busy || event.target.closest("#inline-input") || isEditing()) return;
-    const target = event.target.closest(".qp-group-heading, .qp-folder-label")?.closest("[data-object]");
+    const target = event.target.closest(".qp-group-heading");
     const id = Number(target?.dataset.object);
     const group = id && layout?.groups.find(item => item.id === id);
     if (group) {

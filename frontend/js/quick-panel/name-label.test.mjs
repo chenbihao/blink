@@ -225,6 +225,17 @@ test("over the text it stands for: centred on the name, and never under the foot
         within: {...cardBox, top: 520}}).top, 561);
 });
 
+test("a cut name slides left of the resize handle, or up at the viewport edge", () => {
+    const anchor = {left: 300, top: 250, width: 56, height: 13};
+    const within = {left: 298, top: 204, width: 60, height: 64};
+    const options = {anchor, within, size: {width: 160, height: 23}, viewport, mode: "over"};
+    const grip = {left: 342, top: 252, width: 16, height: 16};
+    assert.deepEqual(placeLabel({...options, grip}), {left: 178, top: 245});
+    assert.deepEqual(placeLabel({...options, grip: {...grip, left: 400}}), {left: 236, top: 245});
+    assert.deepEqual(placeLabel({...options, grip: {...grip, left: 420}}), {left: 248, top: 245});
+    assert.deepEqual(placeLabel({...options, size: {width: 400, height: 39}, grip}), {left: 128, top: 209});
+});
+
 test("a card with a whole name says nothing; with its name cut off it says the name over the name, and gives it back when it goes", t => {
     t.mock.timers.enable({apis: ["setTimeout"]});
     clean(t);

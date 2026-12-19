@@ -97,6 +97,7 @@ export class Element {
 
     get firstElementChild() { return this.children[0] ?? null; }
     get lastElementChild() { return this.children.at(-1) ?? null; }
+    get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); }
     get offsetWidth() { return this.box.width; }
     get isConnected() {
         let top = this;
@@ -324,7 +325,7 @@ export function installPanel() {
     };
     Object.assign(globalThis, {
         document, Element,
-        Image: class extends Element {},
+        Image: class extends Element { constructor() { super("img"); } },
         // An <option> of a <select>: its text, and the value it stands for.
         Option: class extends Element {
             constructor(text, value) {

@@ -25,7 +25,7 @@ function menu(options = {}) {
         open: intent => asked.push(`open:${intent}`),
         locate: act("locate"), rebind: act("rebind"), review: act("review"), showSource: act("showSource"),
         copyPath: act("copyPath"), copyTarget: act("copyTarget"),
-    });
+    }).filter(row => !row.separator);
     return {
         labels: rows.map(row => row.label),
         /** What choosing each row in turn asks for. */

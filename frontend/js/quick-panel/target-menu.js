@@ -40,6 +40,7 @@ export function targetItems({target, pending = false, failed = false, locate = "
             row("retry", () => actions.open("open")),
             row(locate, actions.locate),
             row("viewSource", actions.showSource),
+            {separator: true},
             ...copyRows,
         ];
     }
@@ -49,6 +50,7 @@ export function targetItems({target, pending = false, failed = false, locate = "
             row("reveal", () => actions.open("reveal")),
             ...(shortcut ? [row("revealTarget", () => actions.open("reveal_target"))] : []),
         ] : []),
+        {separator: true},
         row(web ? "editUrl" : "rebind", actions.rebind),
         ...copyRows,
     ];

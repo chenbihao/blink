@@ -2,7 +2,7 @@ import * as view from "./view.js";
 import {editInline} from "./inline-edit.js";
 import {action, control, option, text} from "./controls.js";
 import {
-    dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, members, modeCandidate,
+    dockPlace, dropOutcome, firstFree, folderPlace, gridPlace, groupOf, isFolder, modeCandidate,
     previewCard, SINGLE,
 } from "./layout.js";
 import {placeLabel} from "./labels.js";
@@ -315,8 +315,7 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
         if (!node) return;
         const isGroup = state().layout?.groups.some(group => group.id === item.id) ?? false;
         // Dock icons have no visible text, so their input opens above the icon.
-        // A group has its name as the whole heading (or label inside a compact
-        // folder tile), so the input covers that and may be empty.
+        // Every group edits its heading and may have an empty name.
         const label = node.querySelector(".qp-card-name");
         const covers = label?.getClientRects().length ? label : node.querySelector(".qp-card-art") ?? node;
         const align = covers !== label ? node.classList.contains("qp-group-heading") ? "center" : "above" : "bottom";
@@ -400,49 +399,56 @@ export function createDialogs({state, commit, commitBatch, pick, isCurrent, busy
         return Promise.resolve(false);
     }
 
-    /** Give a group another shape where it stands; when it must move, preview
-     *  and confirm before committing; when nothing fits, open the placement form. */
-    function changeMode(group, mode, at, rect = null) {
-        const snapshot = state();
-        const {layout, epoch: originEpoch, activeWorkspaceId: originWorkspace} = snapshot;
-        const target = rect ?? modeCandidate(layout, group, mode, view.viewport());
-        if (target) {
-            const inPlace = target.x === group.rect.x && target.y === group.rect.y;
-            if (inPlace) {
-                return commit({kind: "set_group_mode", id: group.id, mode, rect: target});
-            }
-            const originRevision = layout.revision;
-            view.showRects([target], true);
-            view.revealRect(target);
-            openPopover({
-                anchor: at ?? nodeOf(group.id) ?? view.optionsButton,
-                avoid: view.previewNodes(),
-                title: tr(mode === "expanded" ? "expandFolder" : mode === "large" ? "makeLarge" : "makeCompact"),
-                onClose: () => { view.clearPreview(); },
-                build({message, confirm}) {
-                    message.textContent = tr("noShapeForMembers", {count: members(layout, group).length});
-                    const save = confirm(async () => {
-                        const latest = state();
-                        if (latest.epoch !== originEpoch
-                            || latest.activeWorkspaceId !== originWorkspace
-                            || latest.layout?.revision !== originRevision) {
-                            closePopover();
-                            return;
-                        }
-                        closePopover();
-                        await commit({kind: "set_group_mode", id: group.id, mode, rect: target});
-                    }, tr("moveHere"));
-                    save.focus();
-                },
-            });
-            return Promise.resolve(false);
+    /** Show a single landing area when the group cannot stay at its origin. */
+    function changeMode(group, mode) {
+        const {layout, epoch, activeWorkspaceId, recovery} = state();
+        if (!layout || layout.locked || recovery || busy()) return false;
+        const rect = modeCandidate(layout, group, mode, view.viewport());
+        if (!rect) {
+            view.feedback(tr("noSpace"), [], true);
+            return false;
         }
-        groupForm(forms, {
-            group, mode: "mode", display: mode, at,
-            title: tr(mode === "expanded" ? "expandFolder" : mode === "large" ? "makeLarge" : "makeCompact"),
-            apply: place => commit({kind: "set_group_mode", id: group.id, mode, rect: place}),
+        const expand = mode === "expanded";
+        const edit = expand ? {kind: "expand_group", id: group.id, rect}
+            : {kind: "set_group_mode", id: group.id, mode, rect};
+        const rows = Math.max(0, rect.y + rect.h - layout.rows);
+        if (!rows && rect.x === group.rect.x && rect.y === group.rect.y) return commit(edit);
+        const {scrollLeft, scrollTop} = view.workspace;
+        if (rows > 0) view.expandCanvas("rows", rect.y + rect.h);
+        view.showRects([rect], true);
+        view.revealRect(rect);
+        const heading = view.groupNode(group.id);
+        let accepted = false;
+        const current = () => {
+            const latest = state();
+            return !!latest.layout && !latest.layout.locked && !latest.recovery
+                && latest.epoch === epoch && latest.activeWorkspaceId === activeWorkspaceId
+                && latest.layout.revision === layout.revision;
+        };
+        openPopover({
+            anchor: view.previewNodes()[0],
+            avoid: heading ? [heading] : [],
+            focus: heading,
+            title: expand ? tr("expandFolder", {shape: `${rect.w}×${rect.h}`})
+                : tr(mode === "large" ? "makeLarge" : "makeCompact"),
+            onClose() {
+                view.clearPreview();
+                view.resetCanvasExpansion();
+                if (!accepted && current()) {
+                    view.workspace.scrollLeft = scrollLeft;
+                    view.workspace.scrollTop = scrollTop;
+                }
+            },
+            build({message, confirm}) {
+                message.textContent = rows > 0 ? tr("confirmGroupGrow", {rows}) : tr("confirmGroupMove");
+                confirm(() => {
+                    accepted = current() && !busy();
+                    closePopover();
+                    if (accepted) return commit(edit);
+                }, tr(expand ? "expandHere" : "moveHere"));
+            },
         });
-        return Promise.resolve(false);
+        return false;
     }
 
     /** Dissolve a group: the host places every member on the grid. */

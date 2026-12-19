@@ -4,12 +4,12 @@ import {installPanel} from "./panel-test-support.mjs";
 
 const panel = installPanel();
 const view = await import("./view.js");
-const {createGroup, createRect, expandCandidate, expandGroup, foldGroup} = await import("./groups.js");
+const {createGroup, createRect, foldGroup} = await import("./groups.js");
 const {createDialogs} = await import("./dialogs.js");
 const {cancelEdit, isEditing} = await import("./inline-edit.js");
 const {closePopover, isPopoverOpen} = await import("./popover.js");
 const {groupName, placeLabel} = await import("./labels.js");
-const {expandPlan, planExpand} = await import("./layout.js");
+const {expandCandidate, expandPlan, planExpand} = await import("./layout.js");
 const {tr} = await import("./strings.js");
 
 const shown = {layout: null, locked: false};
@@ -122,19 +122,20 @@ test("a new group is a 2×2 in view, falls back by Manhattan distance, and previ
 });
 
 test("expanding at the origin ignores relative member coordinates but respects loose cards and edges", async () => {
+    const dialogs = createDialogs({state, commit, busy: () => false});
     const folder = group(1, "", {x: 0, y: 0, w: 1, h: 1}, "compact",
         {last_expanded: {w: 2, h: 2, cells: {3: [0, 0]}}});
     const layout = {columns: 8, rows: 6, groups: [folder, group(2, "", {x: 3, y: 0, w: 2, h: 2})],
         cards: [card(3, 0, 0, undefined, 1), card(4, 1, 0, undefined, 2)]};
     show(layout);
-    assert.equal(await expandGroup({state, commit, group: folder}), true);
+    assert.equal(await dialogs.changeMode(folder, "expanded"), true);
     assert.deepEqual(edits, [{kind: "expand_group", id: 1, rect: {x: 0, y: 0, w: 2, h: 2}}]);
     for (const blocked of [
         {...layout, cards: [...layout.cards, card(5, 1, 0)]},
         {...layout, groups: [{...folder, rect: {...folder.rect, x: 7}}, layout.groups[1]]},
     ]) {
         show(blocked);
-        assert.equal(await expandGroup({state, commit, group: blocked.groups[0]}), false);
+        assert.equal(await dialogs.changeMode(blocked.groups[0], "expanded"), false);
         assert.equal(isPopoverOpen(), true);
         assert.equal(edits.length, 0);
         closePopover();
@@ -179,21 +180,40 @@ test("folding remembers size and relative cells, expanding preserves holes and f
         1: {x: 0, y: 0}, 2: {x: 2, y: 0}, 3: {x: 1, y: 1}, 4: {x: 0, y: 1},
     });
 
-    // Blocked in place: expandGroup opens a preview popover instead of throwing, and commits on choice.
+    const dialogs = createDialogs({state, commit, busy: () => false});
     const blocker = group(2, "Blocker", {x: 3, y: 1, w: 1, h: 1}, "expanded");
     const blocked = {columns: 12, rows: 8, workspaces: [{id: 1, title: "默认", columns: 12, rows: 8}], groups: [compact, blocker], cards: foldedMembers};
     show(blocked);
-    assert.equal(await expandGroup({state, commit, group: compact}), false);
+    assert.equal(await dialogs.changeMode(compact, "expanded"), false);
     assert.equal(isPopoverOpen(), true);
-    const choiceBtn = document.querySelector(".qp-group-offer button");
-    assert.ok(choiceBtn, "popover renders relocation choice");
-    choiceBtn.emit("click");
-    await Promise.resolve();
+    assert.equal(panel.byId.get("popover-title").textContent, "展开分组（3×3）");
+    panel.byId.get("popover-form").emit("submit");
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(isPopoverOpen(), false);
     assert.equal(edits.length, 1);
     assert.equal(edits[0].kind, "expand_group");
     assert.equal(edits[0].id, 1);
     closePopover();
+});
+
+test("blocked expansion and medium folder preview the same nearby space without extending the canvas", async () => {
+    const small = group(1, "Work", {x: 3, y: 0, w: 1, h: 1}, "compact");
+    const right = group(2, "Test", {x: 4, y: 0, w: 2, h: 2}, "large");
+    const layout = {columns: 8, rows: 6, groups: [small, right],
+        cards: [card(10, 2, 0), ...[0, 1, 2].map(i => card(11 + i, i, 0, undefined, 1))]};
+    show(layout);
+    const dialogs = createDialogs({state, commit, busy: () => false});
+    for (const mode of ["large", "expanded"]) {
+        dialogs.changeMode(small, mode);
+        const [preview] = view.previewNodes();
+        assert.deepEqual(["--x", "--y", "--w", "--h"].map(key => preview.style[key]), [3, 2, 2, 2]);
+        assert.equal(panel.byId.get("popover-message").textContent, tr("confirmGroupMove"));
+        assert.deepEqual(edits, []);
+        if (mode === "large") closePopover();
+    }
+    panel.byId.get("popover-form").emit("submit");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(edits, [{kind: "expand_group", id: 1, rect: {x: 3, y: 2, w: 2, h: 2}}]);
 });
 
 test("a folder with no memory lays its members out near-square matching Rust", () => {
@@ -240,35 +260,117 @@ test("unnamed groups show no fake title at rest, expose data-unnamed, and use po
     assert.equal(unnamedHeading.querySelector("span").textContent, "");
     assert.equal(unnamedHeading.hasAttribute("data-unnamed"), true);
     assert.equal(unnamedHeading.dataset.hint, tr("doubleClickToName"));
-    assert.ok(unnamedHeading.querySelector(".qp-group-grip"));
     assert.equal(unnamedHeading.closest(".qp-group").dataset.group, "1");
-
-    // Compact folder: preview first, name below, no fake title text.
-    const compactTile = view.grid.querySelector('.qp-folder-tile[data-object="3"]');
-    assert.equal(compactTile.children[0].className, "qp-micro");
-    assert.equal(compactTile.children[1].className, "qp-card-name qp-folder-label");
-    assert.equal(compactTile.children[1].textContent, "");
-    assert.equal(compactTile.children[1].dataset.unnamed, "");
-
-    // Large folder: name has NO data-folder-open; separate expand button beside it does.
-    const largeName = view.grid.querySelector('.qp-folder-name[data-object="4"]');
-    assert.equal(largeName.dataset.folderOpen, undefined);
-    assert.equal(largeName.querySelector("span").textContent, "");
-    assert.equal(largeName.hasAttribute("data-unnamed"), true);
-    assert.ok(largeName.parentElement.querySelector('.qp-folder-open-btn[data-folder-open="4"]'));
-
-    // Large folder with 5 members: 3 direct tiles + 4th "+2 全部" cell, plus separate open button beside name.
-    const fiveMembers = [1, 2, 3, 4, 5].map(i => card(i, i - 1, 0, {w: 1, h: 1}, 4));
-    show({...layout, cards: fiveMembers});
-    const largeFrame = view.grid.querySelector('.qp-folder[data-folder="4"]');
-    assert.equal(largeFrame.querySelectorAll(".qp-tile").length, 3);
-    assert.equal(largeFrame.querySelector(".qp-folder-count").textContent, "+2");
-    assert.equal(largeFrame.querySelector(".qp-folder-all").textContent, tr("folderAll"));
-    assert.ok(largeFrame.querySelector('.qp-folder-open-btn[data-folder-open="4"]'));
-
-    // Locked board hides unnamed hints via CSS attribute and omits grip icon.
+    for (const id of [3, 4]) {
+        const heading = view.groupNode(id);
+        assert.equal(heading.dataset.hint, tr("doubleClickToName"));
+        assert.equal(heading.dataset.folderOpen, undefined);
+        assert.equal(heading.querySelector("span").textContent, "");
+        const opener = heading.closest(".qp-group").querySelector("[data-folder-open]");
+        assert.equal(opener.dataset.folderOpen, String(id));
+        assert.equal(opener.dataset.object, undefined);
+        assert.equal(opener.contains(heading) || heading.contains(opener), false);
+    }
     show(layout, true);
-    assert.equal(view.grid.querySelector('[data-object="1"] .qp-group-grip'), null);
+    assert.equal(view.grid.querySelector("[data-hint], [data-resize-group]"), null);
+});
+
+test("preview and collapsed groups show the first four in flyout order without changing manual order", async () => {
+    const {createFolders} = await import("./folders.js");
+    let usage;
+    const folders = createFolders({state, usage: () => usage, failed: () => new Set(), opening: () => new Set()});
+    for (const count of [1, 4, 5, 10]) {
+        const cards = Array.from({length: count}, (_, i) => card(10 + i, i, 0, {w: 2, h: 1}, 1));
+        const bindings = Object.fromEntries(cards.map(c => [c.id, {kind: "file", path: c.title}]));
+        const layout = {columns: 6, rows: 6, cards, bindings, groups: []};
+        const original = structuredClone(cards);
+        for (const order of ["manual", "frequent"]) {
+            usage = {folders: {1: order}, cards: Object.fromEntries(cards.map(c => [c.id, {hit_count: c.id}]))};
+            const ordered = order === "manual" ? cards : cards.toReversed();
+            const expected = ordered.slice(0, 4);
+            shown.layout = layout;
+            const draw = (mode, size) => {
+                layout.groups = [group(1, "Tools", {x: 0, y: 0, w: size, h: size}, mode)];
+                view.render(layout, false, new Set(), new Set(), usage);
+                folders.show(1);
+                const all = panel.popover.querySelectorAll(".qp-card").map(node => Number(node.dataset.object));
+                assert.deepEqual(all, ordered.map(c => c.id));
+                closePopover();
+            };
+            draw("large", 2);
+            const direct = view.grid.querySelectorAll(".qp-card");
+            assert.deepEqual(direct.map(node => Number(node.dataset.object)), expected.map(c => c.id));
+            assert.deepEqual(direct.map(node => node.querySelector(".qp-card-name").textContent), expected.map(c => c.title));
+            assert.deepEqual(direct.map(node => ["x", "y", "w", "h"].map(k => node.parentElement.style["--" + k])),
+                [[0, 0, 1, 1], [1, 0, 1, 1], [0, 1, 1, 1], [1, 1, 1, 1]].slice(0, count));
+            assert.equal(view.grid.querySelector(".qp-group-all span").textContent, "全部 " + count);
+            const icons = direct.map(node => node.querySelector("img").src);
+            draw("compact", 1);
+            assert.deepEqual(view.grid.querySelectorAll(".qp-micro-cell img").map(node => node.src.split("?")[0]),
+                icons.map(src => src.split("?")[0]));
+            assert.equal(view.grid.querySelectorAll("[data-object]").length, 1);
+            assert.deepEqual(cards, original);
+        }
+    }
+});
+
+test("fit to contents previews the outer edge of spans, preserves holes and skips unchanged sizes", async () => {
+    const area = group(1, "Tools", {x: 2, y: 1, w: 6, h: 5});
+    const layout = {columns: 9, rows: 6, groups: [area], cards: [card(10, 2, 1, {w: 2, h: 2}, 1)]};
+    const dialogs = createDialogs({state, commit, busy: () => false});
+    const resize = () => dialogs.groupRect(area, "resize");
+    const submit = () => panel.byId.get("popover-form").emit("submit");
+    const fit = () => panel.byId.get("popover-body").querySelector("button");
+    show(layout);
+    resize();
+    assert.equal(fit().firstElementChild.textContent, "适应内容");
+    fit().emit("click");
+    assert.deepEqual(edits, []);
+    assert.equal(view.previewNodes()[0].style["--w"], 4);
+    closePopover();
+    assert.deepEqual(edits, []);
+    resize();
+    fit().emit("click");
+    submit();
+    await new Promise(resolve => setImmediate(resolve));
+    closePopover();
+    assert.deepEqual(edits, [{kind: "set_group_rect", id: 1, rect: {x: 2, y: 1, w: 4, h: 3}}]);
+    assert.deepEqual(layout.cards[0].place, {kind: "grid", workspace: 1, group: 1, x: 2, y: 1});
+    area.rect = edits[0].rect;
+    show(layout);
+    resize();
+    fit().emit("click");
+    assert.equal(panel.byId.get("popover-actions").querySelector(".qp-primary").disabled, true);
+    submit();
+    await Promise.resolve();
+    closePopover();
+    assert.deepEqual(edits, []);
+    layout.cards = [];
+    resize();
+    assert.equal(fit(), null);
+    closePopover();
+});
+
+test("a full board previews a 2×2 extension and discards a stale confirmation", async () => {
+    const area = group(1, "Pack", {x: 0, y: 0, w: 1, h: 1});
+    const layout = {revision: 7, columns: 2, rows: 2, groups: [area],
+        cards: [card(10, 0, 0, undefined, 1), card(11, 1, 0, {w: 1, h: 2})]};
+    show(layout);
+    const dialogs = createDialogs({state, commit, busy: () => false});
+    const submit = () => panel.byId.get("popover-form").emit("submit");
+    dialogs.changeMode(area, "large");
+    assert.equal(view.previewNodes()[0].style["--y"], 2);
+    assert.equal(panel.byId.get("popover-message").textContent, tr("confirmGroupGrow", {rows: 2}));
+    assert.deepEqual(edits, []);
+    shown.layout = {...layout, revision: 8};
+    submit();
+    await Promise.resolve();
+    assert.deepEqual(edits, []);
+    assert.equal(view.previewNodes().length, 0);
+    dialogs.changeMode(area, "large");
+    submit();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(edits, [{kind: "set_group_mode", id: 1, mode: "large", rect: {x: 0, y: 2, w: 2, h: 2}}]);
 });
 
 test("switching compact to large previews relocation before committing when blocked in place", async () => {
@@ -286,6 +388,9 @@ test("switching compact to large previews relocation before committing when bloc
         forms: {close: () => {}},
     });
     // (5,5) cannot grow to 2×2 inside a 6×6 board, so it must relocate -> preview popover first.
+    assert.equal(await dialogs.changeMode(small, "large"), false);
+    closePopover();
+    assert.equal(view.previewNodes().length, 0);
     assert.equal(await dialogs.changeMode(small, "large"), false);
     assert.equal(edits.length, 0);
     assert.equal(isPopoverOpen(), true);
@@ -332,8 +437,7 @@ test("inline rename allows clearing a group to empty while still refusing an emp
 
     // Compact folder can be renamed from empty to a name.
     edits.length = 0;
-    const compactTile = view.grid.querySelector('.qp-folder-tile[data-object="2"]');
-    compactTile.focus();
+    view.groupNode(2).focus();
     dialogs.rename(layout.groups[1]);
     assert.equal(input.value, "");
     input.value = "Reading";

@@ -41,7 +41,7 @@ export function createFolders({state, usage, failed, opening}) {
         const current = Math.max(0, Math.min(focused, list.length - 1));
         openPopover({
             anchor: view.grid.querySelector(`[data-folder="${id}"]`),
-            // Escape returns to the folder's tile or name, whichever the keyboard reaches.
+            // Return to the shared heading even after the board is redrawn.
             focus: view.groupNode(id),
             title: groupName(layout, group), kind: "folder", cancel: false, autofocus: !resume,
             onClose: () => {
@@ -101,7 +101,11 @@ export function createFolders({state, usage, failed, opening}) {
         show,
         toggle(id) {
             if (open === id && isPopoverOpen()) closePopover();
-            else if (dismissed?.id !== id || dismissed.pressed !== pressed) show(id);
+            else if (dismissed?.id !== id || dismissed.pressed !== pressed) {
+                // Native Escape restores the element focused when the popover opened.
+                view.groupNode(id)?.focus({preventScroll: true});
+                show(id);
+            }
         },
         rendered,
         restore,

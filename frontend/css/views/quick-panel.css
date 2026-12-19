@@ -34,17 +34,14 @@
        drawn inside its own rect. It takes no row of its own, so every row of
        the rect is a place for a member. */
     --qp-group-head: calc(14px * var(--qp-scale));
-    /* Folder parts follow the cell, so a density change moves them along. */
-    --qp-folder-pad: var(--space-xs);
-    --qp-folder-gap: var(--space-xs);
-    --qp-folder-caption: calc(var(--qp-cell) * 0.375);
+    /* Only the painted frame recedes. The positioning and drop rect stays whole. */
+    --qp-group-inset: 1px;
     --qp-tile-art: calc(var(--qp-cell) * 0.5);
     --qp-micro-icon: calc(var(--qp-grid-icon) * 0.34);
     --qp-flyout-cell: calc(var(--qp-cell) * 0.875);
     --qp-line: color-mix(in srgb, var(--text) 12%, transparent);
     --qp-dot: color-mix(in srgb, var(--text) 23%, transparent);
     --qp-group: color-mix(in srgb, var(--surface) 26%, var(--bg-glass));
-    --qp-raised: color-mix(in srgb, var(--surface) 55%, var(--bg));
     --qp-flyout-bg: var(--bg);
     /* A preview lies over the grid, so it is drawn a step above the panel's own ground. */
     --qp-preview-bg: var(--qp-group);
@@ -54,6 +51,7 @@
 
 :root[data-density="medium"] {
     --qp-cell: 76px;
+    --qp-group-inset: var(--space-2xs);
     --qp-scale: 1.1875;
     --qp-dock-h: 60px;
     --qp-sidebar-width: 208px;
@@ -61,6 +59,7 @@
 
 :root[data-density="large"] {
     --qp-cell: 88px;
+    --qp-group-inset: var(--space-xs);
     --qp-scale: 1.375;
     --qp-dock-h: 68px;
     --qp-sidebar-width: 216px;
@@ -316,49 +315,84 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     height: calc(var(--h) * var(--qp-cell));
 }
 
+/* At rest the heading and fading guides mark the group. Only reveal its
+   full footprint when positioning it or interacting with the heading. */
+.qp-group { --qp-frame-opacity: 0; }
+.qp-grid:has(> .qp-preview) .qp-group,
+.qp-group:is([data-open], :has(.qp-group-head:hover, .qp-group-heading:focus-visible, .qp-group-resize:hover)) {
+    --qp-frame-opacity: 1;
+}
+
 .qp-group::before {
     content: '';
     position: absolute;
-    /* The frame is the whole rect: heading, cells and all. */
-    inset: 0;
+    inset: var(--qp-group-inset);
     border: 1px solid var(--qp-line);
     border-radius: var(--qp-frame-radius);
     background: color-mix(in srgb, var(--qp-group) 60%, transparent);
-    opacity: 0.45;
+    opacity: var(--qp-frame-opacity);
+    transition: opacity var(--transition-fast);
     pointer-events: none;
 }
 
-.qp-grid:has(> .qp-preview) .qp-group::before,
-.qp-group:is(:hover, :focus-within)::before {
-    opacity: 1;
+.qp-group::after {
+    content: '';
+    position: absolute;
+    inset: calc(var(--qp-group-inset) + var(--qp-group-head) / 2) auto var(--qp-group-inset) var(--qp-group-inset);
+    width: 1px;
+    background: linear-gradient(to bottom, var(--qp-line), transparent);
+    opacity: calc(1 - var(--qp-frame-opacity));
+    transition: opacity var(--transition-fast);
+    pointer-events: none;
+}
+
+/* A short return marks the opposite corner, including on locked groups.
+   Only the real resize handle accepts a pointer. */
+.qp-group-body::after {
+    content: '';
+    position: absolute;
+    right: var(--qp-group-inset);
+    bottom: var(--qp-group-inset);
+    width: min(50%, var(--qp-cell));
+    height: min(50%, var(--qp-cell));
+    border: solid var(--qp-line);
+    border-width: 0 1px 1px 0;
+    border-radius: 0 0 var(--qp-control-radius) 0;
+    mask-image: radial-gradient(ellipse farthest-side at bottom right, var(--text), transparent);
+    opacity: calc(1 - var(--qp-frame-opacity));
+    transition: opacity var(--transition-fast);
+    pointer-events: none;
+}
+
+.qp-group[data-open]::before,
+.qp-group:has(.qp-group-heading:focus-visible)::before {
+    border-color: var(--accent);
+}
+
+.qp-group-head {
+    position: absolute;
+    inset: 0 0 auto;
+    display: flex;
+    z-index: 1;
 }
 
 .qp-window .qp-group-heading {
-    position: absolute;
-    z-index: 1;
-    inset: 0 0 auto;
+    flex: 1;
+    min-width: 0;
     height: var(--qp-group-head);
-    width: 100%;
-    padding: 0 var(--space-xs);
+    margin-top: var(--qp-group-inset);
+    padding: 0 var(--qp-group-inset) 0 calc(var(--qp-group-inset) + var(--space-sm));
+    gap: 0;
     border: 0;
-    gap: var(--space-2xs);
     justify-content: flex-start;
     overflow: hidden;
-    font-weight: 500;
-    font-size: var(--qp-card-name);
+    font-size: var(--text-sm);
+    font-weight: 600;
     line-height: 1.15;
-    color: var(--text-sub);
+    color: var(--text);
     cursor: grab;
+    touch-action: none;
 }
-
-.qp-group-grip {
-    flex: none;
-    color: var(--text-sub);
-    opacity: 0.6;
-    font-size: var(--qp-card-small);
-    pointer-events: none;
-}
-.qp-workspace[data-locked] .qp-group-grip { display: none; }
 .qp-group-heading span { overflow: hidden; text-overflow: ellipsis; }
 .qp-group-heading::after {
     content: '';
@@ -366,62 +400,66 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     height: 1px;
     background: linear-gradient(to right, var(--qp-line), transparent);
 }
+/* Take the gap from the rule, so long names can use the full heading. */
+.qp-group-heading:has(.qp-group-title)::after {
+    background-position: right;
+    background-size: calc(100% - var(--space-sm)) 100%;
+    background-repeat: no-repeat;
+}
 .qp-window .qp-group-heading:hover { background: transparent; }
 .qp-workspace[data-locked] .qp-group-heading { cursor: default; }
-/* A group that has not been named yet says so, faintly, while it is rested
-   on or reached by the keyboard — and says nothing at all when it is not. */
-.qp-group-heading[data-unnamed]::before,
-.qp-folder-name[data-unnamed]::before,
-.qp-folder-label[data-unnamed]::before {
+.qp-group-heading[data-unnamed]:where(:hover, :focus-visible)::after { display: none; }
+.qp-group-heading[data-unnamed]:where(:hover, :focus-visible)::before {
     content: attr(data-hint);
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    color: var(--text-sub);
-    font-weight: 400;
-    font-size: var(--qp-card-small);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--transition-fast);
-}
-.qp-group-heading[data-unnamed]:not(.qp-folder-name)::before {
-    position: static;
-    order: 1;
+    font-size: var(--qp-card-name);
     overflow: hidden;
+    text-overflow: ellipsis;
+    font-weight: 400;
+    opacity: 0.7;
 }
-.qp-group-heading[data-unnamed]::after { display: none; }
-.qp-folder-name[data-unnamed]::before,
-.qp-folder-label[data-unnamed]::before { justify-content: center; }
-.qp-group-heading[data-unnamed]:hover::before,
-.qp-group-heading[data-unnamed]:focus-visible::before,
-.qp-folder-name[data-unnamed]:hover::before,
-.qp-folder-name[data-unnamed]:focus-visible::before,
-.qp-folder-tile:hover .qp-folder-label[data-unnamed]::before,
-.qp-folder-tile:focus-visible .qp-folder-label[data-unnamed]::before { opacity: 0.6; }
-.qp-workspace[data-locked] :is(.qp-group-heading, .qp-folder-name, .qp-folder-label)[data-unnamed]::before { display: none; }
+
+.qp-window .qp-group-all {
+    flex: none;
+    height: var(--qp-group-head);
+    margin: var(--qp-group-inset) var(--qp-group-inset) 0 0;
+    padding: 0 var(--space-xs);
+    gap: var(--space-2xs);
+    border: 0;
+    font-size: var(--qp-card-small);
+    color: var(--text-sub);
+}
+.qp-window .qp-group-all:hover { color: var(--accent); background: var(--accent-bg); }
+
 .qp-group-body {
     position: absolute;
     inset: 0;
 }
 
+/* The diagonal hit area reaches the very edge without taking a square
+   out of the shortcut. The visible stroke sits just inside the edge. */
 .qp-group-resize {
     position: absolute;
     z-index: 2;
-    right: var(--space-xs);
-    bottom: var(--space-xs);
-    width: 14px;
-    height: 14px;
-    border: solid var(--text-sub);
-    border-width: 0 1px 1px 0;
-    border-radius: 0 0 var(--qp-control-radius) 0;
-    visibility: hidden;
-    opacity: var(--opacity-muted);
+    right: 0;
+    bottom: 0;
+    width: var(--space-lg);
+    height: var(--space-lg);
+    clip-path: polygon(100% 0, 100% 100%, 0 100%);
     cursor: nwse-resize;
     touch-action: none;
 }
-.qp-group:hover > .qp-group-resize,
-.qp-group-heading:focus-visible ~ .qp-group-resize { visibility: visible; }
+.qp-group-resize::before {
+    content: '';
+    position: absolute;
+    inset: 0 var(--qp-group-inset) var(--qp-group-inset) 0;
+    border: solid var(--text-sub);
+    border-width: 0 1px 1px 0;
+    border-radius: 0 0 var(--qp-control-radius) 0;
+    opacity: 0;
+}
+.qp-group:hover > .qp-group-resize::before,
+.qp-group:has(.qp-group-heading:focus-visible) > .qp-group-resize::before { opacity: var(--opacity-muted); }
+.qp-group > .qp-group-resize:hover::before { opacity: 1; border-color: var(--accent); }
 
 .qp-window .qp-card {
     width: calc(100% - 2 * var(--space-xs));
@@ -441,7 +479,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     height: 100%;
     margin: 0;
     border: 0;
-    /* Keep loose cards, compact folders and all group rows on the same baseline. */
+    /* Keep loose cards and all group rows on the same baseline. */
     padding-top: var(--qp-group-head);
     gap: var(--space-2xs);
 }
@@ -459,7 +497,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     border-radius: var(--qp-control-radius);
     pointer-events: none;
 }
-/* In an expanded group, trade 2px on each side for breathing room.
+/* In a group, trade 2px on each side for breathing room.
    The margin keeps the icon centre, caption and full-cell hit target fixed. */
 .qp-group-body .qp-card:not([data-missing]) .qp-card-art {
     --qp-group-icon: calc(var(--qp-grid-icon) - 2 * var(--space-2xs));
@@ -489,6 +527,12 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     line-height: 1.15;
 }
 .qp-card .qp-card-state { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: var(--qp-card-small); color: var(--warning); line-height: 1; }
+.qp-group-body .qp-card :is(.qp-card-name, .qp-card-state) {
+    max-width: calc(100% - 2 * var(--qp-group-inset));
+}
+.qp-group-body .qp-card[data-resize-corner] :is(.qp-card-name, .qp-card-state) {
+    max-width: calc(100% - 2 * var(--space-md));
+}
 .qp-card[data-missing] { gap: 1px; }
 .qp-window .qp-workspace .qp-card[data-missing] { gap: var(--space-2xs); }
 .qp-card[data-missing] .qp-card-art, .qp-card[data-missing] .qp-card-icon { width: calc(var(--qp-grid-icon) * 0.5); height: calc(var(--qp-grid-icon) * 0.5); }
@@ -507,22 +551,14 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 /* Where a folder would be made by resting one card on another. */
 .qp-preview.qp-folder-preview { border-style: dashed; background: color-mix(in srgb, var(--accent-bg) 60%, transparent); }
 
-/* Folders. A small one is a tile with a preview of what it holds; a large one
-   is a box of tiles under its name. Three tiles open in place and the fourth
-   shows the rest while there are more than four. */
-.qp-folder::before {
-    content: '';
+/* The entire area below a collapsed group's heading opens its list. */
+.qp-window .qp-group-thumbnails {
     position: absolute;
-    inset: var(--space-xs);
-    border: 1px solid var(--qp-line);
-    border-radius: var(--qp-frame-radius);
-    background: color-mix(in srgb, var(--qp-group) 60%, transparent);
-    transition: background-color var(--transition-fast), border-color var(--transition-fast);
+    inset: calc(var(--qp-group-head) + var(--qp-group-inset)) 0 var(--qp-group-inset);
+    padding: 0;
+    border: 0;
 }
-.qp-folder[data-open]::before { border-color: var(--accent); background: var(--accent-bg); }
-/* A small folder is its tray: the tile carries the frame's hover and open states. */
-.qp-folder[data-mode="compact"]::before { display: none; }
-.qp-folder[data-mode="compact"][data-open] .qp-folder-tile { background: var(--accent-bg); }
+.qp-window .qp-group-thumbnails:hover { background: transparent; }
 
 .qp-micro {
     display: grid;
@@ -533,97 +569,14 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     width: var(--qp-grid-icon);
     height: var(--qp-grid-icon);
     flex: none;
-    padding: var(--space-2xs);
-    border-radius: var(--qp-control-radius);
-    background: color-mix(in srgb, var(--qp-raised) 70%, transparent);
-    box-shadow: inset 0 0 0 1px var(--qp-line);
     pointer-events: none;
 }
 .qp-micro-cell { position: relative; display: grid; place-items: center; width: 100%; height: 100%; min-width: 0; min-height: 0; }
 .qp-micro-cell > * { grid-area: 1 / 1; }
 .qp-micro-cell .qp-card-icon { width: var(--qp-micro-icon); height: var(--qp-micro-icon); }
-/* The image fills its cell outright. Sized by a share of the cell, it fell back
-   to its own size in the "more" tile, whose preview is as tall as the flex leaves. */
 .qp-micro-cell img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
 .qp-micro-cell[data-loaded] img { visibility: visible; }
 .qp-micro-cell[data-loaded] .qp-card-icon { visibility: hidden; }
-
-/* The tile sits above the folder's frame, and its preview takes the hover a card's art gets. */
-.qp-window .qp-folder-tile { position: relative; z-index: 1; }
-.qp-window .qp-workspace .qp-folder-tile:hover .qp-micro {
-    box-shadow: inset 0 0 0 1px var(--qp-line), 0 0 0 var(--space-xs) var(--accent-bg);
-}
-
-.qp-folder-box {
-    position: absolute;
-    inset: calc(var(--qp-folder-caption) + 2 * var(--space-xs)) var(--qp-folder-pad) var(--qp-folder-pad);
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-rows: repeat(2, minmax(0, 1fr));
-    gap: var(--qp-folder-gap);
-}
-.qp-folder-cell { position: relative; min-width: 0; min-height: 0; }
-.qp-window .qp-folder-cell .qp-card {
-    justify-content: center;
-    padding: var(--space-2xs);
-    border-radius: var(--qp-control-radius);
-}
-.qp-folder-cell .qp-card :is(.qp-card-name, .qp-card-state) { display: none; }
-.qp-window .qp-workspace .qp-folder-more {
-    width: 100%;
-    height: 100%;
-    padding: var(--space-2xs);
-    flex-direction: column;
-    gap: var(--space-2xs);
-    border-radius: var(--qp-control-radius);
-    color: var(--text-sub);
-}
-.qp-folder-more .qp-micro {
-    width: auto;
-    height: auto;
-    flex: 1;
-    min-height: 0;
-    padding: 0;
-    background: transparent;
-    box-shadow: none;
-}
-.qp-folder-count { font-size: var(--qp-card-small); line-height: 1; }
-
-/* The name above the box is the folder's handle: it drags, edits on double-click and takes the menu. */
-.qp-folder-head {
-    position: absolute;
-    inset: var(--space-xs) var(--space-xs) auto;
-    height: var(--qp-folder-caption);
-    display: flex;
-    align-items: center;
-    gap: var(--space-2xs);
-}
-.qp-folder-head .qp-folder-name {
-    position: relative;
-    inset: auto;
-    flex: 1;
-    min-width: 0;
-    width: auto;
-    height: 100%;
-    padding: 0 var(--space-2xs);
-    justify-content: center;
-    font-weight: 500;
-    cursor: grab;
-}
-.qp-folder-name::after { display: none; }
-.qp-workspace[data-locked] .qp-folder-name { cursor: pointer; }
-.qp-folder-open-btn {
-    flex: none;
-    width: calc(var(--qp-folder-caption) - 2px);
-    height: calc(var(--qp-folder-caption) - 2px);
-    padding: 0;
-    color: var(--text-sub);
-    border-radius: var(--radius-sm);
-}
-.qp-folder-open-btn .icon { font-size: var(--qp-card-small); }
-.qp-folder-open-btn:hover { color: var(--text); }
-.qp-folder-all { font-size: var(--qp-card-small); line-height: 1; color: var(--text-sub); }
-.qp-folder-label { position: relative; width: 100%; min-height: 1.15em; }
 
 .qp-group-offer {
     display: grid;
@@ -652,7 +605,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     background: color-mix(in srgb, var(--accent-bg) 70%, transparent);
     pointer-events: none;
 }
-.qp-folder-cell .qp-card.qp-target { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--accent); }
+.qp-folder .qp-card.qp-target { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--accent); }
 
 .qp-dock-row {
     --qp-dock-slot-width: calc(var(--qp-dock-icon) + var(--space-lg));
@@ -979,7 +932,8 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .qp-window button, :is(.qp-dialog, .qp-popover) button, .qp-dock-slot .qp-card-art, .qp-folder::before {
+    .qp-window button, :is(.qp-dialog, .qp-popover) button, .qp-dock-slot .qp-card-art,
+    .qp-group::before, .qp-group::after, .qp-group-body::after {
         transition: none;
     }
     .qp-dock-slot .qp-card-art { transform: none !important; }
@@ -1018,6 +972,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 }
 /* A card's name on show stands over the card's own text. That text keeps its room and goes out
    of sight until the name goes; the card stays where the pointer is, under the name. */
+.qp-group-heading.qp-name-shown .qp-group-title,
 .qp-card.qp-name-shown :is(.qp-card-name, .qp-card-state) { visibility: hidden; }
 
 /* Inline rename */
@@ -1039,7 +994,7 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
 .qp-card.qp-editing { background: var(--accent-bg); }
 .qp-card.qp-editing .qp-card-name { visibility: hidden; }
 .qp-group-heading.qp-editing { color: transparent; }
-:is(.qp-group-heading, .qp-folder-name, .qp-folder-label).qp-editing::before { display: none; }
+.qp-group-heading.qp-editing::before { display: none; }
 
 .qp-card.qp-new { animation: qp-arrive 1.2s ease-out; }
 @keyframes qp-arrive {

@@ -160,17 +160,30 @@ test("switching a group's mode finds a rect where it stands, or further away, or
     const viewport = {x: 0, y: 0, w: 12, h: 8};
     const open = {columns: 12, rows: 8, groups: [compact], cards: [at(1, 1, 0, 0)]};
     assert.deepEqual(modeCandidate(open, compact, "large", viewport), {x: 0, y: 0, w: 2, h: 2});
-    // A neighbour blocks the 2×2 where the folder stands: the first free spot, reading row by row.
+    // A neighbour blocks the 2×2 where the folder stands: prefer the same column on ties.
     const boxed = {...open, cards: [...open.cards, at(2, null, 1, 0), at(3, null, 0, 1)]};
-    assert.deepEqual(modeCandidate(boxed, compact, "large", viewport), {x: 2, y: 0, w: 2, h: 2});
+    assert.deepEqual(modeCandidate(boxed, compact, "large", viewport), {x: 0, y: 2, w: 2, h: 2});
     // Nothing fits anywhere.
     assert.equal(modeCandidate({columns: 1, rows: 1, groups: [compact], cards: open.cards}, compact, "large", {x: 0, y: 0, w: 1, h: 1}), null);
 
     // An area starts near square and takes the rows its members need; the
-    // heading takes no row of its own, so five members need three rows of 3.
+    // heading takes no row of its own, so five members need two rows of 3.
     const five = {...open, cards: [1, 2, 3, 4, 5].map(id => at(id, 1, id - 1, 0))};
     assert.deepEqual(modeCandidate(five, {...compact, display_mode: "large"}, "expanded", viewport), {x: 0, y: 0, w: 3, h: 2});
     assert.deepEqual(modeCandidate(open, compact, "expanded", viewport), {x: 0, y: 0, w: 1, h: 1});
+});
+
+test("mode changes reuse the bottom row and grow only as much as needed", () => {
+    const folder = {id: 1, rect: {x: 2, y: 0, w: 1, h: 1}, display_mode: "compact"};
+    const layout = {columns: 4, rows: 2, groups: [folder], cards: [
+        ...[0, 1, 2].map(i => at(i + 1, 1, i, 0)), at(4, null, 1, 0), at(5, null, 3, 0),
+    ]};
+    const view = {x: 0, y: 0, w: 4, h: 2};
+    for (const mode of ["expanded", "large"]) {
+        assert.deepEqual(modeCandidate(layout, folder, mode, view), {x: 2, y: 1, w: 2, h: 2});
+        const outside = {...layout, columns: 6};
+        assert.deepEqual(modeCandidate(outside, folder, mode, view), {x: 4, y: 0, w: 2, h: 2});
+    }
 });
 
 test("workspaceView filters grid cards and groups by workspace while keeping global Dock", () => {

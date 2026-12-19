@@ -82,18 +82,25 @@ export function firstSpan(layout, span, viewport) {
 
 /** Nearest whole 2×2 inside `viewport` to `target` by Manhattan distance (row-first on ties). */
 export function nearestCreateRect(layout, target, viewport) {
+    return nearestGroupRect(layout, {...target, w: 2, h: 2}, viewport);
+}
+
+function nearestGroupRect(layout, target, viewport, id = null, mode = "expanded") {
+    const {w, h} = target;
     const xStart = Math.max(0, viewport?.x ?? 0);
     const yStart = Math.max(0, viewport?.y ?? 0);
     const xEnd = Math.min(layout.columns, xStart + (viewport?.w ?? layout.columns));
     const yEnd = Math.min(layout.rows, yStart + (viewport?.h ?? layout.rows));
     let best = null;
     let bestDist = Infinity;
-    for (let y = yStart; y + 2 <= yEnd; y++) {
-        for (let x = xStart; x + 2 <= xEnd; x++) {
-            const rect = {x, y, w: 2, h: 2};
-            if (!validGroup(layout, rect)) continue;
+    for (let y = yStart; y + h <= yEnd; y++) {
+        for (let x = xStart; x + w <= xEnd; x++) {
             const dist = Math.abs(x - target.x) + Math.abs(y - target.y);
-            if (dist < bestDist) {
+            // A moving group stays in its column just below the original on ties.
+            const below = id != null && x === target.x && y > target.y;
+            if (dist > bestDist || (dist === bestDist && !below)) continue;
+            const rect = {x, y, w, h};
+            if (validGroup(layout, rect, id, mode)) {
                 bestDist = dist;
                 best = rect;
             }
@@ -161,7 +168,7 @@ export function shownMembers(layout, group, usage) {
 export function folderPlace(layout, group, card = null) {
     const list = members(layout, group);
     const again = card && list.some(item => item.id === card.id);
-    return gridPlace(group.id, list.length - Number(again), 0);
+    return gridPlace(group.id, list.length - Number(again), 0, layout.activeWorkspaceId);
 }
 
 /**
@@ -171,10 +178,10 @@ export function folderPlace(layout, group, card = null) {
  * member stays where it is.
  */
 export function folderSlot(layout, folder, card, {index, object} = {}, usage = null) {
-    if (usage?.folders?.[folder.id] === "frequent") return gridPlace(folder.id, card.place.x, 0);
+    if (usage?.folders?.[folder.id] === "frequent") return gridPlace(folder.id, card.place.x, 0, layout.activeWorkspaceId);
     const at = index != null ? Number(index)
         : members(layout, folder).findIndex(member => member.id === Number(object));
-    return at < 0 ? folderPlace(layout, folder, card) : gridPlace(folder.id, at, 0);
+    return at < 0 ? folderPlace(layout, folder, card) : gridPlace(folder.id, at, 0, layout.activeWorkspaceId);
 }
 
 /**
@@ -215,14 +222,14 @@ export function previewCard(layout, place, span, card = null, swap = false) {
 
 /**
  * Whether a group can have a rect. In `mode` a folder is exactly as large as
- * its mode and an area needs a heading row and a body row. Members of a group
+ * its mode and an area can use every row for members. Members of a group
  * that changes mode move with it, so they do not have to fit the new rect;
  * a folder's members are a list and never do.
  */
 export function validGroup(layout, rect, id = null, mode = "expanded") {
     const size = FOLDER_SIZES[mode];
     // A folder is exactly as large as its mode; an area's whole rect is cells,
-    // so even a 1ￗ1 area holds one card.
+    // so even a 1×1 area holds one card.
     const shaped = size ? rect.w === size[0] && rect.h === size[1] : rect.h >= 1;
     if (!shaped || !fits(rect, layout.columns, layout.rows)
         || layout.groups.some(group => group.id !== id && overlaps(rect, group.rect))) return false;
@@ -412,31 +419,36 @@ export function stackCandidate(layout, dragged, target) {
     return validGroup(rest, rect, null, "compact") ? {mode: "compact", rect, members: [target.id, dragged.id]} : null;
 }
 
-/**
- * A rect for switching a group to `mode`: at its present position where that
- * works, else the first place in the viewport, else anywhere on the canvas.
- * `null` when nothing fits and the user has to choose.
- */
+/** The shape a folder comes back at, anchored at its current top-left cell. */
+export function expandCandidate(layout, folder) {
+    if (!folder || folder.display_mode === "expanded") return null;
+    const planned = planExpand(layout, folder, {maxW: layout.columns, maxH: MAX_ROWS});
+    if (!planned) return null;
+    return {x: folder.rect.x, y: folder.rect.y, w: planned.w, h: planned.h};
+}
+
+/** Reuse the bottom rows, preferring the nearest column at each height. */
+function extendGroupDown(layout, group, want, mode) {
+    const growing = {...layout, rows: MAX_ROWS};
+    const columns = Array.from({length: layout.columns - want.w + 1}, (_, x) => x)
+        .sort((a, b) => Math.abs(a - want.x) - Math.abs(b - want.x));
+    for (let y = Math.max(0, layout.rows - want.h + 1); y <= layout.rows && y + want.h <= MAX_ROWS; y++) {
+        for (const x of columns) {
+            const cand = {...want, x, y};
+            if (validGroup(growing, cand, group.id, mode)) return cand;
+        }
+    }
+    return null;
+}
+
+/** Use one shape throughout. Grow only if no existing space can hold it. */
 export function modeCandidate(layout, group, mode, viewport) {
-    const sizes = FOLDER_SIZES[mode];
-    const spans = members(layout, group).map(card => card.span);
-    const rects = (x, y) => {
-        if (sizes) return [{x, y, w: sizes[0], h: sizes[1]}];
-        // An area tries a near-square shape first, then its present width, then narrower ones.
-        const count = Math.max(1, spans.length);
-        const widths = [...new Set([Math.min(6, Math.ceil(Math.sqrt(count))), group.rect.w, 1, 2, 3, 4, 6, 8])];
-        return widths.map(w => {
-            const places = stream(spans, w);
-            const rows = Math.max(1, ...places.map((place, index) => place ? place.y + spans[index].h : 0));
-            return {x, y, w, h: rows};
-        });
-    };
-    const ok = rect => validGroup(layout, rect, group.id, mode) && (sizes || expandPlan(layout, group, rect).valid);
-    const {x, y} = group.rect;
-    const here = rects(x, y).find(ok);
-    if (here) return here;
-    return scanGrid({w: layout.columns, h: layout.rows}, viewport, (cx, cy) => rects(cx, cy).find(ok) ?? null)
-        ?? scanGrid({w: layout.columns, h: layout.rows}, null, (cx, cy) => rects(cx, cy).find(ok) ?? null);
+    const size = FOLDER_SIZES[mode];
+    const want = size ? {...group.rect, w: size[0], h: size[1]} : expandCandidate(layout, group);
+    if (!want || validGroup(layout, want, group.id, mode)) return want;
+    return nearestGroupRect(layout, want, viewport, group.id, mode)
+        ?? nearestGroupRect(layout, want, null, group.id, mode)
+        ?? extendGroupDown(layout, group, want, mode);
 }
 
 export function scanGrid(limit, viewport, visit) {

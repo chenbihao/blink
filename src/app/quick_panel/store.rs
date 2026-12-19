@@ -712,6 +712,45 @@ mod tests {
     }
 
     #[test]
+    fn preview_collapse_and_expand_each_undo_in_one_step_with_the_same_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into());
+        let rect = Rect { x: 2, y: 1, w: 4, h: 3 };
+        store.edit(0, Edit::CreateGroup {
+            workspace: 1, title: "Work".into(), rect: Some(rect),
+        }, None).unwrap();
+        let cell = |x, y| Place::Grid { workspace: 1, group: Some(1), x, y };
+        // Add out of order, leaving empty cells between members.
+        add(&store, 1, "last", cell(3, 2));
+        let before = add(&store, 2, "first", cell(0, 0));
+        let preview = store.edit(before.revision, Edit::SetGroupMode {
+            id: 1, mode: DisplayMode::Large, rect: Rect { w: 2, h: 2, ..rect },
+        }, None).unwrap().layout;
+        assert_eq!(preview.cards[0].place, cell(1, 0));
+        assert_eq!(preview.cards[1].place, cell(0, 0));
+        assert_eq!(preview.bindings, before.bindings);
+        let collapsed = store.edit(preview.revision, Edit::SetGroupMode {
+            id: 1, mode: DisplayMode::Compact, rect: Rect { w: 1, h: 1, ..rect },
+        }, None).unwrap().layout;
+        assert_eq!(collapsed.groups[0].last_expanded, preview.groups[0].last_expanded);
+        assert_eq!(collapsed.cards, preview.cards);
+        let expanded = store.edit(collapsed.revision, Edit::ExpandGroup {
+            id: 1, rect: Some(rect),
+        }, None).unwrap().layout;
+        assert_eq!(expanded.groups, before.groups);
+        assert_eq!(expanded.cards, before.cards);
+        assert_eq!(expanded.bindings, before.bindings);
+        let mut revision = expanded.revision;
+        for expected in [collapsed, preview, before] {
+            let restored = store.undo(revision).unwrap().layout;
+            assert_eq!(restored.groups, expected.groups);
+            assert_eq!(restored.cards, expected.cards);
+            assert_eq!(restored.bindings, expected.bindings);
+            revision = restored.revision;
+        }
+    }
+
+    #[test]
     fn dissolving_a_group_is_a_single_undo_step() {
         let store = Store::new(tempfile::tempdir().unwrap().path().into());
         store.edit(0, Edit::CreateGroup {

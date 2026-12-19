@@ -112,9 +112,8 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
         }
         const grip = event.target.closest("[data-resize-group]");
         const object = event.target.closest("[data-object]");
-        // A folder's empty cells and its "more" cell drag the folder, as its name does.
-        const id = Number(grip?.dataset.resizeGroup ?? object?.dataset.object
-            ?? event.target.closest("[data-folder]")?.dataset.folder);
+        // The heading moves the group. The separate flyout opener never starts a drag.
+        const id = Number(grip?.dataset.resizeGroup ?? object?.dataset.object);
         const group = layout.groups.find(item => item.id === id);
         const card = layout.cards.find(item => item.id === id);
         if (!group && !card) return;
@@ -155,6 +154,11 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
         // The rest of the flyout offers nothing.
         if (drag.home) return null;
         const place = dropPlaceAt(layout, x, y, offset, card);
+        // Blank cells and the "All" button are also part of a sorted list.
+        // Dropping back there must leave the manual order untouched.
+        if (isFolder(owner) && place?.group === owner.id) {
+            return {place: folderSlot(layout, owner, card, {}, drag.usage)};
+        }
         return place ? {place} : null;
     }
 
@@ -295,6 +299,8 @@ export function attachDrag({state, commit, busy, feedback, switchWorkspace = () 
             view.showRects([drawable], valid);
             if (valid) {
                 const crossWs = layout.activeWorkspaceId && group.workspace && group.workspace !== layout.activeWorkspaceId;
+                drag.still = !crossWs && ["x", "y", "w", "h"].every(key => target.rect[key] === group.rect[key]);
+                if (drag.still) return;
                 drag.edit = crossWs
                     ? {kind: "move_group_workspace", id: group.id, workspace: layout.activeWorkspaceId, rect: target.rect}
                     : {kind: "set_group_rect", id: group.id, rect: target.rect};

@@ -6,8 +6,8 @@ import * as view from "./view.js";
 import {action, control, name as nameField, number, option} from "./controls.js";
 import {groupName, placeLabel} from "./labels.js";
 import {
-    FOLDER_SIZES, MAX_COLUMNS, MAX_ROWS, bounds, dockCards, dockPlace, expandPlan, firstFree, folderPlace, gridPlace,
-    groupOf, inFolder, isFolder, previewCard, positionRect, validGroup,
+    MAX_COLUMNS, MAX_ROWS, bounds, dockCards, dockPlace, firstFree, folderPlace, gridPlace,
+    groupOf, inFolder, isFolder, members, previewCard, positionRect, validGroup,
 } from "./layout.js";
 import {keepClear, openPopover} from "./popover.js";
 import {tr} from "./strings.js";
@@ -117,48 +117,48 @@ export function placeForm({state, busy}, {
     });
 }
 
-/**
- * A form for moving, resizing or reshaping `group` — the rect cells say where
- * it stands and how large it is. Making a group is one tap on the board and
- * needs no form (0.31.20).
- */
-export function groupForm({state}, {group, mode, display = group?.display_mode ?? "expanded", title, apply, at}) {
-    const size = FOLDER_SIZES[display];
-    const reshaping = !!group && display !== group.display_mode;
+/** Move or resize a group. Fit only trims its right and bottom edges. */
+export function groupForm({state}, {group, mode, apply, at}) {
+    const {rect, display_mode} = group;
+    const moving = mode === "move";
     openPopover({
-        // "New group" lives in the options flyout, which closes as this opens,
-        // so the persistent toolbar button is the stable anchor.
-        anchor: at ?? ((group && document.querySelector(`[data-object="${group.id}"]`)) || view.optionsButton),
+        anchor: at ?? view.groupNode(group.id) ?? view.optionsButton,
         avoid: view.previewNodes(),
-        title: title ?? tr(mode === "move" ? (size ? "moveFolder" : "moveGroup") : "resize"),
+        title: tr(moving ? "moveGroup" : "resize"),
         onClose: clearPlacementPreview,
         build({body, message, confirm}) {
-            const layout = state().layout;
-            const rect = group?.rect ?? {x: 0, y: 0, w: 2, h: 2};
-            const moving = mode === "move" || reshaping;
-            const sizing = (mode === "resize" || reshaping) && !size;
+            const {layout, epoch, activeWorkspaceId} = state();
             const x = moving ? number(tr("column"), rect.x + 1, 1, layout.columns, body) : null;
             const y = moving ? number(tr("row"), rect.y + 1, 1, layout.rows, body) : null;
-            const w = sizing ? number(tr("width"), rect.w, 1, layout.columns, body) : null;
-            const h = sizing ? number(tr("height"), rect.h, 1, layout.rows, body) : null;
+            const w = !moving ? number(tr("width"), rect.w, 1, layout.columns, body) : null;
+            const h = !moving ? number(tr("height"), rect.h, 1, layout.rows, body) : null;
             const candidate = () => ({
                 x: x ? x.valueAsNumber - 1 : rect.x, y: y ? y.valueAsNumber - 1 : rect.y,
                 w: w ? w.valueAsNumber : rect.w, h: h ? h.valueAsNumber : rect.h,
             });
-            const save = confirm(() => apply(candidate()));
+            const save = confirm(() => {
+                const latest = state();
+                if (save.disabled || latest.epoch !== epoch || latest.activeWorkspaceId !== activeWorkspaceId
+                    || latest.layout?.revision !== layout.revision || latest.layout?.locked || latest.recovery) return;
+                return apply(candidate());
+            });
+            const list = !moving && !isFolder(group) ? members(layout, group) : [];
+            if (list.length) {
+                action(tr("fitContent"), () => {
+                    w.value = Math.max(...list.map(card => card.place.x + card.span.w));
+                    h.value = Math.max(...list.map(card => card.place.y + card.span.h));
+                    update();
+                }, body);
+            }
             function update() {
                 const target = candidate();
-                const current = state().layout;
-                // An area's frame is shorter than its rect; a folder's is the rect.
-                const valid = validGroup(current, target, group?.id, display)
-                    && (display !== "expanded" || !reshaping || expandPlan(current, group, target).valid);
-                // An area's frame is its whole rect; a folder's is the rect.
-                const shown = target;
-                if (Object.values(target).every(Number.isFinite)) view.showRects([shown], valid);
+                const valid = validGroup(state().layout, target, group.id, display_mode);
+                if (Object.values(target).every(Number.isFinite)) view.showRects([target], valid);
                 else view.clearPreview();
                 if (valid) view.revealRect(target);
                 message.textContent = valid ? "" : tr("noSpace");
-                save.disabled = !valid;
+                save.disabled = !valid || (target.x === rect.x && target.y === rect.y
+                    && target.w === rect.w && target.h === rect.h);
                 keepClear(view.previewNodes());
             }
             for (const input of [x, y, w, h]) input?.addEventListener("input", update);

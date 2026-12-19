@@ -151,6 +151,32 @@ test("a member dragged out of the flyout and dropped back on its folder goes to 
     cancelDrag();
 });
 
+test("the fourth preview member reorders by ID, but sorted drops never change manual order", () => {
+    const group = {id: 7, title: "Tools", display_mode: "large", workspace: 2, rect: {x: 0, y: 0, w: 2, h: 2}};
+    const cards = [1, 2, 3, 4, 5].map(id => ({id, title: String(id), span: {w: 1, h: 1},
+        place: gridPlace(7, id - 1, 0, 2)}));
+    show({columns: 12, rows: 6, groups: [group], bindings: {}, sync: {}, cards, activeWorkspaceId: 2});
+    view.render(shown.layout, false, new Set(), new Set(), null, 2);
+    const fourth = view.groupNode(4);
+    const drop = (source, dest) => {
+        pointer("pointerdown", source, middle(1), middle(1));
+        document.under = dest;
+        pointer("pointermove", source, middle(0), middle(0));
+        pointer("pointerup", source, middle(0), middle(0));
+    };
+    drop(fourth, view.groupNode(1));
+    assert.deepEqual(edits, [{kind: "move", id: 4, place: gridPlace(7, 0, 0, 2)}]);
+    shown.usage = {folders: {7: "frequent"}};
+    try {
+        drop(fourth, view.groupNode(1));
+        drop(fourth, grid.querySelector(".qp-group-all"));
+        drop(grid.querySelector(".qp-group-all"), view.groupNode(1));
+        assert.equal(edits.length, 1);
+    } finally {
+        shown.usage = null;
+    }
+});
+
 test("a drag resting on another workspace's tab switches there, and a release on the tab still moves it", t => {
     t.mock.timers.enable({apis: ["setTimeout"]});
     const workspace = id => ({id, title: `Workspace ${id}`});

@@ -76,6 +76,21 @@ test("with nothing to land on, the keyboard goes to what comes first on the boar
     assert.equal(document.activeElement.dataset.object, "3");
 });
 
+test("only the member that reaches the editable bottom right reserves space for resizing", () => {
+    const group = {id: 5, workspace: 1, title: "开发", rect: {x: 1, y: 1, w: 3, h: 2}, display_mode: "expanded"};
+    const layout = {...empty, groups: [group], cards: [
+        card(1, {...cell(0, 1), group: 5}), card(2, {...cell(2, 0), group: 5}),
+        {...card(3, {...cell(1, 1), group: 5}), span: {w: 2, h: 1}}, card(4, cell(4, 2)),
+    ]};
+    const reserved = () => [...view.grid.querySelectorAll("[data-resize-corner]")].map(node => node.dataset.object);
+    draw(layout);
+    assert.deepEqual(reserved(), ["3"]);
+    draw(layout, true);
+    assert.deepEqual(reserved(), []);
+    draw({...layout, groups: [{...group, display_mode: "large", rect: {...group.rect, w: 2}}]});
+    assert.deepEqual(reserved(), []);
+});
+
 test("the window's corners are a number of their own, apart from the frames inside it", () => {
     const sheet = readFileSync(new URL("../../css/views/quick-panel.css", import.meta.url), "utf8");
     // Set in plain pixels: the glass layer under the page is cut to the same number, which it
@@ -83,10 +98,21 @@ test("the window's corners are a number of their own, apart from the frames insi
     assert.match(sheet, /:root \{[^}]*--qp-window-radius: \d+px;/s);
     assert.match(sheet, /\.qp-window \{[^}]*border-radius: var\(--qp-window-radius\);/s);
     // What is inside the window — an area, a folder, a dialog, a notice — keeps to the theme's token.
-    for (const block of [".qp-group::before {", ".qp-folder::before {", ".qp-dialog {", ".qp-feedback {"]) {
+    for (const block of [".qp-group::before {", ".qp-dialog {", ".qp-feedback {"]) {
         const body = sheet.slice(sheet.indexOf(block), sheet.indexOf("}", sheet.indexOf(block)));
         assert.match(body, /border-radius: var\(--qp-frame-radius\)/, block);
         assert.doesNotMatch(body, /--qp-window-radius/, block);
     }
     assert.equal(sheet.match(/var\(--qp-window-radius\)/g).length, 1, "the window alone is cut to it");
+});
+
+test("group guides fade independently while the full frame stays hidden at rest", () => {
+    const sheet = readFileSync(new URL("../../css/views/quick-panel.css", import.meta.url), "utf8");
+    const frame = sheet.split(".qp-group::before {")[1].split("}")[0];
+    assert.match(frame, /opacity: var\(--qp-frame-opacity\)/);
+    assert.match(sheet, /\.qp-group \{ --qp-frame-opacity: 0;/);
+    assert.match(sheet, /\.qp-group-heading::after \{[^}]*linear-gradient\(to right, var\(--qp-line\), transparent\)/);
+    assert.match(sheet, /\.qp-group::after \{[^}]*linear-gradient\(to bottom, var\(--qp-line\), transparent\)/);
+    assert.match(sheet, /\.qp-group-body::after \{[^}]*at bottom right[^}]*pointer-events: none/);
+    assert.match(sheet, /\.qp-group-resize \{[^}]*clip-path: polygon/);
 });

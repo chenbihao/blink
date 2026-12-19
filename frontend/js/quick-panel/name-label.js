@@ -7,6 +7,8 @@
 // says it. Cut off, the name comes in full over the name, in its place, and the text it
 // stands over is out of sight until the name goes (0.31.21).
 
+import {intersect} from "./placement.js";
+
 // Show on entry. A brief grace period on exit avoids flicker at the edge.
 export const HIDE_DELAY = 80;
 const GAP = 4;
@@ -25,14 +27,21 @@ let saidFor, covered;
  * nothing more. A name with more lines than that leaves room for keeps above the foot of
  * `within`, the card's, and grows up over the card's own icon instead of down over the row under
  * it. It keeps clear of both edges of the `viewport`, however long the name is. */
-export function placeLabel({anchor, size, viewport, side = "bottom", mode = "below", within}) {
+export function placeLabel({anchor, size, viewport, side = "bottom", mode = "below", within, grip}) {
     const range = start => Math.min(Math.max(start, EDGE), Math.max(EDGE, viewport.width - EDGE - size.width));
     const left = range(anchor.left + anchor.width / 2 - size.width / 2);
     if (mode === "over") {
         const centred = anchor.top + anchor.height / 2 - size.height / 2;
         // Never under the card's foot.
-        const top = Math.min(centred, within.top + within.height - size.height);
-        return {left, top: Math.min(Math.max(top, EDGE), Math.max(EDGE, viewport.height - EDGE - size.height))};
+        const top = Math.max(EDGE, Math.min(centred, within.top + within.height - size.height,
+            viewport.height - EDGE - size.height));
+        // A neighbouring card's long name can also reach the resize handle.
+        if (grip && intersect({left, top, ...size}, grip)) {
+            const before = grip.left - GAP - size.width;
+            if (before >= EDGE) return {left: before, top};
+            return {left, top: Math.max(EDGE, grip.top - GAP - size.height)};
+        }
+        return {left, top};
     }
     const under = anchor.top + anchor.height + GAP;
     const over = Math.max(EDGE, anchor.top - GAP - size.height);
@@ -83,15 +92,17 @@ const span = elements => {
 /** What the name for `next` stands over, null where it goes beside `next` as names always did,
  * false where there is nothing to say. That is a card marked `labelOver` that shows a name of
  * its own, with the name cut off — or the line under it saying what is the matter with the card.
- * A whole name is not said again. The Dock and a large folder's tiles show no name, so they are
- * named as before. Looked at here, as the name is about to show, and for this one card only. */
+ * A whole name is not said again. The Dock has no visible name. Check only the
+ * hovered or focused element, so rendering the board needs no layout reads. */
 function standsOver(next) {
     if (next.dataset.labelOver === undefined) return null;
-    const name = next.querySelector(".qp-card-name");
+    const name = next.querySelector(".qp-card-name, .qp-group-title");
     if (!name || name.checkVisibility?.() === false) return null;
     const state = next.querySelector(".qp-card-state");
     if (!cut(name) && !cut(state)) return false;
-    return {text: span([name, state].filter(Boolean)), card: next.getBoundingClientRect()};
+    const grip = next.closest(".qp-group")?.querySelector("[data-resize-group]");
+    return {text: span([name, state].filter(Boolean)), card: next.getBoundingClientRect(),
+        grip: grip?.getBoundingClientRect()};
 }
 
 /** Give a card back its own text, which the name on show stood over. */
@@ -129,7 +140,7 @@ function draw(next, pointer = false) {
     // The Dock is the panel's last row, and under it is the window's edge: its names go over
     // the icon, as a Dock's do.
     const {left, top} = over
-        ? placeLabel({anchor: over.text, size, viewport, mode: "over", within: over.card})
+        ? placeLabel({anchor: over.text, size, viewport, mode: "over", within: over.card, grip: over.grip})
         : placeLabel({anchor: next.getBoundingClientRect(), size, viewport, side: next.closest("#dock") ? "top" : "bottom"});
     Object.assign(label.style, {left: `${left}px`, top: `${top}px`});
 }

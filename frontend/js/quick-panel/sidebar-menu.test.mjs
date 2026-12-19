@@ -83,7 +83,7 @@ const shown = () => calls.filter(call => call.command === "show_context_menu")
 const ran = () => calls.filter(call => call.command === "run_content_action").map(call => call.args);
 const acted = () => calls.filter(call => call.command === "quick_panel_image_action").map(call => call.args);
 const labels = rows => rows.map(row => row.separator ? null : row.label);
-const settled = rows => rows.filter(row => !row.separator).length * 31 + rows.filter(row => row.separator).length * 9 + 14;
+const settled = rows => rows.filter(row => !row.separator).length * 36 + rows.filter(row => row.separator).length * 9 + 16;
 // A macrotask: every promise the menu chained up to now has settled.
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));

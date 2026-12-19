@@ -313,29 +313,34 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
         const bodies = new Map();
         for (const group of layout.groups) {
             const frame = position(document.createElement("section"), group.rect);
-            if (isFolder(group)) {
-                grid.append(folder(frame, group, layout, failed, opening, usage));
-                continue;
-            }
             frame.classList.add("qp-group");
             frame.dataset.group = group.id;
+            frame.dataset.mode = group.display_mode;
+            const head = document.createElement("div");
+            head.className = "qp-group-head";
+            const header = button(group.title);
             const accessible = groupName(layout, group);
-            // An unnamed group shows no fake title at rest: hovering or focusing
-            // reveals a faint hint via [data-unnamed], while assistive tech reads
-            // its localized position fallback.
-            const header = button(group.title, null);
             header.setAttribute("aria-label", accessible);
             header.dataset.object = group.id;
             header.dataset.group = group.id;
             header.className = "qp-group-heading";
-            if (!group.title) {
+            if (group.title) {
+                setLabel(header, group.title);
+                header.dataset.labelOver = "";
+                header.firstElementChild.className = "qp-group-title";
+            } else if (!locked) {
                 header.dataset.unnamed = "";
                 header.dataset.hint = tr("doubleClickToName");
             }
-            if (!locked) header.prepend(renderIcon("grip-vertical", {extraClass: "qp-group-grip"}));
+            head.append(header);
             const body = document.createElement("div");
             body.className = "qp-group-body";
-            frame.append(header, body);
+            frame.append(head, body);
+            grid.append(frame);
+            if (isFolder(group)) {
+                renderFolder({frame, head, body, accessible}, group, layout, failed, opening, usage);
+                continue;
+            }
             if (!locked) {
                 const grip = document.createElement("span");
                 grip.className = "qp-group-resize";
@@ -344,13 +349,19 @@ export function render(rawLayout, locked, failed, opening, usage, activeWorkspac
                 frame.append(grip);
             }
             bodies.set(group.id, body);
-            grid.append(frame);
         }
         for (const card of layout.cards) {
             // A folder draws its own members.
-            if (card.place.kind !== "grid" || isFolder(layout.groups.find(group => group.id === card.place.group))) continue;
+            if (card.place.kind !== "grid") continue;
+            const group = layout.groups.find(item => item.id === card.place.group);
+            if (isFolder(group)) continue;
             const slot = position(document.createElement("div"), {...card.place, ...card.span});
-            slot.append(cardButton(card, layout, failed, opening));
+            const control = cardButton(card, layout, failed, opening);
+            if (!locked && group && card.place.x + card.span.w === group.rect.w
+                && card.place.y + card.span.h === group.rect.h) {
+                control.dataset.resizeCorner = "";
+            }
+            slot.append(control);
             (bodies.get(card.place.group) ?? grid).append(slot);
         }
         // A board with nothing on it yet says how the first thing gets there. The ways in are
@@ -427,93 +438,35 @@ export function cardButton(card, layout, failed, opening) {
     return control;
 }
 
-/**
- * A folder: a small one is a single tile with a preview of what is inside, a
- * large one a box of tiles under its name. Three members open in place, and a
- * fourth does too for as long as the folder holds no more than four.
- */
-function folder(frame, group, layout, failed, opening, usage) {
+/** Both list modes share the flyout's order. Only the heading owns the group ID for navigation. */
+function renderFolder({frame, head, body, accessible}, group, layout, failed, opening, usage) {
     const list = shownMembers(layout, group, usage);
+    const first = list.slice(0, 4);
     frame.classList.add("qp-folder");
-    frame.dataset.mode = group.display_mode;
     frame.dataset.folder = group.id;
     frame.toggleAttribute("data-open", group.id === openFolder);
-    const micro = (cards, openId = null) => {
-        const preview = document.createElement("span");
-        preview.className = "qp-micro";
-        if (openId != null) preview.dataset.folderOpen = openId;
-        for (const card of cards.slice(0, 4)) preview.append(artwork(card, layout, "qp-micro-cell"));
-        return preview;
-    };
-    const accessible = groupName(layout, group);
-    const label = group.title ? tr("folderOpen", {title: group.title, count: list.length})
-        : tr("folderOpenUnnamed", {count: list.length});
-    if (group.display_mode === "compact") {
-        const tile = button(accessible, null, false);
-        tile.className = "qp-card qp-folder-tile";
-        tile.dataset.object = group.id;
-        tile.dataset.group = group.id;
-        tile.dataset.folderOpen = group.id;
-        setLabel(tile, label);
-        const name = document.createElement("span");
-        name.className = "qp-card-name qp-folder-label";
-        name.textContent = group.title;
-        if (!group.title) {
-            name.dataset.unnamed = "";
-            name.dataset.hint = tr("doubleClickToName");
-        }
-        // 2×2 preview above, name below — aligned with loose cards on the grid.
-        tile.append(micro(list), name);
-        frame.append(tile);
-        return frame;
+    const compact = group.display_mode === "compact";
+    const open = button(tr("folderAll", {count: list.length}), null, !compact);
+    open.setAttribute("aria-label", tr("folderOpen", {title: accessible, count: list.length}));
+    open.dataset.folderOpen = group.id;
+    open.tabIndex = -1;
+    if (compact) {
+        open.className = "qp-group-thumbnails";
+        const micro = document.createElement("span");
+        micro.className = "qp-micro";
+        for (const card of first) micro.append(artwork(card, layout, "qp-micro-cell"));
+        open.append(micro);
+        body.append(open);
+        return;
     }
-    const box = document.createElement("div");
-    box.className = "qp-folder-box";
-    const direct = list.length > 4 ? 3 : 4;
-    for (let index = 0; index < 4; index++) {
-        const cell = document.createElement("div");
-        cell.className = "qp-folder-cell";
-        const card = list[index];
-        if (index < direct && card) {
-            const tile = cardButton(card, layout, failed, opening);
-            tile.classList.add("qp-tile");
-            cell.append(tile);
-        } else if (index === direct && list.length > direct) {
-            const rest = button(label, null, false);
-            rest.className = "qp-folder-more";
-            rest.dataset.folderOpen = group.id;
-            // The name above the box is where the keyboard gets in.
-            rest.tabIndex = -1;
-            const count = document.createElement("span");
-            count.className = "qp-folder-count";
-            count.textContent = tr("folderMore", {count: list.length - direct});
-            const all = document.createElement("span");
-            all.className = "qp-folder-all";
-            all.textContent = tr("folderAll");
-            rest.append(micro(list.slice(direct)), count, all);
-            cell.append(rest);
-        }
-        box.append(cell);
-    }
-    const head = document.createElement("div");
-    head.className = "qp-folder-head";
-    const name = button(group.title, null);
-    name.setAttribute("aria-label", accessible);
-    name.className = "qp-group-heading qp-folder-name";
-    if (!group.title) {
-        name.dataset.unnamed = "";
-        name.dataset.hint = tr("doubleClickToName");
-    }
-    name.dataset.object = group.id;
-    name.dataset.group = group.id;
-    const openBtn = button(label, "folder-open", false);
-    openBtn.className = "qp-folder-open-btn";
-    openBtn.dataset.folderOpen = group.id;
-    openBtn.tabIndex = -1;
-    head.append(name, openBtn);
-    // The name heads the frame, and the button beside it (or the "+N All" cell) opens the flyout.
-    frame.append(head, box);
-    return frame;
+    open.className = "qp-group-all";
+    open.append(renderIcon("chevron-right"));
+    head.append(open);
+    first.forEach((card, index) => {
+        const slot = position(document.createElement("div"), {x: index % 2, y: Math.floor(index / 2), w: 1, h: 1});
+        slot.append(cardButton(card, layout, failed, opening));
+        body.append(slot);
+    });
 }
 
 /** Mark the folder whose flyout is open, so it reads as the flyout's origin. */

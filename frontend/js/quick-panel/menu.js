@@ -46,7 +46,8 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         const rows = token.items.filter(item => !item.separator);
         // The window is sized for the words alone: a little past the longest line.
         const width = Math.min(330, Math.max(174, ...rows.map(({label}) => label.length * 13 + 48)));
-        const height = rows.length * 31 + (token.items.length - rows.length) * 9 + 14;
+        // Match the popup's 35.5px rows, separators and padding before its measured height arrives.
+        const height = rows.length * 36 + (token.items.length - rows.length) * 9 + 16;
         void showQuickPanelMenu(width, height, payload, token.epoch,
             anchor ? [anchor.left, anchor.bottom] : null).catch(error => {
             // A later showing of the same menu owns its errors.
@@ -77,9 +78,7 @@ export async function attachMenu({state, itemsFor, isCurrent, allowed, onError, 
         // Wait for that commit so the items come from the resulting layout.
         await idle?.();
         if (!isCurrent(request) || !event.target.isConnected || !allowed()) return;
-        // A folder's more tile and its empty cells open the folder's own menu.
-        // A group's heading is asked about like its members are, so a folder's
-        // name and an area's name both open the group's own menu.
+        // A member owns its menu. The heading, open button and blank cells resolve to the group.
         const object = event.target.closest("[data-object],[data-resize-group],[data-sidebar-item],[data-group],[data-folder]");
         const id = Number(object?.dataset.object ?? object?.dataset.resizeGroup
             ?? object?.dataset.group ?? object?.dataset.folder) || null;

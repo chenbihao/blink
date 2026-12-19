@@ -1,11 +1,11 @@
-// Groups: creating a 2×2 unnamed area in one tap, folding an area into a small
-// folder, and expanding it back while preserving remembered cells and holes.
+// Create a 2×2 unnamed area or fold an area into a small folder.
+// Mode changes that may need a new position live in dialogs.js.
 // Every action commits once (one undo step) and previews off-screen or
 // relocated placements before changing the board.
 
 import * as view from "./view.js";
 import {
-    MAX_ROWS, firstFreeRect, firstSpan, members, nearestCreateRect, planExpand, validGroup,
+    MAX_ROWS, firstFreeRect, firstSpan, members, nearestCreateRect, validGroup,
 } from "./layout.js";
 import {closePopover, openPopover} from "./popover.js";
 import {tr} from "./strings.js";
@@ -147,150 +147,4 @@ export function foldGroup({state, commit, group = null}) {
     const target = group ?? layout.groups.find(item => item.id === snapshot.groupId);
     if (!target || target.display_mode !== "expanded" || !members(layout, target).length) return false;
     return commit({kind: "fold_group", id: target.id});
-}
-
-/** The shape a folder comes back at, anchored at its current top-left cell. */
-export function expandCandidate(layout, folder) {
-    if (!folder || folder.display_mode === "expanded") return null;
-    const list = members(layout, folder);
-    if (!list.length) return null;
-    const planned = planExpand(layout, folder, {maxW: layout.columns, maxH: MAX_ROWS});
-    if (!planned) return null;
-    return {x: folder.rect.x, y: folder.rect.y, w: planned.w, h: planned.h};
-}
-
-/** Nearest free rect of size `want.w × want.h` in view (or anywhere on the board)
- *  by Manhattan distance from `(want.x, want.y)`, row-first on ties. */
-function nearbyExpandRect(layout, folder, want, viewport) {
-    const xStart = Math.max(0, viewport?.x ?? 0);
-    const yStart = Math.max(0, viewport?.y ?? 0);
-    const xEnd = Math.min(layout.columns, xStart + (viewport?.w ?? layout.columns));
-    const yEnd = Math.min(layout.rows, yStart + (viewport?.h ?? layout.rows));
-    const search = (minX, minY, maxX, maxY) => {
-        let best = null;
-        let bestDist = Infinity;
-        for (let y = minY; y + want.h <= maxY; y++) {
-            for (let x = minX; x + want.w <= maxX; x++) {
-                const cand = {x, y, w: want.w, h: want.h};
-                if (!validGroup(layout, cand, folder.id)) continue;
-                const dist = Math.abs(x - want.x) + Math.abs(y - want.y);
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    best = cand;
-                }
-            }
-        }
-        return best;
-    };
-    return search(xStart, yStart, xEnd, yEnd) ?? search(0, 0, layout.columns, layout.rows);
-}
-
-/** Reuse the bottom rows, preferring the nearest column at each height. */
-function extendDownExpandRect(layout, folder, want) {
-    const growing = {...layout, rows: MAX_ROWS};
-    const columns = Array.from({length: layout.columns - want.w + 1}, (_, x) => x)
-        .sort((a, b) => Math.abs(a - want.x) - Math.abs(b - want.x));
-    for (let y = Math.max(0, layout.rows - want.h + 1); y <= layout.rows && y + want.h <= MAX_ROWS; y++) {
-        for (const x of columns) {
-            const cand = {...want, x, y};
-            if (validGroup(growing, cand, folder.id)) return cand;
-        }
-    }
-    return null;
-}
-
-/**
- * Put a folder back into an expanded area at its current top-left, preserving
- * remembered cells and holes. When blocked, previews nearby or row-extension
- * options in a popover and commits once confirmed.
- */
-export async function expandGroup({state, commit, group = null}) {
-    const snapshot = state();
-    const {layout, recovery} = snapshot;
-    if (!layout || layout.locked || recovery) return false;
-    const folder = group ?? layout.groups.find(item => item.id === snapshot.groupId);
-    if (!folder || folder.display_mode === "expanded") return false;
-    const list = members(layout, folder);
-    if (!list.length) return false;
-
-    const want = expandCandidate(layout, folder);
-    if (!want) {
-        view.feedback(tr("noSpace"), [], true);
-        return false;
-    }
-    if (validGroup(layout, want, folder.id)) {
-        return commit({kind: "expand_group", id: folder.id, rect: want});
-    }
-
-    const nearby = nearbyExpandRect(layout, folder, want, view.viewport());
-    const down = extendDownExpandRect(layout, folder, want);
-    const choices = [];
-    if (nearby) choices.push([tr("expandNearby", {shape: `${nearby.w}×${nearby.h}`}), nearby, false]);
-    if (down && (!nearby || down.x !== nearby.x || down.y !== nearby.y)) {
-        choices.push([tr("expandDown", {shape: `${down.w}×${down.h}`}), down, true]);
-    }
-    if (!choices.length) {
-        view.feedback(tr("noSpace"), [], true);
-        return false;
-    }
-
-    const originEpoch = snapshot.epoch;
-    const originWorkspace = snapshot.activeWorkspaceId;
-    const originRevision = layout.revision;
-    const stale = () => {
-        const latest = state();
-        return latest.epoch !== originEpoch
-            || latest.activeWorkspaceId !== originWorkspace
-            || latest.layout?.revision !== originRevision;
-    };
-
-    const [firstRect, firstGrow] = [choices[0][1], choices[0][2]];
-    if (firstGrow && firstRect.y + firstRect.h > layout.rows) {
-        view.expandCanvas("rows", firstRect.y + firstRect.h);
-    }
-    view.showRects([firstRect], true);
-    view.revealRect(firstRect);
-    openPopover({
-        anchor: view.groupNode(folder.id) ?? view.optionsButton,
-        avoid: view.previewNodes(),
-        title: tr("expandFolder"),
-        onClose: () => {
-            view.clearPreview();
-            view.resetCanvasExpansion();
-        },
-        build({body, message}) {
-            const offer = document.createElement("div");
-            offer.className = "qp-group-offer";
-            for (const [label, rect, grows] of choices) {
-                const choice = document.createElement("button");
-                choice.type = "button";
-                choice.textContent = label;
-                const preview = () => {
-                    if (grows && rect.y + rect.h > layout.rows) {
-                        view.expandCanvas("rows", rect.y + rect.h);
-                    } else {
-                        view.resetCanvasExpansion();
-                    }
-                    view.showRects([rect], true);
-                    view.revealRect(rect);
-                };
-                choice.addEventListener("pointerenter", preview);
-                choice.addEventListener("focus", preview);
-                choice.addEventListener("click", async () => {
-                    if (stale()) {
-                        closePopover();
-                        return;
-                    }
-                    closePopover();
-                    view.resetCanvasExpansion();
-                    await commit({kind: "expand_group", id: folder.id, rect});
-                });
-                offer.append(choice);
-            }
-            body.append(offer);
-            message.textContent = tr("noShapeForMembers", {count: list.length});
-            offer.firstElementChild?.focus();
-        },
-    });
-    return false;
 }

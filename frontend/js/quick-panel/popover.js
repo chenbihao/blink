@@ -45,7 +45,7 @@ function closed() {
     if (!closing) return;
     const active = document.activeElement;
     // Leave focus alone when the dismissing click landed on another control.
-    if ((!active || active === document.body || popover.contains(active)) && closing.focus?.isConnected) {
+    if ((!active?.isConnected || active === document.body || popover.contains(active)) && closing.focus?.isConnected) {
         closing.focus.focus({preventScroll: true});
     }
 }
