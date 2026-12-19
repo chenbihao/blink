@@ -87,49 +87,66 @@ Blink 会在后台静默感知你的上下文，但不会打扰你——看到�
 
 ## Chord 增强
 
-截图功能：
+主窗口打开时，按住 `Alt` 查看当前可用的快捷动作，再按提示中的字母键即可触发。
+
+| 组合 | 作用 |
+|---|---|
+| `Alt + W` | 打开工作台 |
+| `Alt + A` | 区域截图 |
+| `Alt + Q` | 打开 AI 对话窗口 |
+| `Alt + Space`（按住） | 在主窗口或当前应用中语音输入 |
+| `Alt + C` | 打开剪贴板历史 |
+| `Alt + E` | 编辑当前内容，无上下文时打开空白编辑器 |
+| `Alt + S` | 将输入框中的文字创建为便签，输入框为空时创建空白便签 |
+| `Alt + 1~9` | 快速触发对应位置的结果 |
+
+### 工作台
+
+在主窗口按 `Alt + W`，或从托盘选择「打开工作台」。
+
 <p align="center">
-  <img src="docs/images/feature-chord-screenshot.gif" width="680" alt="Chord 模式"/>
+  <img src="docs/images/feature-chord-workspace.png" width="680" alt="工作台中的开发分组、工作区页签、底部 Dock 和右侧钉图与便签栏"/>
 </p>
 
-AI 功能：
+- **按项目整理** — 把常用应用、文件夹和网址固定到不同工作区，拖进分组。每个项目都用的工具放在共享 Dock。
+- **随时接着用** — 把截图暂存到工作台，或把桌面便签收起来。在工作台按 `Alt + 1` 查看钉图，按 `Alt + 2` 查看便签。
+
+[查看工作台的整理技巧与快捷键](docs/guide.md#3-工作台)
+
+### 截图功能
+
 <p align="center">
-  <img src="docs/images/feature-chord-ai.gif" width="680" alt="Chord 模式"/>
+  <img src="docs/images/feature-chord-screenshot.gif" width="680" alt="截图功能"/>
 </p>
-
-语音输入：
-<p align="center">
-  <img src="docs/images/feature-chord-voice.gif" width="680" alt="AI 能力"/>
-</p>
-
-其他功能：
-<p align="center">
-  <img src="docs/images/feature-chord-other.gif" width="680" alt="Chord 模式"/>
-</p>
-
-
-主窗口打开时按住 Alt，字母键变成快捷动作入口。不用记全局快捷键，用的时候看一眼提示就行。
-
-| 组合 | 作用                             |
-|---|--------------------------------|
-| `Alt + Q` | 唤起 AI 窗口进行对话                   |
-| `Alt + A` | 区域截图 → 文本识别 / 翻译 / 钉图 / 复制/ 保存 |
-| `Alt + C` | 剪贴板历史                          |
-| `Alt + E` | 编辑当前内容；无上下文时打开空白编辑器           |
-| `Alt + S` | 将当前内容创建为便签；无上下文时创建空白便签       |
-| `Alt + Space` | 语音输入（支持在主窗口输入，也支持作为单独的语音输入法）   |
-| `Alt + 1~9` | 快速触发结果列表中对应位置的项                |
 
 截图后支持标注（矩形、箭头、文字、画笔、模糊、马赛克等）、OCR 文字识别、图上翻译、钉图置顶等。OCR 默认使用 Windows 内置引擎，无需额外安装；也可按需下载 PP-OCRv6，在本地获得更高质量的文字识别。
 
-按住 `Alt + Space` 可以语音输入，支持云端（OpenAI / Groq）和本地（FunASR）双引擎，边说边出字，VAD 自动切句。
-
-### 长截图与 GIF 录制
+#### 长截图与 GIF 录制
 
 截图框选区域后，可在工具栏继续：
 
 - **长截图** — 滚动页面连续拼接，也可开启自动滚动；完成后继续标注、复制或保存。
 - **录制（GIF / MP4）** — 调整帧率与光标选项后开始，支持暂停、继续；停止后修剪首尾、删帧、调速度和帧停留时间，再导出 GIF 或 MP4 操作演示。MP4 使用可选媒体引擎，首次可从导出窗口跳转安装；成品为无声视频。
+
+### AI 对话
+
+<p align="center">
+  <img src="docs/images/feature-chord-ai.gif" width="680" alt="AI 对话"/>
+</p>
+
+### 语音输入
+
+<p align="center">
+  <img src="docs/images/feature-chord-voice.gif" width="680" alt="语音输入"/>
+</p>
+
+按住 `Alt + Space` 可以语音输入，支持云端（OpenAI / Groq）和本地（FunASR）双引擎，边说边出字，VAD 自动切句。
+
+### 其他功能
+
+<p align="center">
+  <img src="docs/images/feature-chord-other.gif" width="680" alt="其他功能"/>
+</p>
 
 ---
 
@@ -167,7 +184,7 @@ Blink 中可复用的业务能力可以被 AI 调用，也可以通过开放协�
 
 ## 配置同步
 
-在「设置 → 存储 → 配置同步」连接 WebDAV，在多台电脑间手动同步常用设置、快捷键与提示词库。密钥和个人内容保留在本机。
+在「设置 → 存储 → 配置同步」连接 WebDAV，在多台电脑间手动同步常用设置、快捷键与提示词库。也可单独同步工作台布局。本机路径、密钥、钉图和便签保留在各自设备上。
 
 ---
 
@@ -210,6 +227,7 @@ Blink 中可复用的业务能力可以被 AI 调用，也可以通过开放协�
 | `Alt + C` | 剪贴板历史 |
 | `Alt + E` | 编辑当前内容；无上下文时打开空白编辑器 |
 | `Alt + S` | 将当前内容创建为便签；无上下文时创建空白便签 |
+| `Alt + W` | 打开工作台 |
 | `Alt + 1~9` | 快速触发对应位置的结果 |
 | `Alt + Space`（按住） | 语音输入 |
 | `Esc` | 隐藏 |

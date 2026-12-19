@@ -611,7 +611,7 @@ pub trait ChordAction: Send + Sync {
     }
     /// 是否需要输入框文本作为入参（0.16.2）。
     ///
-    /// `false`（默认）：仅空 query 时可触发，无入参。
+    /// `false`（默认）：不接收输入框文本。非空时能否触发由 `available_with_query` 决定。
     /// `true`：非空 query 时也可触发，输入框文本通过 `trigger_chord` 的 `input_text`
     /// 参数传入。`ChordTarget::Capability` 的 `input_param` 指定如何把文本映射为
     /// Capability 参数。
@@ -621,8 +621,7 @@ pub trait ChordAction: Send + Sync {
     /// 当前 query 非空时是否仍可触发。
     ///
     /// 默认与 `requires_input` 一致：需要输入参数的上下文动作可在非空 query 下触发；
-    /// 普通入口只在空 query 下触发。模式切换动作可单独覆盖此属性，而不必把 query
-    /// 错误地声明为 Capability 入参。
+    /// 截图、工作台和剪贴板等无参入口可单独放开，保持 Capability 入参不变。
     fn available_with_query(&self) -> bool {
         self.requires_input()
     }
@@ -717,6 +716,9 @@ impl ChordAction for ScreenshotAction {
     }
     fn default_key(&self) -> char {
         'a'
+    }
+    fn available_with_query(&self) -> bool {
+        true
     }
     fn label(&self) -> &crate::plugin::LocalizableText {
         &self.label
@@ -844,6 +846,7 @@ struct QuickPanelAction(crate::plugin::LocalizableText);
 impl ChordAction for QuickPanelAction {
     fn id(&self) -> &str { QUICK_PANEL }
     fn default_key(&self) -> char { 'w' }
+    fn available_with_query(&self) -> bool { true }
     fn label(&self) -> &crate::plugin::LocalizableText { &self.0 }
     fn surface(&self) -> ChordSurface { ChordSurface::Default }
     fn target(&self) -> ChordTarget {
@@ -1398,15 +1401,19 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_action_is_available_with_query_without_capability_input() {
+    fn actions_available_during_search_without_capability_input() {
         let registry = build_default_registry();
         let listed = registry.list(&[], &ChordBindings::default(), "zh");
-        let clipboard = listed
-            .iter()
-            .find(|item| item["id"] == "clipboard_history")
-            .unwrap();
-        assert_eq!(clipboard["requires_input"], false);
-        assert_eq!(clipboard["available_with_query"], true);
+        for id in ["clipboard_history", QUICK_PANEL, "screenshot"] {
+            let action = listed.iter().find(|item| item["id"] == id).unwrap();
+            assert_eq!(action["requires_input"], false, "{id}");
+            assert_eq!(action["available_with_query"], true, "{id}");
+            let target = registry.actions.iter().find(|a| a.id() == id).unwrap().target();
+            assert!(
+                matches!(target, ChordTarget::Capability { input_param: None, .. }),
+                "{id}"
+            );
+        }
     }
 
     #[test]

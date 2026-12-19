@@ -87,48 +87,66 @@ Plugins run in isolated processes — crashes don't affect Blink's core. Support
 
 ## Chord Enhancements
 
-Screenshot:
-<p align="center">
-  <img src="docs/images/feature-chord-screenshot.gif" width="680" alt="Chord screenshot"/>
-</p>
+Hold `Alt` in the main window to see the available actions. Press the letter shown next to an action to run it.
 
-AI:
-<p align="center">
-  <img src="docs/images/feature-chord-ai.gif" width="680" alt="Chord AI"/>
-</p>
-
-Voice input:
-<p align="center">
-  <img src="docs/images/feature-chord-voice.gif" width="680" alt="Voice input"/>
-</p>
-
-Other capabilities:
-<p align="center">
-  <img src="docs/images/feature-chord-other.gif" width="680" alt="Other Chord capabilities"/>
-</p>
-
-
-
-While the main window is open, hold Alt and letter keys become quick action shortcuts. No need to memorize global hotkeys — just glance at the hints when you need them.
-
-| Combo | Action |
+| Shortcut | Action |
 |---|---|
-| `Alt + Q` | Open AI chat window for conversation |
-| `Alt + A` | Region screenshot → OCR / translate / pin / copy / save |
-| `Alt + C` | Clipboard history |
-| `Alt + E` | Edit the current content; opens a blank editor when no context is available |
-| `Alt + S` | Turn the current content into a sticky note; creates a blank note when no context is available |
-| `Alt + Space` | Voice input (supports input in the main window or as a separate voice input method) |
-| `Alt + 1~9` | Quick launch item by position in results |
+| `Alt + W` | Open Workbench |
+| `Alt + A` | Capture a region |
+| `Alt + Q` | Open AI chat |
+| `Alt + Space` (hold) | Dictate in Blink or the active app |
+| `Alt + C` | Open clipboard history |
+| `Alt + E` | Edit the current content or open a blank editor |
+| `Alt + S` | Create a sticky note from the search text or start with a blank note |
+| `Alt + 1~9` | Activate a result by its position |
 
-Screenshots support annotation (rectangle, arrow, text, brush, blur, mosaic, etc.), OCR text recognition, on-image translation, and pin-to-top. OCR uses Windows' built-in engine by default with no additional installation; you can also download PP-OCRv6 on demand for higher-quality local text recognition. Hold `Alt + Space` for voice input — supports cloud (OpenAI / Groq) and local (FunASR) dual engines, words appear as you speak with VAD auto-sentence-splitting.
+### Workbench
 
-### Scrolling Screenshots & GIF Recording
+Press `Alt + W` in the main window or choose **Open Workbench** from the system tray.
+
+<p align="center">
+  <img src="docs/images/feature-chord-workspace.png" width="680" alt="Workbench with workspace tabs, a group of development tools, the shared Dock, and the Images and Notes sidebar"/>
+</p>
+
+- **Organize by project** — Pin apps, folders, and websites to separate workspaces. Drag shortcuts into groups and keep everyday tools in the shared Dock.
+- **Pick up where you left off** — Stash a screenshot or put away a desktop note. In Workbench, press `Alt + 1` to find your images or `Alt + 2` to see your notes.
+
+[Explore Workbench tips and shortcuts](docs/guide.en.md#3-workbench)
+
+### Screenshots
+
+<p align="center">
+  <img src="docs/images/feature-chord-screenshot.gif" width="680" alt="Screenshots"/>
+</p>
+
+Screenshots support annotation (rectangle, arrow, text, brush, blur, mosaic, etc.), OCR text recognition, on-image translation, and pin-to-top. OCR uses Windows' built-in engine by default with no additional installation; you can also download PP-OCRv6 on demand for higher-quality local text recognition.
+
+#### Scrolling Screenshots & GIF Recording
 
 Select a screenshot region, then choose from the toolbar:
 
 - **Scrolling capture** — Scroll the page to stitch a long screenshot, or enable automatic scrolling. Annotate, copy, or save when done.
 - **Record (GIF / MP4)** — Choose the frame rate and cursor option, then start, pause, or resume. After stopping, trim the ends, delete frames, adjust speed and frame duration, and export your walkthrough as GIF or MP4. MP4 uses the optional media engine, with a setup link in the export dialog, and produces a silent video.
+
+### AI Chat
+
+<p align="center">
+  <img src="docs/images/feature-chord-ai.gif" width="680" alt="AI Chat"/>
+</p>
+
+### Voice Input
+
+<p align="center">
+  <img src="docs/images/feature-chord-voice.gif" width="680" alt="Voice Input"/>
+</p>
+
+Hold `Alt + Space` for voice input — supports cloud (OpenAI / Groq) and local (FunASR) dual engines, words appear as you speak with VAD auto-sentence-splitting.
+
+### Other Actions
+
+<p align="center">
+  <img src="docs/images/feature-chord-other.gif" width="680" alt="Other Actions"/>
+</p>
 
 ---
 
@@ -165,7 +183,7 @@ Blink's reusable capabilities can be called by AI and connected to external tool
 
 ## Configuration Sync
 
-Connect WebDAV under **Settings → Storage → Configuration Sync** to manually sync everyday settings, shortcuts, and your prompt library across computers. Credentials and personal content stay on the local computer.
+Connect WebDAV under **Settings → Storage → Configuration Sync** to manually sync everyday settings, shortcuts, and your prompt library across computers. You can also sync your Workbench layout separately. Local paths, credentials, stashed images, and notes stay on each device.
 
 ---
 
@@ -208,6 +226,7 @@ Download the latest installer from [Releases](../../releases).
 | `Alt + C` | Clipboard history |
 | `Alt + E` | Edit the current content; opens a blank editor when no context is available |
 | `Alt + S` | Turn the current content into a sticky note; creates a blank note when no context is available |
+| `Alt + W` | Open Workbench |
 | `Alt + 1~9` | Quick launch by position |
 | `Alt + Space` (hold) | Voice input |
 | `Esc` | Hide |

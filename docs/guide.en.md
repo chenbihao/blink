@@ -12,15 +12,16 @@
 
 1. [Quick start](#1-quick-start)
 2. [Main window and search](#2-main-window-and-search)
-3. [Clipboard history](#3-clipboard-history)
-4. [Screenshots and GIFs](#4-screenshots-and-gifs)
-5. [Pin to desktop](#5-pin-to-desktop)
-6. [Sticky notes and content editor](#6-sticky-notes-and-content-editor)
-7. [AI chat](#7-ai-chat)
-8. [Voice input](#8-voice-input)
-9. [Plugin Center and plugins](#9-plugin-center-and-plugins)
-10. [Hidden gems at a glance](#10-hidden-gems-at-a-glance)
-11. [Keyboard shortcuts reference](#11-keyboard-shortcuts-reference)
+3. [Workbench](#3-workbench)
+4. [Clipboard history](#4-clipboard-history)
+5. [Screenshots and GIFs](#5-screenshots-and-gifs)
+6. [Pin to desktop](#6-pin-to-desktop)
+7. [Sticky notes and content editor](#7-sticky-notes-and-content-editor)
+8. [AI chat](#8-ai-chat)
+9. [Voice input](#9-voice-input)
+10. [Plugin Center and plugins](#10-plugin-center-and-plugins)
+11. [Hidden gems at a glance](#11-hidden-gems-at-a-glance)
+12. [Keyboard shortcuts reference](#12-keyboard-shortcuts-reference)
 
 ---
 
@@ -41,10 +42,11 @@ While the main window is open, **hold `Alt`** — the input box (when empty) or 
 | Combo | Action |
 |---|---|
 | `Alt+Q` | AI chat window (text in the main window's input is carried over into the chat input) |
-| `Alt+A` | Region screenshot (empty input only) |
+| `Alt+A` | Region screenshot |
 | `Alt+C` | Clipboard history (empty input shows everything; with input, your text becomes the filter word) |
 | `Alt+E` | Edit current content (priority: result item > input box > system selection > blank editor) |
 | `Alt+S` | Pin as sticky note (takes the input box text; empty input creates a blank note) |
+| `Alt+W` | Open Workbench to launch shortcuts, retrieve images, or find a note |
 | `Alt+Space` (hold) | Voice input; release to transcribe |
 
 Under **Settings → Chord**, remap an action or enable its **global hotkey** to take screenshots, open chat, or create notes while the main window is hidden.
@@ -77,11 +79,36 @@ Under **Settings → Chord**, remap an action or enable its **global hotkey** to
 
 ### Sync settings across computers
 
-Under **Settings → Storage → Configuration Sync**, enter your WebDAV connection, click **Save & test connection**, then **Sync now**. On the first sync, choose to upload this computer's configuration or use the remote one; resolve conflicts by choosing a side for each item. Everyday settings, shortcuts, and prompts sync; credentials and personal content stay local.
+Under **Settings → Storage → Configuration Sync**, enter your WebDAV connection, click **Save & test connection**, then **Sync now**. On the first sync, choose to upload this computer's configuration or use the remote one; resolve conflicts by choosing a side for each item. Preferences include everyday settings, shortcuts, and prompts. Credentials stay local. Workbench layouts sync separately (see §3).
 
 ---
 
-## 3. Clipboard history
+## 3. Workbench
+
+Press `Alt+W` in the main window or choose **Open Workbench** from the system tray. To open it directly from another app, enable a global hotkey for Workbench under **Settings → Chord**.
+
+### Organize shortcuts
+
+| Goal | How |
+|---|---|
+| Pin a favorite | Right-click an app or file in the main search results and choose **Pin to Workbench**. You can also drag apps, files, or folders onto the grid, or right-click an empty spot to add a shortcut. |
+| Separate projects | Click `+` beside the workspace tabs. To move a shortcut, drag it over a tab, wait for the workspace to switch, then drop it. Keep tools you use everywhere in the shared Dock at the bottom. |
+| Group shortcuts | Right-click an empty spot, select **New group**, and drag shortcuts into it. Double-click the title to name the group or drag the title to move it. **Dissolve group** keeps the shortcuts. Press `Ctrl+Z` to undo the last layout change. |
+| Free up space | Right-click a group. **Medium folder (2×2)** lets you launch the first four items directly. Click **All** for the full list. In **Small folder (1×1)**, click the thumbnails to see all items. Choose **Expand group** to restore the grid. |
+| Keep Workbench open | Turn off **Hide on blur** in the top-right **⋯** menu to keep the window visible when you switch apps. |
+
+### Stash screenshots and retrieve notes
+
+- **Images** — Select a screenshot region and choose **More → Stash in Workbench**, or right-click a desktop pin or clipboard image and choose **Stash in Workbench**. In Workbench, press `Alt+1`. Click an image to see the original or right-click it and choose **Pin back to desktop**.
+- **Notes** — Press `Alt+2` to see all notes. Hover to preview the full text. Click a note to restore it to its original position or focus it on the desktop. Press `Esc` in the note window to put it away. The title bar’s `×` removes it permanently.
+
+### Use your layout on another computer
+
+Save your WebDAV connection under **Settings → Storage → Configuration Sync** and enable **Sync Workbench layout** separately. Select **Preview layout sync**, review the workspaces, groups, shortcuts, and shared URLs, then confirm. On the other computer, use **Smart match** to review local targets or right-click a broken shortcut and choose **Relocate**. Local paths, images, and notes stay on each device.
+
+---
+
+## 4. Clipboard history
 
 Press `Alt+C` in the main window, or type `剪贴板` / `clip` / `jtb`. Find text, images, and files you copied earlier.
 
@@ -118,9 +145,9 @@ Press `Alt+C` in the main window, or type `剪贴板` / `clip` / `jtb`. Find tex
 
 ---
 
-## 4. Screenshots and GIFs
+## 5. Screenshots and GIFs
 
-Summon: `Alt+A` in the main window (empty input; can be promoted to a global hotkey in Settings).
+Press `Alt+A` in the main window, even with a search in progress. You can also enable a global hotkey for screenshots under **Settings → Chord**.
 
 | Operation | Trigger | Notes |
 |---|---|---|
@@ -129,7 +156,7 @@ Summon: `Alt+A` in the main window (empty input; can be promoted to a global hot
 | Adjust region | Drag the 8 edge handles / drag inside the region | Resize / move (clamped to the monitor) |
 | Toolbar | Appears automatically after selection | Shapes (rectangle/ellipse/spotlight/magnifier), lines (arrow/line segment), pens (pencil/highlighter), text (text/numbered badge/watermark), mosaic/Gaussian blur, eraser |
 | Undo / redo / reset | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) / `Ctrl+R` | Annotation-command-level undo; while editing text, undo/redo applies to the text |
-| Output | Copy / save / pin / OCR / translate / translate & pin / stash in Workbench (see §5) | Double-click inside the region to confirm copying the screenshot, including over OCR text; after OCR, translate on the image or drag-select text to copy; "Stash in Workbench" lives under "More" and only appears while the Workbench is enabled |
+| Output | Copy / save / pin / OCR / translate / translate & pin / stash in Workbench (see §3) | Double-click inside the region to confirm copying the screenshot, including over OCR text; after OCR, translate on the image or drag-select text to copy; "Stash in Workbench" lives under "More" and requires both Chord and the Workbench action to be enabled |
 | Scrolling capture | Toolbar "Scrolling capture" | Scrolls the target window and stitches frames; supports "auto scroll"; enters annotation mode when done |
 | Cancel | `Esc` / `✕` / right-click without a selection | Layered closing: OCR panel / subpanels / dropdowns first, then the whole layer |
 
@@ -178,7 +205,7 @@ Tip: record a smaller region and choose a smaller export size for a lightweight 
 
 ---
 
-## 5. Pin to desktop
+## 6. Pin to desktop
 
 Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "Pin to desktop" on a clipboard image. Pin windows are always on top and never appear in the taskbar.
 
@@ -201,7 +228,7 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 
 ---
 
-## 6. Sticky notes and content editor
+## 7. Sticky notes and content editor
 
 ### Sticky notes
 
@@ -232,7 +259,7 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 
 ---
 
-## 7. AI chat
+## 8. AI chat
 
 Press `Alt+Q` in the main window to open chat. Existing input is brought along; review it before sending.
 
@@ -273,7 +300,7 @@ Manage reusable instructions under **Settings → AI Chat Settings → Prompt Li
 
 ---
 
-## 8. Voice input
+## 9. Voice input
 
 | Operation | Trigger | Notes |
 |---|---|---|
@@ -284,7 +311,7 @@ Manage reusable instructions under **Settings → AI Chat Settings → Prompt Li
 
 ---
 
-## 9. Plugin Center and plugins
+## 10. Plugin Center and plugins
 
 ### Plugin Center
 
@@ -346,7 +373,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 
 ---
 
-## 10. Hidden gems at a glance
+## 11. Hidden gems at a glance
 
 1. **Drag the main window by its blank area** — no title bar needed.
 2. **Mix clipboard entry types in one selection**: `Ctrl+click` toggles entries; right-click for batch actions by type.
@@ -363,7 +390,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 
 ---
 
-## 11. Keyboard shortcuts reference
+## 12. Keyboard shortcuts reference
 
 ### Global (remappable in Settings)
 
@@ -384,7 +411,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 | Wheel | Line by line (choose full-page scrolling in General settings) |
 | `Tab` / `Shift+Tab` | Accept primary / secondary suggestion |
 | `Esc` | Exit mode / clear multi-selection / hide window |
-| `Alt+Q` `Alt+A` `Alt+C` `Alt+E` `Alt+S` | Chord actions |
+| `Alt+Q` `Alt+A` `Alt+C` `Alt+E` `Alt+S` `Alt+W` | Chord actions |
 | Hold `Alt` | Show Chord keycaps and result number badges |
 | Input starting with `>` | Command mode (`Enter` runs in a terminal) |
 
@@ -407,7 +434,8 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 |---|---|
 | `Alt+1` / `Alt+2` | Switch the right column to Images / Notes; in a narrow window it also opens the column's drawer |
 | Hold `Alt` | Show `1` and `2` badges on the column's tabs |
-| `Tab` / `Shift+Tab` | Switch workspace (with two or more workspaces; focus on the grid or the workspace tabs, or together with `Ctrl`) |
+| `Tab` / `Shift+Tab` | With multiple workspaces, switch workspaces from the grid or workspace tabs. In the sidebar, these keys and `Ctrl+Tab` switch between Images and Notes. |
+| `F2` | Rename the selected shortcut, group, or workspace |
 | `Ctrl+Z` | Undo the last layout change |
 | `Esc` | Close the preview → close the column's drawer → hide the Workbench |
 

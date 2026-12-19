@@ -50,8 +50,7 @@ export function isEnabled() {
  *
  * 输入框有文本时只返回 `available_with_query=true` 的动作；无文本时返回全部。
  * `chord_hint_visible=false` 时返回空（触发不受影响，见 getTapKeys）。
- * 该字段通常与 requires_input 一致，但剪贴板属于“以 query 过滤的模式切换”，
- * query 由前端模式消费，不是 Capability 入参。
+ * 截图和工作台不接收搜索词，剪贴板在主窗内复用搜索词过滤历史。
  */
 export function getActions() {
     if (!chordEnabled || !hintVisible) return [];
@@ -76,14 +75,12 @@ export function getTapActionByKey(key) {
 /**
  * 当前生效的 tap 语义 chord 键集合（0.10.7）。
  *
- * keyboard.js 的 `onChordTrigger` 用此集合判断 Alt+字母是否触发 chord。
  * 只含 `semantic === "tap"` 的动作--hold 语义（如语音输入 Alt+Space）
  * 由 native hotkey hook 的 hold 状态机处理，不走前端 keydown 路径。
  *
  * 键已 toLowerCase，与 `e.key.toLowerCase()` 直接比对。
  *
- * 非空 query 时保留 available_with_query=true 的键（如 chat、clipboard）；
- * 截图等普通入口仍只在空 query 下触发。
+ * 非空 query 时与提示行、按键查找共用同一可用性判定。
  */
 export function getTapKeys() {
     const set = new Set();

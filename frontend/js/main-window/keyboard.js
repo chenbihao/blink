@@ -233,19 +233,18 @@ function onBlockModifiers(e) {
 // 时序自洽（§6.2）：Alt+Q 的 Q 是 hook 状态机的「异键」→ aborted → Alt keyup 判 hold
 // → 不发 Tap → 不 toggle hide；前端 preventDefault 保 Q 不进输入框。
 //
-// **门禁**：普通入口只在空 query 下触发；上下文动作与模式切换可声明
-// `available_with_query`，例如 Alt+C 把当前 query 直接带入剪贴板历史过滤。
+// 非空 query 时按动作的 available_with_query 判定可用性，只有 requires_input 动作接收文本。
 
 // 触发后端 trigger_chord（Alt+A 截图 / Alt+C 剪贴板等 tap 语义动作）。
 // 注意：Alt+Space 语音输入（hold 语义）不走此路径——由 native hotkey hold 状态机直接处理。
-// 触发键集合从 chord.getTapKeys() 动态获取（用户可配置）。
+// 按生效键位或动作 ID 查询当前可用的动作（用户可改键）。
 // E/S 键做 contextual 解析——active item 文本 payload > 非空 query > Awareness 选区 > 空白。
 // 用 `inputState.isAltDown() || e.altKey` 代替纯 `e.altKey`，
 // 后端快照抵抗 WebView synthetic keyup，事件自带 altKey 覆盖状态事件尚未到达的即时边沿。
 async function fireChord(action, keyOverride = null) {
     const key = String(keyOverride ?? action.key).toLowerCase();
     console.log(`[chord] Alt+${key.toUpperCase()} triggered`);
-    let inputText = queryEl.value;
+    let inputText = action.requires_input ? queryEl.value : null;
     let originRef = null;
 
     // E 需要 contextual 解析（active item 文本 > query > selection > 空白）
