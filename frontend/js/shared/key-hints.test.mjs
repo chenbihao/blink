@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {markHeldModifiers} from "./key-hints.js";
+import {markHeldModifiers, reportHeldModifiers} from "./key-hints.js";
 
 // The mark that shows key hints while a modifier is held. A target whose listeners
 // a test fires by hand stands in for the window, and an object for the root element.
@@ -53,9 +53,48 @@ test("only the modifiers a surface asks for are marked", () => {
     assert.deepEqual(both.root.dataset, {altDown: "true", ctrlDown: "true"}, "each on its own, as on the screenshot toolbar");
     both.up("Control");
     assert.deepEqual(both.root.dataset, {altDown: "true"});
-    // Any other key is nobody's business here.
-    both.down("a");
+    // Another key that comes with Alt still held is nobody's business here.
+    both.down("a", {altKey: true});
     assert.deepEqual(both.root.dataset, {altDown: "true"});
+});
+
+test("a modifier the host reports as held is marked as if its keydown had been seen; its keyup, a blur, or a key that comes without it clears it", () => {
+    // Alt went down in another window (held through Alt+W, which opens the Workbench): the
+    // host, which follows the physical key, says it is down as the keyboard changes hands.
+    const {root, down, up, blur} = surface({alt: true});
+    reportHeldModifiers(root, {alt: true});
+    assert.deepEqual(root.dataset, {altDown: "true"});
+    down("Alt", {repeat: true});
+    assert.deepEqual(root.dataset, {altDown: "true"}, "held on, the key repeats, and the mark stays");
+    assert.deepEqual([up("Alt").prevented, root.dataset], [true, {}], "the release is the page's now, and gives Alt back the same way");
+
+    reportHeldModifiers(root, {alt: true});
+    blur();
+    assert.deepEqual(root.dataset, {}, "a surface that lost the focus may never see the keyup");
+
+    // Released between the host's reading and the page's hearing of it: no keyup comes for
+    // it, and the next key event says Alt is not down.
+    reportHeldModifiers(root, {alt: true});
+    down("a");
+    assert.deepEqual(root.dataset, {}, "a key pressed without Alt clears it");
+    reportHeldModifiers(root, {alt: true});
+    up("a");
+    assert.deepEqual(root.dataset, {}, "and so does a key released without it");
+
+    // A key that comes with Alt keeps the mark, and a report of nothing held marks nothing.
+    reportHeldModifiers(root, {alt: true});
+    down("3", {altKey: true});
+    assert.deepEqual(root.dataset, {altDown: "true"});
+    up("Alt");
+    reportHeldModifiers(root, {alt: false});
+    assert.deepEqual(root.dataset, {});
+
+    // Ctrl is reported and kept to the same rule, for the surfaces that mark it.
+    const both = surface({alt: true, ctrl: true});
+    reportHeldModifiers(both.root, {alt: true, ctrl: true});
+    assert.deepEqual(both.root.dataset, {altDown: "true", ctrlDown: "true"});
+    both.down("z", {ctrlKey: true});
+    assert.deepEqual(both.root.dataset, {ctrlDown: "true"}, "the key says Ctrl is down and Alt is not");
 });
 
 test("a key the surface does not act on now is left to whatever has the keyboard: nothing is marked and its default is kept", () => {

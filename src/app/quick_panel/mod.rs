@@ -12,6 +12,7 @@ mod usage;
 use blink_domain::quick_panel::{
     Confidence, Edit, PinCandidate, ShortcutTarget, Target, display_title, same_kind, shell_app_path,
 };
+use blink_infra::platform::hotkey::get_latest_ui_state;
 use blink_infra::platform::shell::read_shortcut_target;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -147,6 +148,16 @@ enum ShowPayload {
         duplicate: bool,
     },
     Match,
+}
+
+/// The modifier keys still down as the panel is shown. Alt may be held on from
+/// the key that opened the panel (`Alt+W`): it went down in another window,
+/// whose keydown the panel's page never sees, so the host says it here as the
+/// keyboard changes hands.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HeldModifiers {
+    alt_down: bool,
 }
 
 impl Panel {
@@ -404,14 +415,17 @@ async fn show(
                 None => None,
             };
             let payload = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+            let alt_down = get_latest_ui_state().alt_down;
+            let held = HeldModifiers { alt_down };
+            let held = serde_json::to_string(&held).map_err(|error| error.to_string())?;
             window
-                .eval(format!("window.showQuickPanel?.({epoch}, {payload})"))
+                .eval(format!("window.showQuickPanel?.({epoch}, {payload}, {held})"))
                 .map_err(|e| e.to_string())?;
             session.stage = Stage::Shown;
             if crate::infra::platform::window::is_visible() {
                 crate::infra::platform::window::hide(app, "quick_panel");
             }
-            tracing::debug!(epoch, "quick panel focused");
+            tracing::debug!(epoch, alt_down, "quick panel focused");
             Ok(true)
         })
         .await?;
@@ -1268,6 +1282,16 @@ mod tests {
         assert!(panel.shown(second));
         assert!(panel.end(Some(second)).is_some());
         assert!(!panel.shown(second));
+    }
+
+    /// The page reads the held modifiers by name (`held.altDown`), and the frontend
+    /// tests write the same shape: the wire is the page's, not the struct's.
+    #[test]
+    fn held_modifiers_reach_the_page_in_its_own_words() {
+        let down = serde_json::to_value(HeldModifiers { alt_down: true }).unwrap();
+        assert_eq!(down, serde_json::json!({"altDown": true}));
+        let up = serde_json::to_value(HeldModifiers { alt_down: false }).unwrap();
+        assert_eq!(up, serde_json::json!({"altDown": false}));
     }
 
     /// Where a shortcut file points is told to `launch`. Only whether what it

@@ -10,7 +10,7 @@ import {saveConfig} from "../shared/config-keys.js";
 import {applyThemeFromConfigData} from "../shared/theme.js";
 import {EVENTS} from "../shared/event-names.js";
 import {ensureSpriteLoaded} from "../shared/icon.js";
-import {markHeldModifiers} from "../shared/key-hints.js";
+import {markHeldModifiers, reportHeldModifiers} from "../shared/key-hints.js";
 import {applyI18n} from "../i18n/index.js";
 import {
     createDialogs, confirmPanelAction, editSharedUrl, isOpen, close, error as dialogError,
@@ -94,14 +94,14 @@ const external = attachExternalDrop({
 let panelMenu;
 let viewportFrame;
 const sidebar = createSidebar({epoch: () => epoch});
-const sidebarKeysAvailable = () => !layerOpen() && !panelMenu?.isOpen();
-// Alt is the workbench's while it may act on `Alt+1` / `Alt+2` (see `sidebar.shortcut`):
-// held, it shows which number chooses a column. A field the user is typing in, an IME
+const altKeysAvailable = () => !layerOpen() && !panelMenu?.isOpen();
+// Alt is the workbench's while it may act on `Alt+1` … `Alt+9` (see `view.dockShortcut`):
+// held, it shows which number opens each Dock card. A field the user is typing in, an IME
 // composition, or a dialog, popover or edit that has the panel keeps the key, and
 // nothing is marked. The marks go when the window loses focus or is hidden.
 const forgetAlt = markHeldModifiers(window, document.documentElement, {
     alt: true,
-    accept: event => !!epoch && sidebarKeysAvailable() && !typing(event) && !event.isComposing && event.keyCode !== 229,
+    accept: event => !!epoch && altKeysAvailable() && !typing(event) && !event.isComposing && event.keyCode !== 229,
 });
 const folders = createFolders({state, usage: () => usage, failed: () => failed, opening: () => opening});
 
@@ -687,9 +687,15 @@ window.prepareQuickPanelFocus = session => {
         void quickPanelFocused(session).catch(error => console.warn("quick panel focus:", error));
     }
 };
-window.showQuickPanel = async (session, intent) => {
+// `held` is what the host sees still down as the panel is shown. Alt held on from the key
+// that opened it (`Alt+W`) went down in another page: said here, the Dock's numbers are on
+// show from the first frame, and the page's own keyup ends them.
+window.showQuickPanel = async (session, intent, held) => {
     dismiss();
     epoch = session;
+    if (held?.altDown && altKeysAvailable() && document.hasFocus()) {
+        reportHeldModifiers(document.documentElement, {alt: true});
+    }
     view.focusObject();
     const sidebarReady = sidebar.start(session, intent);
     await refresh(session);
@@ -945,9 +951,14 @@ document.addEventListener("keydown", event => {
             }
         }
     }
-    // The columns answer Alt+1 and Alt+2 while nothing else has the keyboard. They
-    // leave the workspace alone: each is switched from its own entry.
-    if (sidebarKeysAvailable() && sidebar.shortcut(event)) return;
+    // The Dock answers Alt+1 … Alt+9 while nothing else has the keyboard: the card at
+    // that number from the left opens as clicking it does.
+    const dockCard = altKeysAvailable() && !typing(event) && view.dockShortcut(event);
+    if (dockCard) {
+        event.preventDefault();
+        void activate(dockCard);
+        return;
+    }
     // A folder's flyout is for looking through it: arrows and Ctrl+Z work inside it.
     if (folders.navigate(event)) return;
     if (folders.isOpen() && shortcut(event)) return;

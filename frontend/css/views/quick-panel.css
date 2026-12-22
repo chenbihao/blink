@@ -672,6 +672,13 @@ body { color: var(--text); font-size: var(--text-base); font-style: normal; }
     border-radius: 50%;
     background: var(--warning);
 }
+/* Which number opens a Dock card while Alt is held (0.31.24; the badge itself is kbd.css's).
+   The icon is centred in the card and sized by --qp-dock-icon at every tier, so the badge
+   hangs on the icon's bottom right corner wherever the tier puts it. */
+#dock .qp-card .kbd-hint {
+    right: calc(50% - var(--qp-dock-icon) / 2);
+    bottom: calc(50% - var(--qp-dock-icon) / 2);
+}
 /* A Dock card's name is not drawn here: name-label.js says it, as it says every name. */
 
 .qp-dock-slot .qp-card-art {

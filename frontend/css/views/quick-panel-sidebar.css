@@ -25,23 +25,13 @@
     backdrop-filter: var(--qp-surface-blur);
 }
 
-.qp-sidebar-tabs button { position: relative; flex: 1; min-width: 0; padding-inline: var(--space-2xs); color: var(--text-sub); }
+.qp-sidebar-tabs button { flex: 1; min-width: 0; padding-inline: var(--space-2xs); color: var(--text-sub); }
 .qp-sidebar-tabs button[aria-pressed="true"] {
     color: var(--text);
     background: var(--qp-tab-active-bg);
     box-shadow: 0 1px 3px -1px var(--shadow);
 }
 .qp-sidebar-tabs .icon, .qp-add-note .icon { flex: none; width: 14px; height: 14px; }
-
-/* Which number chooses a column while Alt is held (0.31.10): in the corner of each
-   tab, as a tool's is on the screenshot toolbar (the badge itself is kbd.css's). Too
-   narrow for the column, the tabs are out of sight in the drawer: both numbers then
-   sit just under the button that opens it, in the toolbar's own room below it — not
-   over the button beside it — for as long as the drawer is closed. */
-#sidebar-toggle { position: relative; }
-#sidebar-toggle .kbd-hint { right: auto; bottom: auto; top: calc(100% - 1px); left: 3px; }
-#sidebar-toggle .kbd-hint + .kbd-hint { left: 16px; }
-.qp-window #sidebar-toggle[aria-expanded="true"] .kbd-hint { display: none; }
 
 .qp-sidebar-scroll {
     padding: 0 var(--space-2xs) var(--space-2xs) var(--space-sm);

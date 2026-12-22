@@ -95,12 +95,13 @@ Press `Alt+W` in the main window or choose **Open Workbench** from the system tr
 | Separate projects | Click `+` beside the workspace tabs. To move a shortcut, drag it over a tab, wait for the workspace to switch, then drop it. Keep tools you use everywhere in the shared Dock at the bottom. |
 | Group shortcuts | Right-click an empty spot, select **New group**, and drag shortcuts into it. Double-click the title to name the group or drag the title to move it. **Dissolve group** keeps the shortcuts. Press `Ctrl+Z` to undo the last layout change. |
 | Free up space | Right-click a group. **Medium folder (2×2)** lets you launch the first four items directly. Click **All** for the full list. In **Small folder (1×1)**, click the thumbnails to see all items. Choose **Expand group** to restore the grid. |
+| Launch without the mouse | Hold `Alt` to see a number on each Dock icon, then press that number to open the item. After opening the Workbench with `Alt+W` in the main window you can keep holding `Alt`: the numbers are already there. The first nine items in the Dock, from the left, can be launched this way. |
 | Keep Workbench open | Turn off **Hide on blur** in the top-right **⋯** menu to keep the window visible when you switch apps. |
 
 ### Stash screenshots and retrieve notes
 
-- **Images** — Select a screenshot region and choose **More → Stash in Workbench**, or right-click a desktop pin or clipboard image and choose **Stash in Workbench**. In Workbench, press `Alt+1`. Click an image to see the original or right-click it and choose **Pin back to desktop**.
-- **Notes** — Press `Alt+2` to see all notes. Hover to preview the full text. Click a note to restore it to its original position or focus it on the desktop. Press `Esc` in the note window to put it away. The title bar’s `×` removes it permanently.
+- **Images** — Select a screenshot region and choose **More → Stash in Workbench**, or right-click a desktop pin or clipboard image and choose **Stash in Workbench**. In the Workbench's right column, open the **Images** tab. Click an image to see the original or right-click it and choose **Pin back to desktop**.
+- **Notes** — Open the **Notes** tab in the Workbench's right column to see all notes. Hover to preview the full text. Click a note to restore it to its original position or focus it on the desktop. Press `Esc` in the note window to put it away. The title bar’s `×` removes it permanently.
 
 ### Use your layout on another computer
 
@@ -239,7 +240,7 @@ Create from: the screenshot toolbar "Pin", the OCR panel "Pin", or right-click "
 | Pin / color | Title-bar pin / palette button | 7 note colors |
 | Put away | The title bar's "Put away in Workbench" button / `Esc` / `Alt+F4` | Saved (body and position) first, then put away; the note stays in Workbench's Notes column and can be brought back any time. A blank note created this run that never had text is discarded on close |
 | Remove permanently | `✕` | A note with a body is confirmed first (the confirm shows its summary), then removed for good: it leaves the Notes column and never comes back from backups. A blank note is removed without a confirm |
-| Find & manage | Workbench's Notes column; "Locate in Notes" in a note's right-click or "More" menu and "Open Notes column" in the main window's right-click menu go straight there; from the tray's "Open Workbench", press `Alt+2` | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor, with "Remove note permanently" at the end |
+| Find & manage | Workbench's Notes column; "Locate in Notes" in a note's right-click or "More" menu and "Open Notes column" in the main window's right-click menu go straight there; from the tray's "Open Workbench", switch to the Notes tab | Lists every note; click or press `Enter` to put a put-away note back where it was, or to focus one already on the desktop; right-click to hide, show on desktop, or open in the editor, with "Remove note permanently" at the end |
 | Read the whole note | Hover a note card; right-click "Preview" | A card has only a summary; rest on it a moment to read the full text in the preview, which scrolls and can be selected to copy; `Esc` closes the preview |
 | Font zoom | **`Ctrl+wheel`** | 0.7~2.0× zoom; `Ctrl+middle-click` restores the default |
 
@@ -386,7 +387,7 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 9. **Press `Alt+Q` again in the main window's AI mode** to save the temporary conversation in a separate window.
 10. **Give Chord actions global hotkeys** to take screenshots or open chat while the main window is hidden.
 11. **Where an image edit goes depends on where it came from**: confirming replaces a pin in place (same position and zoom), updates the same Workbench entry, or copies to the clipboard for everything else. If the original changed while you were editing, you get a conflict notice and your edit stays open — copy it to the clipboard or save it as a file.
-12. **Putting a note away isn't deleting it**: `Esc` or the title bar's "Put away in Workbench" only puts it away, and the Notes column of Workbench lists every note — click one to put it back. `✕` is the one that removes it for good (a note with a body asks first). "Open Workbench" in the tray gets you there — press `Alt+2` for the notes.
+12. **Putting a note away isn't deleting it**: `Esc` or the title bar's "Put away in Workbench" only puts it away, and the Notes column of Workbench lists every note — click one to put it back. `✕` is the one that removes it for good (a note with a body asks first). "Open Workbench" in the tray gets you there; switch the right column to Notes.
 
 ---
 
@@ -432,8 +433,8 @@ Click a spelling candidate to look it up; copy the word or senses from the entry
 
 | Keys | Action |
 |---|---|
-| `Alt+1` / `Alt+2` | Switch the right column to Images / Notes; in a narrow window it also opens the column's drawer |
-| Hold `Alt` | Show `1` and `2` badges on the column's tabs |
+| `Alt+1` ~ `Alt+9` | Open the Nth item of the Dock from the left, as clicking it does |
+| Hold `Alt` | Show number badges on the Dock's icons (the first nine only) |
 | `Tab` / `Shift+Tab` | With multiple workspaces, switch workspaces from the grid or workspace tabs. In the sidebar, these keys and `Ctrl+Tab` switch between Images and Notes. |
 | `F2` | Rename the selected shortcut, group, or workspace |
 | `Ctrl+Z` | Undo the last layout change |

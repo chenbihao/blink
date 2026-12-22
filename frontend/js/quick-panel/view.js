@@ -1,5 +1,6 @@
 import {getCurrentWindow} from "../shared/tauri.js";
 import {renderIcon} from "../shared/icon.js";
+import {renderKey} from "../shared/kbd.js";
 import {
     activeWorkspace, canvasSize, CELL, dockCards, inFolder, isFolder, MAX_WORKSPACES,
     positionRect, shownMembers, workspaceView,
@@ -52,6 +53,15 @@ function position(element, rect) {
     element.classList.add("qp-position");
     for (const key of ["x", "y", "w", "h"]) element.style.setProperty("--" + key, rect[key]);
     return element;
+}
+
+/** The number in the corner of a Dock card, for whoever holds `Alt`. It is decoration: the card itself says the shortcut. */
+function hint(number, control) {
+    const badge = renderKey(number);
+    badge.classList.add("kbd-hint");
+    badge.setAttribute("aria-hidden", "true");
+    control.setAttribute("aria-keyshortcuts", `Alt+${number}`);
+    control.append(badge);
 }
 
 export function viewport() {
@@ -206,6 +216,10 @@ export function recovery(state) {
 
 let lastFocus = null;
 let capacity = -1;
+/** How many cards of the Dock, from the left, a number under Alt reaches. */
+const DOCK_NUMBERS = 9;
+// The cards the numbers reach, as the Dock was last reckoned: in the row, not in the overflow.
+let numbered = [];
 let gridFocus = null;
 let dockFocus = null;
 const visibleObjects = () => [...document.querySelectorAll("[data-object]")];
@@ -479,11 +493,18 @@ export function setFolderOpen(group) {
 
 export const groupNode = id => grid.querySelector(`[data-object="${id}"]`);
 
+/**
+ * Draw the Dock: the cards the row has room for from the left, and the rest in
+ * the overflow behind its button. The first cards in the row are the ones a
+ * number under Alt reaches (`dockShortcut`), each wearing it while Alt is held.
+ */
 export function renderDock(layout, failed, opening) {
     const cards = layout ? dockCards(layout) : [];
     const slotWidth = CELL * DOCK_ICON + DOCK_ICON_GAP;
     const available = Math.max(1, Math.floor((row.clientWidth - 2) / slotWidth));
     const next = cards.length > available ? Math.max(0, available - 1) : available;
+    // Reckoned on every call: the row is drawn again only when its width in cards changes.
+    numbered = cards.filter(card => card.place.index < next).slice(0, DOCK_NUMBERS);
     if (next === capacity) return;
     capacity = next;
     const current = document.activeElement?.closest(".qp-dock-slot")?.querySelector("[data-object]");
@@ -491,18 +512,30 @@ export function renderDock(layout, failed, opening) {
     hideLabel();
     dock.replaceChildren();
     overflow.replaceChildren();
-    for (const card of cards) {
+    for (const [position, card] of cards.entries()) {
         const slot = document.createElement("div");
         slot.className = "qp-dock-slot";
         slot.dataset.index = card.place.index;
         const area = card.place.index < capacity ? dock : overflow;
-        slot.append(cardButton(card, layout, failed, opening));
+        const control = cardButton(card, layout, failed, opening);
+        if (position < numbered.length) hint(String(position + 1), control);
+        slot.append(control);
         area.append(slot);
     }
     more.hidden = !overflow.childElementCount;
     if (more.hidden && overflow.matches(":popover-open")) overflow.hidePopover();
     setRoving();
     if (current) focusObject(Number(current.dataset.object));
+}
+
+/**
+ * The Dock card a number under Alt alone asks for, as the Dock shows it: `Alt+1`
+ * is the card on the left. None when it is another key, or another modifier is
+ * down with it, or no card sits at that number: the key is then left as it came.
+ */
+export function dockShortcut(event) {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !/^[1-9]$/.test(event.key)) return null;
+    return numbered[Number(event.key) - 1] ?? null;
 }
 
 export function updateOverflow() {

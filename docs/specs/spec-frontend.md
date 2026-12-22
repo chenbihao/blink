@@ -191,7 +191,7 @@
 
 **分隔符语义**：键与键之间（同组合）用 `+`（`kbd-plus`）；提示之间（不同操作/Chord）用竖线 `│`（`chord-sep`）；`·` 圆点保留给"参数分隔"语义。
 
-**按住修饰键的角标**：根元素上的 `data-alt-down` / `data-ctrl-down` 统一由 `shared/key-hints.js` 的 `markHeldModifiers(target, root, {alt, ctrl, accept})` 按 keydown / keyup 维护，失焦自动清掉，界面隐藏时调用它返回的清理函数；不在各窗口另写按键跟踪。`Alt` 的 keydown 只在 `accept` 通过时才拦截——WebView2 会把单独按下的 `Alt` 交给窗口菜单并吞掉 keyup，但在输入框、IME 组字、对话框或浮层打开时必须原样放行，此时也不做标记。窗口内的 `Alt+数字` 快捷键只在同样的条件下生效。现有用例是截图工具栏与工作台右栏，落地见 [0.31 §3.19 / §5.11](../phases/0.31-content-actions.md)。
+**按住修饰键的角标**：根元素上的 `data-alt-down` / `data-ctrl-down` 统一由 `shared/key-hints.js` 的 `markHeldModifiers(target, root, {alt, ctrl, accept})` 按 keydown / keyup 维护，失焦自动清掉，界面隐藏时调用它返回的清理函数；不在各窗口另写按键跟踪。`Alt` 的 keydown 只在 `accept` 通过时才拦截——WebView2 会把单独按下的 `Alt` 交给窗口菜单并吞掉 keyup，但在输入框、IME 组字、对话框或浮层打开时必须原样放行，此时也不做标记。窗口内的 `Alt+数字` 快捷键只在同样的条件下生效。键是在别的窗口按下的（按住 `Alt+W` 打开工作台）时，页面见不到那次 keydown：由宿主在交接键盘时告知，页面用同一模块的 `reportHeldModifiers(root, {alt, ctrl})` 标记；此后 keyup 照常清除，任何不带该修饰键的按键事件也清除标记，免得键恰好在宿主读取与页面收到之间松开时留下假标记。现有用例是截图工具栏与工作台 Dock，落地见 [0.31 §3.19 / §5.25](../phases/0.31-content-actions.md)。
 
 ### 4.2 图标用包禁 emoji（强制）
 
@@ -306,7 +306,7 @@
 
 **视图上下文上报**：前端只上报离散视图状态（`ready/query_empty/ai_mode`），不逐字符同步 query 文本给后端输入状态机；字段未变化不发送。
 
-**适用范围**：这套真源管的是注册为输入视图的窗口，服务主窗的 Chord 独占判定。工作台不注册输入视图——它在前台时，右栏的 `Alt+1` / `Alt+2` 与按住 `Alt` 的角标只读自己页面的键盘事件，失焦即作废（§4.1，[0.31 §3.19](../phases/0.31-content-actions.md)）。
+**适用范围**：这套真源管的是注册为输入视图的窗口，服务主窗的 Chord 独占判定。工作台不注册输入视图，也不订阅状态事件——宿主只在它显示、交接键盘的那一刻告知 `Alt` 是否仍按着（`showQuickPanel` 的第三个参数 `held`），此后 Dock 的 `Alt+1` ~ `Alt+9` 与按住 `Alt` 的角标只读自己页面的键盘事件，失焦即作废（§4.1，[0.31 §3.19](../phases/0.31-content-actions.md)）。
 
 > 落地（InputUiState 协议、view epoch、register_main_input_view）见 [phases/0.18 §3.7 四类独立 ID / 配置快照 / 首次状态同步](../phases/0.18-enhancement-chord.md)。
 

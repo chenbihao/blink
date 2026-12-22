@@ -5,7 +5,6 @@ import {
 import {commandErrorText, listen, normalizeError} from "../shared/tauri.js";
 import {EVENTS} from "../shared/event-names.js";
 import {getLang, t} from "../i18n/index.js";
-import {renderKey} from "../shared/kbd.js";
 import {STICKY_COLORS} from "../sticky/palette.js";
 import {
     CONTENT_ACTION, contentFailedLabel, contentLoadingLabel, contentMenuRows, oneLine, panelImageContent, recognizedNotice,
@@ -21,17 +20,6 @@ import {tr} from "./strings.js";
 /** Recognized text shown in the one-line summary; the rest is on the clipboard and in the editor. */
 const RECOGNIZED_PREVIEW = 40;
 const imageKey = ({id, version}) => `${id}:${version}`;
-/** The number that chooses a column while `Alt` is held, as a tool's does on the screenshot toolbar. */
-const SHORTCUT = {images: "1", notes: "2"};
-const COLUMN = Object.fromEntries(Object.entries(SHORTCUT).map(([key, number]) => [number, key]));
-
-/** The number in the corner of a tab, for whoever holds `Alt`. It is decoration: the tab itself says the shortcut. */
-function hint(number, control) {
-    const badge = renderKey(number);
-    badge.classList.add("kbd-hint");
-    badge.setAttribute("aria-hidden", "true");
-    control.append(badge);
-}
 
 /** What a failure from the host is called in the panel, by the code it answers with. */
 const SAID = {
@@ -145,15 +133,10 @@ export function createSidebar({epoch}) {
         if (!force && signature === displayed?.signature) return;
         if (force) {
             button(tr("sidebar"), "pin", false, toggle);
-            // Too narrow for the column, its tabs are out of sight in the drawer: both
-            // numbers sit under the button that opens it until the drawer is on show.
-            for (const number of Object.values(SHORTCUT)) hint(number, toggle);
             aside.setAttribute("aria-label", tr("sidebar"));
             byId("sidebar-tabs").setAttribute("aria-label", tr("sidebar"));
             for (const [key, control] of Object.entries(tabs)) {
                 button(tr(key), key === "images" ? "image" : "sticky-note", true, control);
-                control.setAttribute("aria-keyshortcuts", `Alt+${SHORTCUT[key]}`);
-                hint(SHORTCUT[key], control);
             }
             preview.label();
             notePreview.label();
@@ -602,23 +585,6 @@ export function createSidebar({epoch}) {
         ];
     }
 
-    /**
-     * `Alt+1` and `Alt+2` choose a column, as clicking its tab does: the same switch,
-     * kept as the one to open on, the preview on show let go, and the tab taking the
-     * keyboard. Too narrow for the column beside the grid, the column opens in its
-     * drawer. A field the user is typing in keeps the key.
-     */
-    function shortcut(event) {
-        if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
-        const next = COLUMN[event.key];
-        if (!next || event.target.closest?.("input, textarea, select, [contenteditable]")) return false;
-        event.preventDefault();
-        if (narrow && !drawer) setDrawer(true);
-        switchTab(next);
-        tabs[next].focus({preventScroll: true});
-        return true;
-    }
-
     for (const [key, control] of Object.entries(tabs)) {
         control.addEventListener("click", () => switchTab(key));
     }
@@ -643,7 +609,6 @@ export function createSidebar({epoch}) {
     return {
         render,
         menuItems,
-        shortcut,
         stepTab,
         unlockPreview: () => {
             preview.unlock();
