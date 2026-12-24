@@ -491,13 +491,7 @@ pub async fn get_config(pool: &SqlitePool) -> AppConfig {
     };
 
     AppConfig {
-        hotkey: HotkeyConfig {
-            modifiers: hotkey.modifiers.clone(),
-            key: hotkey.key.clone(),
-            display: hotkey.display.clone(),
-            tap_threshold: hotkey.tap_threshold,
-            grace_period: hotkey.grace_period,
-        },
+        hotkey: hotkey.clone(),
         tap_threshold: hotkey.tap_threshold,
         grace_period: hotkey.grace_period,
         theme: appearance.theme,
@@ -539,11 +533,9 @@ pub async fn get_config(pool: &SqlitePool) -> AppConfig {
 pub async fn save_config(pool: &SqlitePool, config: &AppConfig) -> Result<(), String> {
     let mut shards = Vec::new();
     let hotkey_shard = HotkeyConfig {
-        modifiers: config.hotkey.modifiers.clone(),
-        key: config.hotkey.key.clone(),
-        display: config.hotkey.display.clone(),
         tap_threshold: config.tap_threshold,
         grace_period: config.grace_period,
+        ..config.hotkey.clone()
     };
     shards.push(encoded(&hotkey_shard)?);
 
@@ -619,6 +611,15 @@ pub async fn update_hotkey(pool: &SqlitePool, hotkey: HotkeyConfig) -> Result<()
         config.modifiers = hotkey.modifiers.clone();
         config.key = hotkey.key.clone();
         config.display = hotkey.display.clone();
+        Ok(())
+    })
+    .await
+    .map(|_| ())
+}
+
+pub async fn update_pause_in_fullscreen(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
+    ConfigStore::update(pool, |config: &mut HotkeyConfig| {
+        config.pause_in_fullscreen = enabled;
         Ok(())
     })
     .await
@@ -1270,6 +1271,7 @@ mod tests {
             ..Default::default()
         };
         cfg.hotkey.key = "F1".to_string();
+        cfg.hotkey.pause_in_fullscreen = false;
         save_config(&pool, &cfg).await.unwrap();
 
         let loaded = get_config(&pool).await;
@@ -1282,7 +1284,26 @@ mod tests {
         assert_eq!(loaded.disabled_builtin_actions, vec!["shutdown"]);
         assert_eq!(loaded.tap_threshold, 250);
         assert_eq!(loaded.hotkey.key, "F1");
+        assert!(!loaded.hotkey.pause_in_fullscreen);
         assert_eq!(loaded.hotkey.tap_threshold, 250);
+    }
+
+    #[tokio::test]
+    async fn fullscreen_defaults_on_and_explicit_opt_out_survives_rebinding() {
+        let pool = in_memory_pool().await;
+        assert!(get_config(&pool).await.hotkey.pause_in_fullscreen);
+        let legacy: HotkeyConfig = serde_json::from_value(serde_json::json!({
+            "modifiers": [], "key": "F2", "display": "F2"
+        }))
+        .unwrap();
+        assert!(legacy.pause_in_fullscreen);
+        update_pause_in_fullscreen(&pool, false).await.unwrap();
+        update_hotkey(&pool, legacy).await.unwrap();
+        let cfg = get_config(&pool).await;
+        assert!(!cfg.hotkey.pause_in_fullscreen);
+        assert_eq!(cfg.hotkey.key, "F2");
+        update_pause_in_fullscreen(&pool, true).await.unwrap();
+        assert!(get_config(&pool).await.hotkey.pause_in_fullscreen);
     }
 
     #[tokio::test]

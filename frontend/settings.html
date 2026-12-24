@@ -2633,7 +2633,7 @@
         <!-- 快捷键（0.11.8：挪到"基础设施"组，与网络/存储邻近，与常用交互 tab 拉开距离） -->
         <div class="panel" id="hotkey">
             <h2 data-i18n="panel.hotkey">快捷键</h2>
-            <p class="panel-lede" data-i18n="hotkey.lede">唤起 Blink 的键，以及看门狗判定的时间阈值。</p>
+            <p class="panel-lede" data-i18n="hotkey.lede">设置唤起 Blink 的快捷键和全屏时的响应方式。</p>
             <div class="setting-row">
                 <label class="setting-label" data-i18n="hotkey.label">唤起快捷键</label>
                 <div class="hotkey-input-wrapper">
@@ -2647,6 +2647,14 @@
             </div>
             <!-- 0.26.18：主热键录制/保存失败常驻提示（此前仅 console.error） -->
             <div class="setting-hint" id="hotkey-status" role="alert" hidden></div>
+            <div class="setting-row">
+                <label class="setting-label" for="pause-in-fullscreen" data-i18n="hotkey.fullscreen.label">全屏时暂停快捷键</label>
+                <label class="checkbox">
+                    <input id="pause-in-fullscreen" type="checkbox" aria-describedby="fullscreen-hint" checked/>
+                    <span class="checkmark"></span>
+                </label>
+            </div>
+            <p class="panel-hint" id="fullscreen-hint" data-i18n="hotkey.fullscreen.hint">其他应用在前台全屏时，暂停唤起 Blink、长按语音和 Chord 全局快捷键。退出全屏或切到普通窗口后自动恢复。</p>
             <!-- tap 阈值 / 看门狗 grace period：已调优，用户无需调整，注释隐藏（保留默认值）
             <div class="setting-row">
                 <label class="setting-label" data-i18n="hotkey.tap.label">tap 阈值<span class="field-hint-icon"

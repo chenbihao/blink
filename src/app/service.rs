@@ -173,6 +173,17 @@ impl Service for HotkeyService {
         tauri::async_runtime::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 match ev {
+                    crate::infra::platform::hotkey::InputEffect::FullscreenHotkeySkipped {
+                        action_id,
+                        combo,
+                    } => {
+                        tracing::trace!(
+                            event = "fullscreen_hotkey_skipped",
+                            %action_id,
+                            %combo,
+                            "前台应用全屏，跳过快捷键"
+                        );
+                    }
                     crate::infra::platform::hotkey::InputEffect::Tap { .. } => {
                         let panel_active = crate::app::quick_panel::cancel_for_main(&app);
                         // toggle:已可见则隐藏(仅快捷键;单实例重复运行仍走 invoke 总是显示)

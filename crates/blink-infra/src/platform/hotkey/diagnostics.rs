@@ -454,7 +454,7 @@ pub fn extract_event_meta(
             DiagnosticTransition::WindowChanged,
             None,
         ),
-        E::WindowFocusObserved(_) => (
+        E::WindowFocusObserved(_) | E::FullscreenChanged(_) => (
             DiagnosticSource::Control,
             DiagnosticKeyClass::None,
             DiagnosticTransition::WindowChanged,

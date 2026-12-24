@@ -81,6 +81,9 @@ describe("注册状态与欢迎页键位", () => {
         for (const reason of ["occupied", "error"]) assert.equal(canRetryGlobalHotkey({registered: false, reason}), true);
         for (const status of [null, {registered: false, reason: "invalid"}, {registered: true, reason: "occupied"}]) assert.equal(canRetryGlobalHotkey(status), false);
         assert.equal(globalHotkeyStatusTextKey({registered: true}), "chord.global.status.active");
+        const paused = {registered: false, reason: "fullscreen"};
+        assert.equal(globalHotkeyStatusTextKey(paused), "chord.global.status.fullscreen");
+        assert.equal(canRetryGlobalHotkey(paused), false);
         assert.equal(globalHotkeyStatusTextKey(null), "chord.global.status.pending");
         assert.equal(globalHotkeyStatusTextKey({registered: false, reason: "occupied"}), "chord.global.status.occupied");
     });

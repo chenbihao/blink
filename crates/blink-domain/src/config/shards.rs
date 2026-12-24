@@ -22,6 +22,9 @@ pub struct HotkeyConfig {
     pub tap_threshold: u64,
     #[serde(default = "default_grace_period")]
     pub grace_period: u64,
+    /// 仅当前台为其他应用的全屏窗口时让出快捷键。
+    #[serde(default = "default_true")]
+    pub pause_in_fullscreen: bool,
 }
 
 impl Default for HotkeyConfig {
@@ -32,6 +35,7 @@ impl Default for HotkeyConfig {
             display: "Alt+Space".to_string(),
             tap_threshold: default_tap_threshold(),
             grace_period: default_grace_period(),
+            pause_in_fullscreen: default_true(),
         }
     }
 }

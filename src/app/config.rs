@@ -75,6 +75,7 @@ pub async fn refresh_input_config_with_registry(
             key: normalize_legacy_hotkey_key(&config.hotkey.key),
         },
         tap_threshold: Duration::from_millis(config.tap_threshold),
+        pause_in_fullscreen: config.hotkey.pause_in_fullscreen,
         chord_enabled: chord_cfg.chord_enabled,
         exclusive_tap_keys,
         voice_hold_enabled: true,

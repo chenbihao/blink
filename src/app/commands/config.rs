@@ -105,7 +105,10 @@ async fn set_config_value(
     expected: Option<serde_json::Value>,
 ) -> Result<(), String> {
     // 跨分片冲突检查与写入同序，避免主热键和 Chord 并发检查通过后撞键。
-    let _bindings_guard = if matches!(key.as_str(), "hotkey" | "chord_bindings") {
+    let _bindings_guard = if matches!(
+        key.as_str(),
+        "hotkey" | "chord_bindings" | "pause_in_fullscreen"
+    ) {
         Some(INPUT_BINDING_UPDATE_LOCK.lock().await)
     } else {
         None
@@ -167,6 +170,12 @@ async fn set_config_value(
         "auto_check_update" => {
             let enabled: bool = serde_json::from_value(value).map_err(|e| e.to_string())?;
             crate::app::update_reminder::set_auto_check_enabled(&app, enabled).await;
+        }
+        "pause_in_fullscreen" => {
+            let enabled: bool = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            crate::app::config::update_pause_in_fullscreen(pool, enabled).await?;
+            crate::app::config::refresh_input_config(&app).await;
+            tracing::info!(enabled, "全屏时暂停快捷键设置已更新");
         }
         "tap_threshold" => {
             let threshold: u64 = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -863,7 +872,7 @@ async fn set_config_value(
         "start_menu_config" => Some("engine:start_menu"),
         "weblinks" => Some("app.weblinks"),
         "bookmarks" => Some("app.bookmarks"),
-        "hotkey" | "tap_threshold" | "grace_period" => Some("app.hotkey"),
+        "hotkey" | "tap_threshold" | "grace_period" | "pause_in_fullscreen" => Some("app.hotkey"),
         "chord_toggles" | "chord_bindings" => Some("app.chord"),
         "disabled_builtin_actions" | "disabled_context_bindings" | "disabled_chord_actions" => {
             Some("app.disable")

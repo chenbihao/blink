@@ -496,7 +496,27 @@ pub fn build_apply_ops(
                 build_general_ops(merged, raw, &items, &mut ops)
             }
             "app.suggestion" => build_suggestion_op(merged, raw, items, &mut ops),
-            "app.hotkey" => build_whole_op("hotkey", "app.hotkey", merged, raw, items, &mut ops),
+            "app.hotkey" => {
+                // 改绑只写键位，独立开关必须走自己的热更新入口。
+                let mut bindings = Vec::new();
+                for item in items {
+                    if item == "app.hotkey#pause_in_fullscreen" {
+                        ops.push(ApplyOp::SetConfig {
+                            shard: shard.clone(),
+                            key: "pause_in_fullscreen".into(),
+                            value: merged.get(item).cloned().unwrap_or_else(|| {
+                                Value::Bool(crate::config::HotkeyConfig::default().pause_in_fullscreen)
+                            }),
+                            items: vec![item.clone()],
+                        });
+                    } else {
+                        bindings.push(item.clone());
+                    }
+                }
+                if !bindings.is_empty() {
+                    build_whole_op("hotkey", "app.hotkey", merged, raw, &bindings, &mut ops);
+                }
+            }
             "app.chord" => build_chord_ops(merged, raw, items, &mut ops),
             "app.disable" => build_disable_ops(merged, raw, items, &mut ops),
             "app.weblinks" => build_weblinks_op(merged, raw, items, &mut ops),
@@ -1171,6 +1191,7 @@ mod tests {
         let mut merged = items_from_raw(&raw).unwrap();
         merged.insert("app.appearance#theme".into(), json!("dark"));
         merged.insert("app.hotkey#key".into(), json!("k"));
+        merged.insert("app.hotkey#pause_in_fullscreen".into(), json!(true));
         merged.remove("app.weblinks#entries/gh");
         merged.insert("app.weblinks#entries$order".into(), json!([]));
         merged.insert("plugin:builtin.translate#enabled".into(), json!(false));
@@ -1187,6 +1208,9 @@ mod tests {
             .collect();
         assert!(keys.contains(&("set", "general_config".to_string())));
         assert!(keys.contains(&("set", "hotkey".to_string())));
+        assert!(ops.iter().any(|op| matches!(op,
+            ApplyOp::SetConfig { key, value, .. } if key == "pause_in_fullscreen" && value == &json!(true)
+        )));
         assert!(keys.contains(&("set", "weblinks".to_string())));
         assert!(keys.contains(&("plugin", "builtin.translate".to_string())));
         // hotkey 载荷 = 本机对象 + 合并覆盖。

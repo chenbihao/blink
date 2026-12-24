@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::send_effect;
-use super::state::{GlobalHotkeyStatus, ResolvedGlobalHotkey};
+use super::state::{GlobalHotkeyStatus, ResolvedGlobalHotkey, display_combo};
 // BlinkInputWindow 句柄（windows.rs 同级共享）
 use super::windows::WND_HWND;
 
@@ -68,6 +68,23 @@ pub fn lookup_hotkey_target(hotkey_id: usize) -> Option<(String, bool, String)> 
             .find(|e| e.hotkey_id as usize == hotkey_id)
             .map(|e| (e.action_id.clone(), e.follow_chord, e.key.clone()))
     })
+}
+
+/// 全屏期间保留用户配置与状态投影，实际让出全部系统注册。
+pub fn pause_global_hotkeys(desired: &[ResolvedGlobalHotkey]) {
+    unregister_all();
+    let statuses = desired
+        .iter()
+        .map(|entry| GlobalHotkeyStatus {
+            action_id: entry.action_id.clone(),
+            follow_chord: entry.follow_chord,
+            modifiers: entry.modifiers.clone(),
+            key: entry.key.clone(),
+            registered: false,
+            reason: Some("fullscreen".into()),
+        })
+        .collect();
+    publish_status(statuses);
 }
 
 /// 按快照全量重注册全局快捷键（先注销旧集合，再逐个注册）。
@@ -304,17 +321,6 @@ fn named_vk_for_key(key: &str) -> Option<u32> {
         "home" => 0x24,    // VK_HOME
         _ => return None,
     })
-}
-
-/// 组合键显示名（日志用）。
-fn display_combo(modifiers: &[String], key: &str) -> String {
-    let mut parts: Vec<String> = modifiers.to_vec();
-    parts.push(if key == " " {
-        "space".to_string()
-    } else {
-        key.to_string()
-    });
-    parts.join("+")
 }
 
 /// 状态入库 + 变化时广播（去重，避免每次配置刷新都推事件）。

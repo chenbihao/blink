@@ -498,6 +498,11 @@ pub struct NormalizedHotkey {
 }
 
 impl NormalizedHotkey {
+    fn matches(&self, key: &str, mask: u16) -> bool {
+        key == self.key
+            && (self.is_standalone() || modifiers_mask_satisfies_config(&self.modifiers, mask))
+    }
+
     /// 只接管主热键的 Alt+Space，不扩大到 Ctrl+Alt+Space 或其他配置。
     pub(super) fn is_alt_space(&self) -> bool {
         self.key == " "
@@ -509,6 +514,13 @@ impl NormalizedHotkey {
     pub fn is_standalone(&self) -> bool {
         self.modifiers.is_empty() && is_standalone_modifier_key(&self.key)
     }
+}
+
+/// 只格式化配置中的组合键，不记录原始输入。
+pub(super) fn display_combo(modifiers: &[String], key: &str) -> String {
+    let mut parts = modifiers.to_vec();
+    parts.push(if key == " " { "space" } else { key }.to_string());
+    parts.join("+")
 }
 
 /// 功能项全局键白名单（0.26.18 扩展）：单独 F1–F11，或 Ctrl/Alt/Win（可选
@@ -582,6 +594,7 @@ pub struct InputConfigSnapshot {
     pub revision: u64,
     pub hotkey: NormalizedHotkey,
     pub tap_threshold: Duration,
+    pub pause_in_fullscreen: bool,
     pub chord_enabled: bool,
     /// 当前 enabled、tap semantic、空 query 可 native 触发的键集合。
     pub exclusive_tap_keys: HashSet<String>,
@@ -599,6 +612,7 @@ impl Default for InputConfigSnapshot {
                 key: " ".to_string(),
             },
             tap_threshold: Duration::from_millis(300),
+            pause_in_fullscreen: true,
             chord_enabled: false,
             exclusive_tap_keys: HashSet::new(),
             voice_hold_enabled: true,
@@ -769,6 +783,10 @@ pub struct InputState {
     pub next_chord_session_id: u64,
     pub next_ui_revision: u64,
     pub config_revision: u64,
+    /// 仅由 Windows 消息循环刷新。Hook 和 Raw Input 共享此缓存。
+    pub fullscreen_paused: bool,
+    /// 消息循环在全屏且开启 trace 时启用。只保留已命中的快捷键，直至抬起。
+    pub(super) fullscreen_trace_keys: Option<HashSet<String>>,
     /// 当前配置快照（Armed 期间 gesture 冻结自己的副本）。
     pub config: InputConfigSnapshot,
     /// 上次发布的 UI 状态（用于检测变化、避免重复 emit）。
@@ -789,6 +807,8 @@ impl Default for InputState {
             next_chord_session_id: 1,
             next_ui_revision: 0,
             config_revision: 0,
+            fullscreen_paused: false,
+            fullscreen_trace_keys: None,
             config: InputConfigSnapshot::default(),
             last_ui_state: InputUiState::default(),
         }
@@ -856,6 +876,7 @@ impl InputState {
     /// （与 ai_mode 对称）。
     fn chord_exclusive_eligible(&self) -> bool {
         self.window.visible
+            && !self.fullscreen_paused
             && self.modifiers.alt_down()
             && self.view.ready
             && self.view.query_empty
@@ -1085,6 +1106,7 @@ pub enum InputEvent {
     },
     RecorderModeChanged(RecorderMode),
     ConfigChanged(InputConfigSnapshot),
+    FullscreenChanged(bool),
     SessionReset {
         reason: SessionResetReason,
     },
@@ -1128,6 +1150,11 @@ pub struct GlobalHotkeyStatus {
 /// 输入 effect（reducer 的输出，由 HotkeyService 消费执行业务副作用）。
 #[derive(Clone, Debug)]
 pub enum InputEffect {
+    /// 仅用于诊断，由服务层写 trace，不分派业务动作。
+    FullscreenHotkeySkipped {
+        action_id: String,
+        combo: String,
+    },
     Tap {
         #[allow(dead_code)]
         gesture_id: u64,
@@ -1216,6 +1243,30 @@ pub fn reduce(state: &mut InputState, event: InputEvent, now: Instant) -> Reduce
         }
         InputEvent::RecorderModeChanged(mode) => reduce_recorder_mode(state, mode),
         InputEvent::ConfigChanged(snapshot) => reduce_config_changed(state, snapshot),
+        InputEvent::FullscreenChanged(fullscreen) => {
+            state.fullscreen_paused = state.config.pause_in_fullscreen && fullscreen;
+            let mut result = ReduceResult::pass();
+            // 取消尚未触发的 tap/hold。已开始的录音仍须接收配对的 keyup。
+            if state.fullscreen_paused && !state.gesture.is_hold_fired() {
+                if let Some(held) = &mut state.fullscreen_trace_keys
+                    && let GestureState::Armed {
+                        frozen_hotkey,
+                        aborted: false,
+                        source: InputSource::Local,
+                        ..
+                    } = &state.gesture
+                {
+                    held.insert(frozen_hotkey.key.clone());
+                    result.effects.push(InputEffect::FullscreenHotkeySkipped {
+                        action_id: "main".into(),
+                        combo: display_combo(&frozen_hotkey.modifiers, &frozen_hotkey.key),
+                    });
+                }
+                state.gesture = GestureState::Idle;
+            }
+            result.effects.extend(finalize(state));
+            result
+        }
         InputEvent::SessionReset { reason } => reduce_session_reset(state, reason),
         InputEvent::ManualRecovery => reduce_manual_recovery(state),
         InputEvent::PhysicalModifiersObserved {
@@ -1228,6 +1279,7 @@ pub fn reduce(state: &mut InputState, event: InputEvent, now: Instant) -> Reduce
 
 /// 手动恢复只清理可能卡住的易失输入状态，不伪造 voice/recorder 业务态。
 fn reduce_manual_recovery(state: &mut InputState) -> ReduceResult {
+    state.fullscreen_trace_keys = None;
     state.modifiers.reset_all();
     state.gesture = GestureState::Idle;
     state.chord = ChordSession::Inactive;
@@ -1252,6 +1304,41 @@ fn finalize(state: &mut InputState) -> Vec<InputEffect> {
 
 // ── HookKey 处理 ────────────────────────────────────────────────────────────
 
+/// 全屏时系统注册已释放，无法靠 WM_HOTKEY 观察 Chord。按快照精确匹配，
+/// Hook 与 Raw 兜底共用去重，既不改变按键传播也不在 Hook 中访问日志订阅器。
+fn observe_paused_hotkey(state: &mut InputState, e: &HookKeyEvent) -> Option<InputEffect> {
+    let held = state.fullscreen_trace_keys.as_mut()?;
+    if e.injected {
+        return None;
+    }
+    if !e.is_down {
+        held.remove(&e.key);
+        return None;
+    }
+    if held.contains(&e.key) || state.gesture.armed_key() == Some(e.key.as_str()) {
+        return None;
+    }
+    let mask = apply_altgr_correction(state.modifiers.pressed_mask());
+    let main = &state.config.hotkey;
+    let (action_id, combo) = if main.matches(&e.key, mask) {
+        (
+            "main".to_string(),
+            display_combo(&main.modifiers, &main.key),
+        )
+    } else {
+        let binding = state.config.global_hotkeys.iter().find(|binding| {
+            binding.key.eq_ignore_ascii_case(&e.key)
+                && modifiers_mask_satisfies_config(&binding.modifiers, mask)
+        })?;
+        (
+            binding.action_id.clone(),
+            display_combo(&binding.modifiers, &binding.key),
+        )
+    };
+    held.insert(e.key.clone());
+    Some(InputEffect::FullscreenHotkeySkipped { action_id, combo })
+}
+
 fn reduce_hook_key(state: &mut InputState, e: HookKeyEvent, now: Instant) -> ReduceResult {
     let mut result = ReduceResult::pass();
 
@@ -1274,6 +1361,12 @@ fn reduce_hook_key(state: &mut InputState, e: HookKeyEvent, now: Instant) -> Red
             .set_level_hook(ModifierKey::LAlt, ModifierLevel::InferredDown, e.time_ms);
     }
 
+    if state.fullscreen_paused
+        && let Some(effect) = observe_paused_hotkey(state, &e)
+    {
+        result.effects.push(effect);
+    }
+
     // hold/voice 期间吞主键 + Alt 的 keydown（防系统菜单"噔噔噔"声）。
     //
     // 旧代码（0.18.6 windows.rs ll_proc）有一个独立于状态机的吞键守卫，
@@ -1288,7 +1381,10 @@ fn reduce_hook_key(state: &mut InputState, e: HookKeyEvent, now: Instant) -> Red
     //
     // 标 propagation 后不 return：modifier level 维护、autorepeat 忽略、ESC 取消
     // 等逻辑正常执行，各分支 return result 时自然带着 Swallow。
-    if e.is_down && (state.gesture.is_hold_fired() || !matches!(state.voice, VoicePhase::Idle)) {
+    if !state.fullscreen_paused
+        && e.is_down
+        && (state.gesture.is_hold_fired() || !matches!(state.voice, VoicePhase::Idle))
+    {
         let is_armed_main_key = state
             .gesture
             .armed_key()
@@ -1352,6 +1448,12 @@ fn reduce_hook_key(state: &mut InputState, e: HookKeyEvent, now: Instant) -> Red
             result
                 .effects
                 .push(InputEffect::VoiceCancel { gesture_id: gid });
+            result.effects.extend(finalize(state));
+            return result;
+        }
+
+        // 全屏期间放行，包括按键重复。异键不能中断正在等待释放的语音手势。
+        if state.fullscreen_paused {
             result.effects.extend(finalize(state));
             return result;
         }
@@ -1481,19 +1583,12 @@ fn try_arm(
     result: &mut ReduceResult,
 ) {
     let config = &state.config;
-    if key != config.hotkey.key {
+    if state.fullscreen_paused || key != config.hotkey.key {
         return;
     }
 
-    // 修饰键匹配
-    let satisfied = if config.hotkey.is_standalone() {
-        true
-    } else {
-        let mask = apply_altgr_correction(state.modifiers.pressed_mask());
-        modifiers_mask_satisfies_config(&config.hotkey.modifiers, mask)
-    };
-
-    if !satisfied {
+    let mask = apply_altgr_correction(state.modifiers.pressed_mask());
+    if !config.hotkey.matches(key, mask) {
         return;
     }
 
@@ -1821,6 +1916,9 @@ fn reduce_config_changed(state: &mut InputState, snapshot: InputConfigSnapshot) 
     // 新配置从下一次 gesture 生效
     state.config_revision = snapshot.revision;
     state.config = snapshot;
+    if !state.config.pause_in_fullscreen {
+        state.fullscreen_paused = false;
+    }
 
     // Chord 禁用 → 立即退出 exclusive session
     if !state.config.chord_enabled {
@@ -1842,6 +1940,7 @@ fn reduce_config_changed(state: &mut InputState, snapshot: InputConfigSnapshot) 
 /// 不直接伪造 voice/recorder Idle——产生 cancel effect 交由应用层处理。
 /// 在真实回写 Idle 前，Hook 重装请求保持 pending（`can_reinstall` 门禁拦截）。
 fn reduce_session_reset(state: &mut InputState, _reason: SessionResetReason) -> ReduceResult {
+    state.fullscreen_trace_keys = None;
     let mut effects = Vec::new();
 
     // modifier 全部置为 Unknown + 清空 Raw Input per-device pressed set
@@ -2147,6 +2246,7 @@ mod tests {
                 key: " ".to_string(),
             },
             tap_threshold: Duration::from_millis(300),
+            pause_in_fullscreen: false,
             chord_enabled: true,
             exclusive_tap_keys: ["a", "c", "q"].iter().map(|s| s.to_string()).collect(),
             voice_hold_enabled: true,
@@ -2196,6 +2296,168 @@ mod tests {
             Instant::now(),
         );
         s
+    }
+
+    #[test]
+    fn fullscreen_pauses_hook_raw_and_chord_then_restores_without_stale_alt() {
+        let mut s = armed_state();
+        let now = Instant::now();
+        reduce(&mut s, InputEvent::FullscreenChanged(true), now);
+        assert!(!s.fullscreen_paused && s.chord.is_active());
+        s.config.pause_in_fullscreen = true;
+        reduce(&mut s, InputEvent::FullscreenChanged(true), now);
+        assert!(s.fullscreen_paused && !s.chord.is_active());
+        for event in [
+            InputEvent::HookKey(hook_key_down("a", 110)),
+            InputEvent::HookKey(hook_key_down(" ", 120)),
+            InputEvent::RawMainKey(hook_key_down(" ", 125)),
+            InputEvent::HookKey(hook_key_up(" ", 130)),
+            InputEvent::RawMainKey(hook_key_up(" ", 135)),
+            InputEvent::HookKey(hook_modifier_up("lalt", 140)),
+        ] {
+            let r = reduce(&mut s, event, now);
+            assert_eq!(r.propagation, Propagation::Pass);
+            assert!(r.alt_menu_mask.is_none());
+            assert!(!has_chord_triggered(&r.effects) && !has_tap(&r.effects));
+            assert_eq!(s.gesture, GestureState::Idle);
+        }
+        reduce(&mut s, InputEvent::FullscreenChanged(false), now);
+        assert!(!s.modifiers.alt_down());
+        reduce(
+            &mut s,
+            InputEvent::HookKey(hook_modifier_down("lalt", 150)),
+            now,
+        );
+        let down = reduce(&mut s, InputEvent::HookKey(hook_key_down(" ", 155)), now);
+        assert_eq!(down.propagation, Propagation::Swallow);
+        let up = reduce(&mut s, InputEvent::HookKey(hook_key_up(" ", 160)), now);
+        assert!(has_tap(&up.effects));
+    }
+
+    #[test]
+    fn fullscreen_trace_matches_configured_keys_once_per_press_without_swallowing() {
+        let mut s = armed_state();
+        s.config.pause_in_fullscreen = true;
+        s.config.global_hotkeys.push(ResolvedGlobalHotkey {
+            action_id: "screenshot".into(),
+            key: "a".into(),
+            modifiers: vec!["alt".into()],
+            ..Default::default()
+        });
+        let now = Instant::now();
+        reduce(&mut s, InputEvent::FullscreenChanged(true), now);
+        let check = |s: &mut InputState, event: InputEvent, expected: Option<(&str, &str)>| {
+            let r = reduce(s, event, now);
+            assert_eq!(r.propagation, Propagation::Pass);
+            assert!(r.alt_menu_mask.is_none());
+            let hits: Vec<_> = r
+                .effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    InputEffect::FullscreenHotkeySkipped { action_id, combo } => {
+                        Some((action_id.as_str(), combo.as_str()))
+                    }
+                    InputEffect::UiStateChanged(_) => None,
+                    _ => panic!("unexpected action: {effect:?}"),
+                })
+                .collect();
+            assert_eq!(hits, expected.as_slice());
+        };
+        check(&mut s, InputEvent::HookKey(hook_key_down("a", 101)), None);
+        check(&mut s, InputEvent::HookKey(hook_key_up("a", 102)), None);
+        s.fullscreen_trace_keys = Some(HashSet::new());
+        check(&mut s, InputEvent::HookKey(hook_key_down("x", 103)), None);
+        check(
+            &mut s,
+            InputEvent::HookKey(injected_key_down("a", 104)),
+            None,
+        );
+        check(
+            &mut s,
+            InputEvent::HookKey(hook_key_down("a", 105)),
+            Some(("screenshot", "alt+a")),
+        );
+        check(&mut s, InputEvent::HookKey(hook_key_down("a", 106)), None);
+        check(&mut s, InputEvent::HookKey(hook_key_up("a", 107)), None);
+        check(
+            &mut s,
+            InputEvent::HookKey(hook_key_down(" ", 110)),
+            Some(("main", "alt+space")),
+        );
+        check(
+            &mut s,
+            InputEvent::RawMainKey(hook_key_down(" ", 111)),
+            None,
+        );
+        check(&mut s, InputEvent::HookKey(hook_key_up(" ", 112)), None);
+        check(
+            &mut s,
+            InputEvent::RawMainKey(hook_key_down(" ", 113)),
+            Some(("main", "alt+space")),
+        );
+        check(&mut s, InputEvent::RawMainKey(hook_key_up(" ", 114)), None);
+        check(
+            &mut s,
+            InputEvent::HookKey(hook_modifier_up("lalt", 115)),
+            None,
+        );
+        check(&mut s, InputEvent::HookKey(hook_key_down(" ", 116)), None);
+        check(&mut s, InputEvent::HookKey(hook_key_down("a", 117)), None);
+    }
+
+    #[test]
+    fn fullscreen_cancels_pending_gesture_but_finishes_started_hold() {
+        for started in [false, true] {
+            let mut s = armed_state();
+            s.config.pause_in_fullscreen = true;
+            let now = Instant::now();
+            reduce(&mut s, InputEvent::HookKey(hook_key_down(" ", 110)), now);
+            let gesture_id = s.gesture.gesture_id().unwrap();
+            if started {
+                let r = reduce(&mut s, InputEvent::HoldDeadline { gesture_id }, now);
+                assert!(has_hold_started(&r.effects));
+            }
+            s.fullscreen_trace_keys = Some(HashSet::new());
+            let paused = reduce(&mut s, InputEvent::FullscreenChanged(true), now);
+            assert_eq!(
+                paused.effects.iter().any(|effect| matches!(
+                    effect, InputEffect::FullscreenHotkeySkipped { action_id, combo }
+                    if action_id == "main" && combo == "alt+space"
+                )),
+                !started
+            );
+            let stale = reduce(&mut s, InputEvent::HoldDeadline { gesture_id }, now);
+            assert!(!has_hold_started(&stale.effects));
+            reduce(&mut s, InputEvent::HookKey(hook_key_down("x", 450)), now);
+            let up = reduce(&mut s, InputEvent::HookKey(hook_key_up(" ", 460)), now);
+            assert_eq!(has_hold_released(&up.effects), started);
+            assert!(!has_tap(&up.effects));
+            assert_eq!(s.gesture, GestureState::Idle);
+        }
+    }
+
+    #[test]
+    fn paused_standalone_modifier_and_config_disable() {
+        let mut s = InputState::default();
+        let now = Instant::now();
+        s.config.pause_in_fullscreen = true;
+        s.config.hotkey.modifiers.clear();
+        s.config.hotkey.key = "ralt".into();
+        reduce(&mut s, InputEvent::FullscreenChanged(true), now);
+        reduce(
+            &mut s,
+            InputEvent::HookKey(hook_modifier_down("ralt", 120)),
+            now,
+        );
+        assert_eq!(s.gesture, GestureState::Idle);
+        reduce(&mut s, InputEvent::ConfigChanged(alt_space_config()), now);
+        assert!(!s.fullscreen_paused);
+        let r = reduce(
+            &mut s,
+            InputEvent::HookKey(hook_modifier_up("ralt", 130)),
+            now,
+        );
+        assert!(!has_tap(&r.effects));
     }
 
     fn has_tap(effects: &[InputEffect]) -> bool {
@@ -3475,6 +3737,7 @@ mod tests {
                 key: "ralt".to_string(),
             },
             tap_threshold: Duration::from_millis(300),
+            pause_in_fullscreen: false,
             chord_enabled: false,
             exclusive_tap_keys: HashSet::new(),
             voice_hold_enabled: true,
@@ -3510,6 +3773,7 @@ mod tests {
                 key: "lalt".to_string(),
             },
             tap_threshold: Duration::from_millis(300),
+            pause_in_fullscreen: false,
             chord_enabled: false,
             exclusive_tap_keys: HashSet::new(),
             voice_hold_enabled: true,
@@ -3571,6 +3835,7 @@ mod tests {
                 key: " ".to_string(),
             },
             tap_threshold: Duration::from_millis(300),
+            pause_in_fullscreen: false,
             chord_enabled: false,
             exclusive_tap_keys: HashSet::new(),
             voice_hold_enabled: true,
@@ -3613,6 +3878,7 @@ mod tests {
                 key: "a".to_string(),
             },
             tap_threshold: Duration::from_millis(300),
+            pause_in_fullscreen: false,
             chord_enabled: false,
             exclusive_tap_keys: HashSet::new(),
             voice_hold_enabled: true,

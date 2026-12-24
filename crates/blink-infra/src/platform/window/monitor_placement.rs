@@ -12,11 +12,12 @@
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowThreadProcessId, WS_CAPTION, WS_MAXIMIZE,
     GetWindowRect, IsIconic, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SM_CMONITORS,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
@@ -359,6 +360,44 @@ fn probe_foreground_window(hwnd: HWND) -> Option<(HWND, ForegroundWindowProbe)> 
     ))
 }
 
+/// 只认前台应用的客户区，避免把带不可见边框的最大化外框当成全屏。
+/// 任务栏自动隐藏时工作区可能等于整屏，再排除保留标题栏的最大化窗口。
+fn fullscreen_client(client: PhysicalRect, monitor: PhysicalRect, style: u32) -> bool {
+    let maximized_frame = WS_MAXIMIZE.0 | WS_CAPTION.0;
+    !monitor.is_empty() && client == monitor && style & maximized_frame != maximized_frame
+}
+
+/// 仅在消息循环中采样。无法确认前台、进程或几何时，保留快捷键。
+pub(crate) fn external_foreground_fullscreen() -> bool {
+    let Some((hwnd, probe)) = probe_foreground_window(unsafe { GetForegroundWindow() }) else {
+        return false;
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() || probe.class_name.is_empty()
+        || !is_usable_foreground_window(&probe)
+    {
+        return false;
+    }
+    let Ok(screen) = monitor_for_hwnd(hwnd) else {
+        return false;
+    };
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err()
+        || !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
+    {
+        return false;
+    }
+    let client = PhysicalRect::new(
+        origin.x,
+        origin.y,
+        origin.x.saturating_add(rect.right),
+        origin.y.saturating_add(rect.bottom),
+    );
+    fullscreen_client(client, screen.monitor, unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32)
+}
+
 /// 按显式策略解析目标显示器实时快照。
 ///
 /// - `cursor_override`：若调用方在热键触发瞬间已采集光标物理坐标，传入以避免异步等待期间光标漂移；
@@ -515,6 +554,17 @@ mod tests {
             virtual_desktop: Some(dual_vd()),
             multi_monitor: true,
         }
+    }
+
+    #[test]
+    fn fullscreen_checks_whole_client_on_its_own_monitor() {
+        let screen = PhysicalRect::new(-1920, -120, 0, 960);
+        assert!(fullscreen_client(screen, screen, 0));
+        assert!(fullscreen_client(screen, screen, WS_MAXIMIZE.0));
+        assert!(!fullscreen_client(screen, screen, WS_MAXIMIZE.0 | WS_CAPTION.0));
+        assert!(!fullscreen_client(PhysicalRect { bottom: 920, ..screen }, screen, 0));
+        assert!(!fullscreen_client(PhysicalRect { top: -88, ..screen }, screen, 0));
+        assert!(!fullscreen_client(PhysicalRect::new(0, 0, 1920, 1080), screen, 0));
     }
 
     #[test]

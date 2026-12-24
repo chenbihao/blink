@@ -19,6 +19,7 @@ export function initHotkeyTab(cfg) {
     // 配置回填（0.9.5 拆分时丢失的 applyConfigToUI 链路，0.9.5.1 补回）
     applyHotkeyConfig(cfg);
     initHotkeyRecording();
+    initFullscreenPreference();
     initSliders();
 
     // 0.17.3：渲染 chord 快捷键速查表
@@ -39,6 +40,25 @@ export function initHotkeyTab(cfg) {
         // 语言切换时刷新速查表标签
         const currentConfig = getCurrentConfig();
         if (currentConfig) renderCheatsheet(currentConfig);
+    });
+}
+
+function initFullscreenPreference() {
+    const toggle = document.getElementById("pause-in-fullscreen");
+    toggle?.addEventListener("change", async () => {
+        const enabled = toggle.checked;
+        toggle.disabled = true;
+        try {
+            await saveConfig("pause_in_fullscreen", enabled);
+            const cfg = getCurrentConfig();
+            if (cfg?.hotkey) cfg.hotkey.pause_in_fullscreen = enabled;
+            showHotkeyStatus("");
+        } catch (err) {
+            toggle.checked = getCurrentConfig()?.hotkey?.pause_in_fullscreen !== false;
+            showHotkeyStatus(normalizeError(err).message);
+        } finally {
+            toggle.disabled = false;
+        }
     });
 }
 
@@ -83,7 +103,10 @@ function initHotkeyRecording() {
             showHotkeyStatus("");
             renderHotkeyInto(hotkeyRecordBtn, defaultHotkey.display);
             const currentConfig = getCurrentConfig();
-            if (currentConfig) currentConfig.hotkey = defaultHotkey;
+            if (currentConfig) {
+                const {modifiers, key, display} = defaultHotkey;
+                currentConfig.hotkey = {...currentConfig.hotkey, modifiers, key, display};
+            }
         });
     }
 }
@@ -133,6 +156,7 @@ async function startRecording() {
         const currentConfig = getCurrentConfig();
         if (currentConfig) {
             currentConfig.hotkey = {
+                ...currentConfig.hotkey,
                 modifiers: result.modifiers,
                 key: result.key,
                 display: result.display,
@@ -319,6 +343,9 @@ function renderCheatsheet(cfg) {
  */
 export function applyHotkeyConfig(cfg) {
     if (!cfg) return;
+
+    const toggle = document.getElementById("pause-in-fullscreen");
+    if (toggle && !toggle.disabled) toggle.checked = cfg.hotkey?.pause_in_fullscreen !== false;
 
     // 快捷键显示
     const hotkeyBtn = document.getElementById("hotkey-record");

@@ -202,7 +202,7 @@ export const en = {
 
     // ── Panel lede (one-line intro under each tab h2) ──
     "general.lede": "Global preferences: theme, language, history, and result limits.",
-    "hotkey.lede": "The key that summons Blink and watchdog timing thresholds.",
+    "hotkey.lede": "Choose how to open Blink and how shortcuts work in full screen.",
     "engines.lede": "Choose search sources for apps, files, bookmarks, calculations, and web shortcuts.",
     "panel.weblinks": "Web Links",
     "weblinks.lede": "Your own quick links and search engines: type a keyword to open, or keyword + space + query to search.",
@@ -488,6 +488,8 @@ export const en = {
 
     // ── Hotkey tab ──
     "hotkey.label": "Summon hotkey",
+    "hotkey.fullscreen.label": "Pause shortcuts in full screen",
+    "hotkey.fullscreen.hint": "When another app is active in full screen, pause the Blink hotkey, hold-to-talk and global Chord shortcuts. They resume when you exit full screen or switch to a regular window.",
     "hotkey.record.title": "Click then press keys",
     "hotkey.reset": "Reset to default",
     "hotkey.reset.title": "Reset to default",
@@ -936,6 +938,7 @@ export const en = {
     "chord.global.invalid.modifier_required": "Missing Ctrl/Alt/Win: standalone keys only allow F1–F11, and Shift-only combos are not allowed",
     "chord.global.clear": "Clear",
     "chord.global.status.active": "Active",
+    "chord.global.status.fullscreen": "Paused in full screen",
     "chord.global.status.occupied": "Inactive: hotkey is taken by another app or the system",
     "chord.global.status.occupied_hint": "Windows does not provide the owning app's name. Release the same shortcut in other apps and retry, or choose a different hotkey.",
     "chord.global.status.invalid": "Inactive: unsupported hotkey; record again (F12 and system keys are reserved)",

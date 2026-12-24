@@ -18,6 +18,7 @@ use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -55,6 +56,7 @@ const WND_CLASS: &str = "BlinkInputWindow";
 const WM_APP_WAKEUP: u32 = 0x8000;
 /// 只排队到 message window；禁止在 LL Hook 回调里直接 SendInput。
 const WM_APP_ALT_MENU_MASK: u32 = 0x8001;
+const WM_APP_FOREGROUND_CHANGED: u32 = 0x8002;
 const ALT_MENU_MASK_TAG: usize = 0x424C4D4B;
 
 /// 会话变化通知消息（WTSRegisterSessionNotification 注册后收到）。
@@ -71,6 +73,9 @@ const HEARTBEAT_INTERVAL_MS: u32 = 60_000;
 const TIMER_ID_REINSTALL: usize = 3;
 /// 卡键巡检定时器 ID（0.23.11：周期对比内部 modifier level 与物理快照）。
 const TIMER_ID_STUCK_PATROL: usize = 4;
+const TIMER_ID_FULLSCREEN: usize = 5;
+// 同一个 HWND 内 F11 / 视频全屏切换不会产生前台切换事件。
+const FULLSCREEN_INTERVAL_MS: u32 = 150;
 /// 卡键巡检间隔（毫秒）。
 const STUCK_PATROL_INTERVAL_MS: u32 = 2_000;
 /// 同一修饰键连续多少次巡检命中「内部 pressed && 物理 Up」才判定卡死。
@@ -1031,6 +1036,115 @@ fn read_keys_down_snapshot() -> Vec<u32> {
     down
 }
 
+thread_local! {
+    static FOREGROUND_HOOK: std::cell::Cell<Option<HWINEVENTHOOK>> = const { std::cell::Cell::new(None) };
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // WinEvent 可能重入。这里只通知窗口，处理时重新读取最新前台。
+    if let Some(&raw) = WND_HWND.get() {
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_APP_FOREGROUND_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+fn stop_fullscreen_watch(hwnd: HWND) {
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_ID_FULLSCREEN) };
+    if let Some(hook) = FOREGROUND_HOOK.take() {
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+}
+
+fn configure_fullscreen_watch(hwnd: HWND, enabled: bool) {
+    if !enabled {
+        stop_fullscreen_watch(hwnd);
+        return;
+    }
+    if unsafe {
+        SetTimer(
+            Some(hwnd),
+            TIMER_ID_FULLSCREEN,
+            FULLSCREEN_INTERVAL_MS,
+            None,
+        )
+    } == 0
+    {
+        tracing::warn!("全屏状态定时器启动失败，使用前台变化与卡键巡检兜底");
+    }
+    if FOREGROUND_HOOK.get().is_none() {
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_invalid() {
+            tracing::warn!("前台窗口监听失败，使用定时检测");
+        } else {
+            FOREGROUND_HOOK.set(Some(hook));
+        }
+    }
+}
+
+/// 仅由消息循环调用，绝不在 LL Hook 中查询窗口或注册快捷键。
+/// 配置刷新（含启动）强制应用最新绑定，其余仅在暂停状态变化时切换。
+fn refresh_fullscreen(hwnd: HWND, config_changed: bool) {
+    let enabled = INPUT_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|s| s.config.pause_in_fullscreen)
+    });
+    if config_changed {
+        configure_fullscreen_watch(hwnd, enabled);
+    } else if !enabled {
+        return;
+    }
+    let paused = enabled && crate::platform::window::external_foreground_fullscreen();
+    // 消息循环采样动态日志级别，避免在 LL Hook 中查询过滤器。
+    let trace = paused && tracing::enabled!(tracing::Level::TRACE);
+    INPUT_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else { return };
+        if trace {
+            state
+                .fullscreen_trace_keys
+                .get_or_insert_with(Default::default);
+        } else {
+            state.fullscreen_trace_keys = None;
+        }
+        if state.fullscreen_paused != paused {
+            reduce_and_apply(state, InputEvent::FullscreenChanged(paused), Instant::now());
+            tracing::debug!(paused, "前台全屏状态变化，更新快捷键");
+        } else if !config_changed {
+            return;
+        }
+        if paused {
+            global::pause_global_hotkeys(&state.config.global_hotkeys);
+        } else {
+            global::apply_global_hotkeys(&state.config.global_hotkeys);
+        }
+    });
+}
+
 /// 前台窗口是否属于 Blink 自身进程。
 fn is_foreground_window_blink() -> bool {
     unsafe {
@@ -1230,21 +1344,36 @@ unsafe extern "system" fn wnd_proc(
             handle_wm_input(lparam);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_APP_FOREGROUND_CHANGED => {
+            refresh_fullscreen(hwnd, false);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             // 0.25.5：录制 F1 等已注册按键时只记录，不执行对应功能。
             if recorder::is_recording() {
                 return LRESULT(0);
             }
-            // 0.22.12：chord 全局快捷键（RegisterHotKey）。
-            // wparam = hotkey id，lparam = (modifiers, vk)（此处不需要）。
-            // 同线程消息循环 → 直接发 effect（无锁 channel send，符合热路径铁则）。
-            if let Some((action_id, follow_chord, key)) = global::lookup_hotkey_target(wparam.0) {
-                send_effect(InputEffect::GlobalHotkeyTriggered {
-                    action_id,
-                    follow_chord,
-                    key,
-                });
+            // 全屏切换时已排队的消息，先保留注销前的目标，避免恢复注册后误派发。
+            let Some((action_id, follow_chord, key)) = global::lookup_hotkey_target(wparam.0)
+            else {
+                return LRESULT(0);
+            };
+            refresh_fullscreen(hwnd, false);
+            if INPUT_STATE.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.fullscreen_paused))
+            {
+                tracing::trace!(
+                    event = "fullscreen_hotkey_skipped",
+                    %action_id,
+                    source = "WM_HOTKEY",
+                    "前台应用全屏，跳过已排队的快捷键"
+                );
+                return LRESULT(0);
             }
+            send_effect(InputEffect::GlobalHotkeyTriggered {
+                action_id,
+                follow_chord,
+                key,
+            });
             LRESULT(0)
         }
         WM_INPUT_DEVICE_CHANGE => {
@@ -1283,12 +1412,16 @@ unsafe extern "system" fn wnd_proc(
                         try_reinstall_if_safe();
                     }
                     other => {
+                        let config_changed = matches!(other, ControlMsg::Config(_));
                         INPUT_STATE.with(|cell| {
                             let mut guard = cell.borrow_mut();
                             if let Some(state) = guard.as_mut() {
                                 process_control_message(state, other);
                             }
                         });
+                        if config_changed {
+                            refresh_fullscreen(hwnd, true);
+                        }
                     }
                 }
             }
@@ -1320,7 +1453,12 @@ unsafe extern "system" fn wnd_proc(
                     });
                     try_reinstall_if_safe();
                 }
-                TIMER_ID_STUCK_PATROL => stuck_patrol_tick(),
+                TIMER_ID_STUCK_PATROL => {
+                    stuck_patrol_tick();
+                    // 独立的恢复兜底，避免全屏定时器创建失败时一直处于暂停状态。
+                    refresh_fullscreen(hwnd, false);
+                }
+                TIMER_ID_FULLSCREEN => refresh_fullscreen(hwnd, false),
                 _ => {}
             }
             LRESULT(0)
@@ -1371,7 +1509,11 @@ fn process_control_message(state: &mut InputState, msg: ControlMsg) {
         ControlMsg::RetryGlobalHotkey { action_id, reply } => {
             // 请求超时/页面关闭后不再执行迟到的注册副作用。
             if !reply.is_closed() {
-                let status = global::retry_global_hotkey(&state.config.global_hotkeys, &action_id);
+                let status = if state.fullscreen_paused {
+                    Err("全屏期间已暂停快捷键，退出全屏后自动恢复".into())
+                } else {
+                    global::retry_global_hotkey(&state.config.global_hotkeys, &action_id)
+                };
                 let _ = reply.send(status);
             }
             return;
@@ -1400,13 +1542,7 @@ fn process_control_message(state: &mut InputState, msg: ControlMsg) {
         }
     };
 
-    let is_config_change = matches!(event, InputEvent::ConfigChanged(_));
     reduce_and_apply(state, event, now);
-    // 0.22.12：配置变更后全量重注册全局快捷键（从 state.config 取已接受的新快照，
-    // revision 被拒时天然幂等；注册必须在本线程——窗口归属线程）
-    if is_config_change {
-        global::apply_global_hotkeys(&state.config.global_hotkeys);
-    }
 }
 
 // ── Raw Input 处理 ───────────────────────────────────────────────────────────
@@ -1587,12 +1723,9 @@ fn hook_thread_main() {
         // 初始化 message-only window + Raw Input
         init_window();
 
-        // 0.22.12：初始注册 chord 全局快捷键（初始配置快照已在上方 reduce 进状态机）
-        INPUT_STATE.with(|cell| {
-            if let Some(state) = cell.borrow().as_ref() {
-                global::apply_global_hotkeys(&state.config.global_hotkeys);
-            }
-        });
+        if let Some(&raw) = WND_HWND.get() {
+            refresh_fullscreen(HWND(raw as *mut _), true);
+        }
 
         // 安装 Hook。首次安装失败时保留消息泵，由同一退避机制持续恢复。
         match install_low_level_keyboard_hook() {
@@ -1669,6 +1802,7 @@ fn hook_thread_main() {
             let _ = KillTimer(Some(hwnd), TIMER_ID_HEARTBEAT);
             let _ = KillTimer(Some(hwnd), TIMER_ID_REINSTALL);
             let _ = KillTimer(Some(hwnd), TIMER_ID_STUCK_PATROL);
+            stop_fullscreen_watch(hwnd);
         }
         HHOOK_SLOT.with(|slot| {
             if let Some(hhook) = slot.borrow_mut().take() {

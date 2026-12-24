@@ -16,6 +16,9 @@ mod main_placement;
 mod monitor_placement;
 
 #[cfg(target_os = "windows")]
+pub(crate) use monitor_placement::external_foreground_fullscreen;
+
+#[cfg(target_os = "windows")]
 pub use monitor_placement::{
     AppliedGeometry, ForegroundWindowProbe, MonitorSnapshot, PhysicalRect, TargetMonitorPolicy,
     apply_window_geometry_for_dpi, covers_virtual_desktop, is_dpi_rescale, is_minimized_sentinel_rect,

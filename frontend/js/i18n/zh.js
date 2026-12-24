@@ -202,7 +202,7 @@ export const zh = {
 
     // ── 面板 lede（每个 tab h2 下的一句导览）──
     "general.lede": "全局偏好：主题、语言、历史与结果条数上限。",
-    "hotkey.lede": "唤起 Blink 的键，以及看门狗判定的时间阈值。",
+    "hotkey.lede": "设置唤起 Blink 的快捷键和全屏时的响应方式。",
     "engines.lede": "选择搜索来源，管理应用、文件、书签、计算器与快捷超链。",
     "panel.weblinks": "快捷超链",
     "weblinks.lede": "自管直达站点与搜索引擎：主窗口输入触发词直达，或「触发词 + 空格 + 内容」搜索。",
@@ -489,6 +489,8 @@ export const zh = {
 
     // ── 快捷键 Tab ──
     "hotkey.label": "唤起快捷键",
+    "hotkey.fullscreen.label": "全屏时暂停快捷键",
+    "hotkey.fullscreen.hint": "其他应用在前台全屏时，暂停唤起 Blink、长按语音和 Chord 全局快捷键。退出全屏或切到普通窗口后自动恢复。",
     "hotkey.record.title": "点击后按下快捷键",
     "hotkey.reset": "恢复默认",
     "hotkey.reset.title": "恢复默认",
@@ -935,6 +937,7 @@ export const zh = {
     "chord.global.invalid.modifier_required": "缺少 Ctrl/Alt/Win：单独按键仅支持 F1–F11，纯 Shift 组合不可用",
     "chord.global.clear": "清除",
     "chord.global.status.active": "已生效",
+    "chord.global.status.fullscreen": "全屏期间已暂停",
     "chord.global.status.occupied": "未生效：快捷键已被其他程序或系统占用",
     "chord.global.status.occupied_hint": "Windows 未提供占用程序名称。请释放其他软件的同组快捷键后重试，或更换快捷键。",
     "chord.global.status.invalid": "未生效：快捷键不受支持，请重新录制（F12 及系统键为保留）",

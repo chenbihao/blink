@@ -154,7 +154,7 @@ function renderChordActions(data) {
     if (!data) return;
     const container = document.getElementById("chord-actions-container");
     if (!container) return;
-    const {actions, clipboardCfg, chordBindings, screenshotCfg, statuses, statusRevision} = data;
+    const {actions, clipboardCfg, chordBindings, screenshotCfg, workbenchCfg, statuses, statusRevision} = data;
     if (statusRevision === globalStatusRevision && Array.isArray(statuses)) {
         globalStatuses = new Map(statuses.map((s) => [s.actionId, s]));
     }

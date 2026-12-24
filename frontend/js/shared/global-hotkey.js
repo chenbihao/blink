@@ -78,6 +78,7 @@ export function normalizeRecordedGlobalHotkey(record) {
 export function globalHotkeyStatusTextKey(status) {
     if (!status) return "chord.global.status.pending";
     if (status.registered) return "chord.global.status.active";
+    if (status.reason === "fullscreen") return "chord.global.status.fullscreen";
     if (status.reason === "occupied") return "chord.global.status.occupied";
     if (status.reason === "invalid") return "chord.global.status.invalid";
     return "chord.global.status.error";

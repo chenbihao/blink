@@ -181,6 +181,7 @@ Object.defineProperty(globalThis, "navigator", {
 
 // Mock invoke — 用于 chord.js 的 saveGlobalBinding
 let mockConfig = {};
+let mockActions = [];
 let mockSaveConfigShouldFail = false;
 let mockBeforeSave = null;
 let mockRetry = () => Promise.resolve({actionId: "screenshot", registered: false, reason: "occupied"});
@@ -212,7 +213,7 @@ globalThis.window.__TAURI__ = {
                 return Promise.resolve({});
             }
             if (cmd === "list_all_chord_actions") {
-                return Promise.resolve([]);
+                return Promise.resolve(mockActions);
             }
             if (cmd === "get_global_hotkey_statuses") {
                 return Promise.resolve([]);
@@ -241,6 +242,28 @@ globalThis.window.__TAURI__ = {
 
 const chordModule = await import("./chord.js");
 const __test__ = chordModule.__test__;
+
+test("非空 Chord 列表完整渲染，刷新后工作台失焦开关跟随后端", async () => {
+    mockActions = [
+        {id: "screenshot", key: "a", semantic: "tap", label: "截图", surface: "screenshot", enabled: true, binding_conflict: false},
+        {id: "quick_panel", key: "w", semantic: "tap", label: "工作台", surface: "panel", enabled: true, binding_conflict: false},
+    ];
+    try {
+        for (const enabled of [false, true]) {
+            mockConfig = {quick_panel_hide_on_blur: enabled};
+            await chordModule.refreshChordActions();
+            assert.match(chordContainer.innerHTML, /data-chord-id="screenshot"/);
+            assert.match(chordContainer.innerHTML, /data-chord-id="quick_panel"/);
+            const input = chordContainer.innerHTML.match(/<input[^>]+data-field="hide_on_blur"[^>]*>/);
+            assert.ok(input);
+            assert.equal(input[0].includes("checked"), enabled);
+        }
+    } finally {
+        mockActions = [];
+        mockConfig = {};
+        chordContainer.innerHTML = "";
+    }
+});
 
 test("动作禁用列表的连续点击串行 CAS，保留两个动作的最终状态", async () => {
     mockConfig = {disabled_chord_actions: []};
