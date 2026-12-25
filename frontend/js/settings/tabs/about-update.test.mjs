@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 globalThis.window = {addEventListener() {}};
 const {setLang} = await import('../../i18n/index.js');
-const {checkArgs, installArgs, statusLine} = await import('./about-update.js');
+const {checkArgs, degradedHint, installArgs, statusLine} = await import('./about-update.js');
 
 const RELEASE_URL = 'https://github.com/chenbihao/blink/releases/tag/v0.32.0-beta.1';
 const beta = {has_update: true, current_version: '0.31.11', latest_version: '0.32.0-beta.1',
@@ -55,4 +55,36 @@ test('主站不可达时如实说明预发布部分未检查', () => {
         `已是最新版本（0.31.12，含预发布）${DEGRADED}（预发布版本未能检查）`);
     assert.equal(statusLine(upToDate, {includePrerelease: true}).text.includes('未能检查'), false,
         '主链成功时不追加');
+});
+
+// 字段名照 check_update 的真实返回（后端 outcome_to_json）
+const rateLimited = {...upToDate, degraded: true, degraded_cause: 'rate_limited', degraded_via: 'official'};
+
+test('降级提示按后端报出的原因与来源组合', () => {
+    assert.equal(degradedHint(rateLimited), '（GitHub 接口被限流，读取更新清单；更新说明暂不可用）');
+    assert.equal(
+        degradedHint({...upToDate, degraded: true, degraded_cause: 'unreachable', degraded_via: 'proxy'}),
+        DEGRADED);
+    assert.equal(
+        degradedHint({...upToDate, degraded: true, degraded_cause: 'http', degraded_via: 'proxy'}),
+        '（GitHub 接口异常，经镜像检查；更新说明暂不可用）');
+    assert.equal(
+        degradedHint({...upToDate, degraded: true, degraded_cause: 'parse', degraded_via: 'proxy'}),
+        '（GitHub 接口异常，经镜像检查；更新说明暂不可用）', '解析失败与接口错误同一档');
+    // 缺字段的旧结果按最初语义兜底，不把占位符漏到界面上
+    assert.equal(degradedHint({degraded: true}), DEGRADED);
+});
+
+test('限流降级时状态行说限流，不说主站不可达', () => {
+    const line = statusLine(rateLimited, {includePrerelease: true}).text;
+    assert.equal(line, '已是最新版本（0.31.12，含预发布）（GitHub 接口被限流，读取更新清单；更新说明暂不可用）（预发布版本未能检查）');
+    setLang('en');
+    try {
+        assert.equal(degradedHint(rateLimited),
+            ' (GitHub API rate-limited, checked from the update manifest; release notes unavailable)');
+        assert.equal(degradedHint({...rateLimited, degraded_cause: 'unreachable', degraded_via: 'proxy'}),
+            ' (GitHub unreachable, checked via mirror; release notes unavailable)');
+    } finally {
+        setLang('zh');
+    }
 });

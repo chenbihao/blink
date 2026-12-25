@@ -26,6 +26,19 @@ const byId = (id, classes = '') => {
     return nodes.get(id);
 };
 const updateEl = byId('about-update');
+// 状态行按 DOM 构建（0.31.26：文本进 textContent，「查看」是 append 进来的链接）。
+// 真实 DOM 里写 textContent 会替换全部子节点；TestElement 只把它当字符串，这里补上
+let updateText = '';
+Object.defineProperty(updateEl, 'textContent', {
+    get: () => updateText,
+    set: (value) => {
+        updateText = value;
+        updateEl.children.length = 0;
+    },
+});
+updateEl.append = (...nodes) => {
+    for (const node of nodes) updateEl.children.push(typeof node === 'string' ? {text: node} : node);
+};
 const notesEl = byId('about-release-notes');
 // 真实 DOM 里给 innerHTML 赋值会替换全部子节点；TestElement 只把它当字符串，
 // 这里补上清空行为，children 才始终是最近一次渲染的分组
@@ -99,7 +112,7 @@ test('「更新日志」补查被后发起的检查取代时不再渲染', async
     superseded.resolve(stable);
     await opening;
     // 留下的是后发起的包含预发布检查：状态行是它选中的 beta，日志区是它的待更新分组
-    assert.match(updateEl.innerHTML, /新版本 0\.32\.0-beta\.1（预发布）可用/);
+    assert.match(updateEl.textContent, /新版本 0\.32\.0-beta\.1（预发布）可用/);
     assert.equal(notesEl.children[0].children.length, 1, '单版本待更新分组没有版本号行，不是更新日志视图');
     assert.equal(notesBtn.disabled, false);
     assert.equal(preBtn.disabled, false);
@@ -115,8 +128,8 @@ test('后发起的检查先返回时，先发起的迟到响应被丢弃', async
     await recent;
     stale.resolve(stable);
     await old;
-    assert.match(updateEl.innerHTML, /0\.32\.0-beta\.1/);
-    assert.doesNotMatch(updateEl.innerHTML, /0\.31\.12/, '迟到的正式版结果不得覆盖');
+    assert.match(updateEl.textContent, /0\.32\.0-beta\.1/);
+    assert.doesNotMatch(updateEl.textContent, /0\.31\.12/, '迟到的正式版结果不得覆盖');
     assert.equal(lastCall('check_update').args.includePrerelease, true);
 });
 
@@ -132,7 +145,15 @@ test('选中预发布版时一键更新带目标版本，回到正式版后不�
     assert.equal(lastCall('check_update').args.includePrerelease, false);
     checks.at(-1).resolve(stable);
     await checking;
-    assert.equal(updateEl.innerHTML, `新版本 0.31.12 可用 · <a href="#" class="external-link about-update-link" data-url="${RELEASE_URL}">查看</a>`);
+    // 版本号进文本节点，「查看」是链接元素——不拼 HTML 字符串
+    assert.equal(updateEl.textContent, '新版本 0.31.12 可用');
+    assert.equal(updateEl.children.length, 2);
+    assert.equal(updateEl.children[0].text, ' · ');
+    const link = updateEl.children[1];
+    assert.equal(link.textContent, '查看');
+    assert.equal(link.dataset.url, RELEASE_URL);
+    assert.equal(link.className, 'external-link about-update-link');
+    assert.equal(link.href, '#');
     assert.equal(notesEl.children[0].children.length, 1);
     await installBtn.fire('click');
     assert.equal(lastCall('install_update').args, undefined, '正式版沿用 latest 清单');
@@ -151,11 +172,11 @@ test('tab 激活的自动检查沿用最近一次手动检查的范围', async (
         await flush();
         checks.at(-1).resolve(beta);
         await checking;
-        assert.match(updateEl.innerHTML, /（预发布）/);
+        assert.match(updateEl.textContent, /（预发布）/);
         // 手动检查之后才返回的自动检查同样过期
         autoStable.resolve(stable);
         await flush();
-        assert.match(updateEl.innerHTML, /0\.32\.0-beta\.1（预发布）/);
+        assert.match(updateEl.textContent, /0\.32\.0-beta\.1（预发布）/);
 
         onAboutTabActivated();
         assert.equal(lastCall('check_update').args.includePrerelease, true, '点过「检查预发布版」后不回落');
@@ -187,4 +208,19 @@ test('更新日志列出预发布版并打标签，当前版本的标记照常',
     assert.equal(heads[1].children[1].textContent, '预发布');
     assert.equal(sections[0].children[1].innerHTML, '当前版本说明');
     assert.equal(sections[1].children[1].innerHTML, '上一版预发布说明');
+});
+
+test('降级检查不把「拿不到说明」说成「此版本无更新日志」', async () => {
+    const checking = btn.fire('click');
+    await flush();
+    // 字段名照 check_update 的真实返回（后端 outcome_to_json）
+    checks.at(-1).resolve({has_update: true, current_version: '0.31.11', latest_version: '0.31.12',
+        latest_is_prerelease: false, release_url: RELEASE_URL, release_notes: '', degraded: true,
+        degraded_cause: 'rate_limited', degraded_via: 'official', updates: [], recent_updates: []});
+    await checking;
+    assert.equal(updateEl.textContent,
+        '新版本 0.31.12 可用（GitHub 接口被限流，读取更新清单；更新说明暂不可用）');
+    assert.equal(updateEl.children[1].dataset.url, RELEASE_URL, '打开发布页的入口照常保留');
+    assert.equal(notesEl.textContent, '暂时拿不到这一版的更新说明，可点「查看」在浏览器中打开发布页。');
+    assert.equal(installBtn.hidden, false, '降级只影响说明，不影响一键更新');
 });

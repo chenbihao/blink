@@ -1,6 +1,8 @@
 //! diagnostic 域命令（0.14.6 §2.4 从 commands.rs 拆分）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use tauri::Manager;
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
@@ -218,7 +220,7 @@ pub(crate) struct ReleaseEntry {
 
 /// 一次检查的结果（0.26.20 从 check_update command 提取，供设置页手动检查 /
 /// 后台静默任务 / 主窗口内置动作三路共用）。Clone 供结果条目构造测试复用基准。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct UpdateCheckOutcome {
     pub has_update: bool,
     pub current_version: String,
@@ -238,6 +240,106 @@ pub(crate) struct UpdateCheckOutcome {
     /// true = 版本可检查、多版本更新说明不可用；包含预发布的检查此时还表示
     /// 预发布部分未能检查（镜像清单只代表正式版）。
     pub degraded: bool,
+    /// 降级详情（`degraded = true` 时必有）：主链为何失败、清单由谁应答。
+    /// 0.31.26：界面文案据此如实说明原因，不再把限流、接口异常一律说成「主站不可达」。
+    pub degraded_detail: Option<DegradedInfo>,
+}
+
+/// 降级详情：主链失败原因 + latest.json 的应答来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DegradedInfo {
+    pub cause: MainChainCause,
+    pub via: MirrorSource,
+}
+
+/// 主链（GitHub API）失败的原因分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainChainCause {
+    /// 连接层面失败：断网、DNS、TLS、超时——「主站不可达」。
+    Unreachable,
+    /// GitHub 匿名限流（429，或 403 且剩余额度为 0）。
+    RateLimited,
+    /// 其它非 2xx 响应。
+    Http,
+    /// 2xx 但响应体不是预期的 releases JSON。
+    Parse,
+}
+
+impl MainChainCause {
+    /// 前端 JSON 与日志用的稳定标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::RateLimited => "rate_limited",
+            Self::Http => "http",
+            Self::Parse => "parse",
+        }
+    }
+}
+
+/// latest.json 的应答来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MirrorSource {
+    /// GitHub 主站自己的清单地址（`github.com/.../releases/latest/download/`）。
+    Official,
+    /// 加速代理。
+    Proxy,
+}
+
+impl MirrorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Proxy => "proxy",
+        }
+    }
+}
+
+/// 主链一次尝试的失败：结构化原因 + 给用户看的描述（进「检查失败」文案）。
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{detail}")]
+pub(crate) struct MainChainFailure {
+    pub cause: MainChainCause,
+    detail: String,
+}
+
+impl MainChainFailure {
+    fn new(cause: MainChainCause, detail: impl Into<String>) -> Self {
+        Self {
+            cause,
+            detail: detail.into(),
+        }
+    }
+
+    fn transport(e: reqwest::Error) -> Self {
+        Self::new(MainChainCause::Unreachable, e.to_string())
+    }
+
+    fn parse(e: reqwest::Error) -> Self {
+        Self::new(MainChainCause::Parse, format!("响应解析失败: {e}"))
+    }
+
+    fn status(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> Self {
+        let cause = if is_rate_limited(status, headers) {
+            MainChainCause::RateLimited
+        } else {
+            MainChainCause::Http
+        };
+        Self::new(cause, format!("GitHub API 返回 {status}"))
+    }
+}
+
+/// GitHub 限流的两种形态：429，或 403 且剩余额度为 0（其它 403 不算限流）。
+fn is_rate_limited(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    status == reqwest::StatusCode::FORBIDDEN
+        && headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            == Some("0")
 }
 
 /// 检查 GitHub Release 是否有新版本（0.26.20 提取为共享函数；0.27.4 降级改造）。
@@ -250,11 +352,12 @@ pub(crate) struct UpdateCheckOutcome {
 /// 在高于当前版本的发布里取版本号最高者为最新版，待更新列表按版本号降序。
 /// 只有设置页「检查预发布版」传 true；后台静默检查与主窗口动作只看正式版。
 ///
-/// **镜像降级**：主链失败（网络/非 2xx/解析失败）后，经既有
-/// `github_proxy_candidates` 拉镜像 `latest.json` **只判版本**，返回
-/// `degraded = true`（版本可检查、说明不可用）；镜像也全失败才是「检查失败」，
-/// 不能报「已是最新」。镜像清单只代表正式版，包含预发布的检查同样降级为
-/// 正式版结果。主链与全部镜像共用 [`UPDATE_CHECK_BUDGET`] 总时限。
+/// **三级检查**（0.31.26 修订，编排见 [`run_update_check`]）：主链直连 → 主链经
+/// 代理重试（同一个接口地址加代理前缀，数据与直连完全相同，拿到即全量结果）
+/// → 镜像 `latest.json` **只判版本**（`degraded = true`，版本可检查、说明不可用）。
+/// 镜像也全失败才是「检查失败」，不能报「已是最新」。镜像清单只代表正式版，
+/// 包含预发布的检查同样降级为正式版结果。各级逐请求限时（[`CheckTimeouts`]），
+/// 整体受 [`UPDATE_CHECK_BUDGET`] 封顶。
 ///
 /// **网络策略**：client 经 net 工厂 Update 类别——按所选 scheme 走代理，
 /// 空配置显式直连（§3.5）；镜像同样遵守网络策略，不静默旁路直连。
@@ -272,66 +375,219 @@ pub(crate) async fn perform_update_check(
 
     let api_url = format!("https://api.github.com/repos/{repo_path}/releases?per_page=10");
     let client = crate::infra::net::client(crate::infra::net::RequestCategory::Update);
+    let plan = CheckPlan::production(&client, &api_url, repo_path);
 
-    tokio::time::timeout(UPDATE_CHECK_BUDGET, async {
-        match check_via_github_api(&client, &api_url, repo_path, current, include_prerelease)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(main_error) => {
-                tracing::warn!(
-                    %main_error,
-                    include_prerelease,
-                    "check_update: GitHub API 主链失败，尝试镜像降级"
-                );
-                let endpoint = format!(
-                    "https://github.com/{repo_path}/releases/latest/download/latest.json"
-                );
-                let candidates = crate::infra::utils::mirrors::github_proxy_candidates(&endpoint);
-                match check_via_mirror_latest(&client, &candidates, repo_path, current).await {
-                    Ok(mut outcome) => {
-                        outcome.degraded = true;
-                        tracing::info!(
-                            latest = %outcome.latest_version,
-                            has_update = outcome.has_update,
-                            "check_update: 镜像降级成功（版本可检查、说明不可用）"
-                        );
-                        outcome
-                    }
-                    Err(mirror_error) => {
-                        tracing::warn!(%mirror_error, "check_update: 镜像 latest.json 亦不可达");
-                        error_outcome(
-                            current,
-                            format!("检查失败：{main_error}；镜像亦不可达（{mirror_error}）"),
-                        )
-                    }
-                }
-            }
-        }
-    })
+    tokio::time::timeout(
+        UPDATE_CHECK_BUDGET,
+        run_update_check(&plan, repo_path, current, include_prerelease),
+    )
     .await
     .unwrap_or_else(|_| error_outcome(current, "更新检查超时".to_string()))
 }
 
-/// 主链：GitHub API releases 列表 → 完整 outcome（notes + 多版本 updates）。
+/// 一次检查用到的地址与时限。生产由仓库地址展开；测试注入本地桩与短时限。
+struct CheckPlan<'a> {
+    client: &'a reqwest::Client,
+    /// GitHub API 的 releases 列表地址（主链）。
+    api_url: String,
+    /// 主链失败后依次重试的「API 经代理」地址（`{代理}/{api_url}`）。
+    proxied_api_urls: Vec<String>,
+    /// latest.json 的候选地址（官方在前或代理在前，随「国内镜像优先」偏好）。
+    manifest_urls: Vec<ManifestCandidate>,
+    timeouts: CheckTimeouts,
+}
+
+/// latest.json 的一个候选地址及其身份。
+struct ManifestCandidate {
+    url: String,
+    source: MirrorSource,
+}
+
+/// 各阶段单次请求的时限。0.31.26：逐请求限时，取代「主链 + 全部候选共用一个
+/// 总预算」——一个黑洞请求就能吃光旧预算，后面的镜像永远轮不到。
+#[derive(Clone, Copy)]
+struct CheckTimeouts {
+    /// 主链直连。
+    main_chain: Duration,
+    /// 每次经代理的 API 重试、每个 latest.json 候选。
+    candidate: Duration,
+}
+
+impl Default for CheckTimeouts {
+    fn default() -> Self {
+        Self {
+            // 与 Update 类别 client 自身的总超时对齐，不额外收紧主链
+            main_chain: Duration::from_secs(10),
+            // 正常应答的代理取 latest.json 实测 0.7–4.3s
+            candidate: Duration::from_secs(6),
+        }
+    }
+}
+
+impl<'a> CheckPlan<'a> {
+    /// 由仓库地址展开全部候选。代理清单与「国内镜像优先」偏好沿用
+    /// `infra::utils::mirrors` 的同一份真源，不在此另列。
+    fn production(client: &'a reqwest::Client, api_url: &str, repo_path: &str) -> Self {
+        use crate::infra::utils::mirrors::{CandidateKind, github_proxy_candidates_with_identity, prefer_cn_mirror};
+        let prefer = prefer_cn_mirror();
+        let endpoint = format!("https://github.com/{repo_path}/releases/latest/download/latest.json");
+        let manifest_urls = github_proxy_candidates_with_identity(&endpoint, prefer)
+            .into_iter()
+            .map(|c| ManifestCandidate {
+                url: c.url,
+                source: match c.kind {
+                    CandidateKind::Official => MirrorSource::Official,
+                    _ => MirrorSource::Proxy,
+                },
+            })
+            .collect();
+        // API 重试只走代理：直连那一次已经失败，不必再试
+        let proxied_api_urls = github_proxy_candidates_with_identity(api_url, prefer)
+            .into_iter()
+            .filter(|c| c.kind != CandidateKind::Official)
+            .map(|c| c.url)
+            .collect();
+        Self {
+            client,
+            api_url: api_url.to_string(),
+            proxied_api_urls,
+            manifest_urls,
+            timeouts: CheckTimeouts::default(),
+        }
+    }
+}
+
+/// 三级检查的编排（纯编排，不依赖 app 状态，供单测注入桩地址）：
+/// 主链直连 → 主链经代理（全量结果）→ 镜像 latest.json（只判版本，降级）。
+/// 前一级成功即返回，不白等后一级。
+async fn run_update_check(
+    plan: &CheckPlan<'_>,
+    repo_path: &str,
+    current: &str,
+    include_prerelease: bool,
+) -> UpdateCheckOutcome {
+    let main_failure = match main_chain_attempt(
+        plan.client,
+        &plan.api_url,
+        repo_path,
+        current,
+        include_prerelease,
+        plan.timeouts.main_chain,
+    )
+    .await
+    {
+        Ok(outcome) => return outcome,
+        Err(failure) => failure,
+    };
+    tracing::warn!(
+        cause = main_failure.cause.as_str(),
+        error = %main_failure,
+        include_prerelease,
+        "check_update: GitHub API 主链失败，尝试经代理重试"
+    );
+
+    // 主链经代理重试：拿到的是与直连完全相同的数据（说明、多版本列表、预发布
+    // 标记）。不转发 API 的代理直接 403，不耗时
+    for url in &plan.proxied_api_urls {
+        match main_chain_attempt(
+            plan.client,
+            url,
+            repo_path,
+            current,
+            include_prerelease,
+            plan.timeouts.candidate,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                tracing::info!(
+                    proxy = %url,
+                    latest = %outcome.latest_version,
+                    has_update = outcome.has_update,
+                    "check_update: 主链经代理恢复（结果与直连同源同量）"
+                );
+                return outcome;
+            }
+            Err(failure) => {
+                tracing::debug!(
+                    proxy = %url,
+                    error = %failure,
+                    "check_update: API 经该代理重试失败"
+                );
+            }
+        }
+    }
+
+    match check_via_mirror_latest(plan, repo_path, current).await {
+        Ok((mut outcome, via)) => {
+            outcome.degraded = true;
+            outcome.degraded_detail = Some(DegradedInfo {
+                cause: main_failure.cause,
+                via,
+            });
+            tracing::info!(
+                cause = main_failure.cause.as_str(),
+                via = via.as_str(),
+                latest = %outcome.latest_version,
+                has_update = outcome.has_update,
+                "check_update: 镜像降级（版本可检查、说明不可用）"
+            );
+            outcome
+        }
+        Err(mirror_error) => {
+            tracing::warn!(%mirror_error, "check_update: 镜像 latest.json 亦不可达");
+            error_outcome(
+                current,
+                format!("检查失败：{main_failure}；镜像亦不可达（{mirror_error}）"),
+            )
+        }
+    }
+}
+
+/// 主链单次尝试（直连或经代理），带该次请求的时限。
+async fn main_chain_attempt(
+    client: &reqwest::Client,
+    api_url: &str,
+    repo_path: &str,
+    current: &str,
+    include_prerelease: bool,
+    limit: Duration,
+) -> Result<UpdateCheckOutcome, MainChainFailure> {
+    tokio::time::timeout(
+        limit,
+        check_via_github_api(client, api_url, repo_path, current, include_prerelease),
+    )
+    .await
+    .unwrap_or_else(|_| Err(MainChainFailure::new(MainChainCause::Unreachable, "请求超时")))
+}
+
+/// 主链一次请求：GitHub API releases 列表 → 完整 outcome（notes + 多版本 updates）。
+/// `api_url` 既可以直连，也可以是加了代理前缀的同一地址（0.31.26）——响应体
+/// 因此可能经第三方代理转发，字段进界面前一律过 [`release_version`] /
+/// [`release_page_url`] 校验。
 ///
-/// 返回 `Err` 表示主链不可用（网络错误 / 非 2xx / 解析失败），由调用方决定
-/// 是否走镜像降级。
+/// 返回 `Err` 表示这次请求不可用（网络错误 / 非 2xx / 解析失败），由调用方
+/// 决定是否换源或走镜像降级。
 async fn check_via_github_api(
     client: &reqwest::Client,
     api_url: &str,
     repo_path: &str,
     current: &str,
     include_prerelease: bool,
-) -> Result<UpdateCheckOutcome, String> {
-    let resp = client.get(api_url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API 返回 {}", resp.status()));
+) -> Result<UpdateCheckOutcome, MainChainFailure> {
+    let resp = client
+        .get(api_url)
+        .send()
+        .await
+        .map_err(MainChainFailure::transport)?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(MainChainFailure::status(status, resp.headers()));
     }
     let releases = resp
         .json::<Vec<serde_json::Value>>()
         .await
-        .map_err(|e| format!("响应解析失败: {e}"))?;
+        .map_err(MainChainFailure::parse)?;
 
     // 0.25.19：全部待更新版本（> 当前版本，从新到旧），供前端分组展示
     let pending = collect_pending_updates(&releases, current, include_prerelease);
@@ -378,62 +634,86 @@ async fn check_via_github_api(
         recent_updates: recent,
         error: None,
         degraded: false,
+        degraded_detail: None,
     })
 }
 
-/// 镜像降级（§3.6）：镜像 latest.json **只判版本**。
+/// 镜像降级（§3.6）：latest.json **只判版本**。
 ///
 /// latest.json（tauri updater 产物）只含最新一版的 `version`/`notes`，无
 /// 多版本 releases 列表——降级语义固定为「版本可检查、说明不可用」，
-/// 不用单版 notes 冒充完整更新日志。全部镜像失败返回 Err（调用方报检查失败）。
+/// 不用单版 notes 冒充完整更新日志。全部候选失败返回 Err（调用方报检查失败）；
+/// 成功时一并返回应答的候选身份（官方 / 代理），界面据此如实标注。
+/// 每个候选各自限时，一个候选黑洞不会拖垮后面的候选。
 async fn check_via_mirror_latest(
-    client: &reqwest::Client,
-    candidates: &[String],
+    plan: &CheckPlan<'_>,
     repo_path: &str,
     current: &str,
-) -> Result<UpdateCheckOutcome, String> {
+) -> Result<(UpdateCheckOutcome, MirrorSource), String> {
     let mut last_error = String::new();
-    for url in candidates {
-        let resp = match client.get(url).send().await {
-            Ok(r) => r,
+    for candidate in &plan.manifest_urls {
+        let json = match fetch_latest_json(plan.client, &candidate.url, plan.timeouts.candidate).await {
+            Ok(json) => json,
             Err(e) => {
-                last_error = e.to_string();
+                tracing::debug!(
+                    source = candidate.source.as_str(),
+                    error = %e,
+                    "check_update: latest.json 候选不可用"
+                );
+                last_error = e;
                 continue;
             }
         };
-        if !resp.status().is_success() {
-            last_error = format!("HTTP {}", resp.status());
-            continue;
-        }
-        let json: serde_json::Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                last_error = format!("latest.json 解析失败: {e}");
-                continue;
-            }
-        };
-        // 版本校验：非空字符串才可信（§3.6 校验版本与响应格式）
+        // 版本校验：清单契约是纯 semver（xtask 写入的就是纯 semver）。非 semver
+        // 的值不进界面——它会原样出现在状态行里
         let Some(version) = json["version"].as_str().map(str::trim).filter(|v| !v.is_empty())
         else {
             last_error = "latest.json 缺少 version 字段".to_string();
             continue;
         };
         let version = version.trim_start_matches('v').to_string();
+        if semver::Version::parse(&version).is_err() {
+            last_error = "latest.json 版本号无效".to_string();
+            continue;
+        }
         let has_update = version_gt(&version, current);
-        return Ok(UpdateCheckOutcome {
-            has_update,
-            current_version: current.to_string(),
-            latest_version: version,
-            latest_is_prerelease: false, // 镜像清单是 latest，只代表正式版
-            release_url: format!("https://github.com/{repo_path}/releases/latest"),
-            release_notes: String::new(),
-            updates: Vec::new(),
-            recent_updates: Vec::new(),
-            error: None,
-            degraded: false, // 由调用方统一置位
-        });
+        return Ok((
+            UpdateCheckOutcome {
+                has_update,
+                current_version: current.to_string(),
+                latest_version: version,
+                latest_is_prerelease: false, // 镜像清单是 latest，只代表正式版
+                release_url: format!("https://github.com/{repo_path}/releases/latest"),
+                release_notes: String::new(),
+                updates: Vec::new(),
+                recent_updates: Vec::new(),
+                error: None,
+                degraded: false, // 由调用方统一置位
+                degraded_detail: None,
+            },
+            candidate.source,
+        ));
     }
     Err(last_error)
+}
+
+/// 取一个 latest.json 候选并解析为 JSON；错误描述可直接进用户可见的检查失败文案。
+async fn fetch_latest_json(
+    client: &reqwest::Client,
+    url: &str,
+    limit: Duration,
+) -> Result<serde_json::Value, String> {
+    tokio::time::timeout(limit, async {
+        let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("latest.json 解析失败: {e}"))
+    })
+    .await
+    .map_err(|_| "请求超时".to_string())?
 }
 
 /// 构造失败结果（`has_update` 恒 false，`latest_version` 留空）。
@@ -449,11 +729,14 @@ fn error_outcome(current: &str, error: String) -> UpdateCheckOutcome {
         recent_updates: Vec::new(),
         error: Some(error),
         degraded: false,
+        degraded_detail: None,
     }
 }
 
-/// 更新检查主链 + 镜像降级共用的总时限（§3.6：共享总时限与取消信号）。
-const UPDATE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+/// 整个检查（三级全部走完）的总时限，封顶用户等待时间。各级单次时限见
+/// [`CheckTimeouts`]：正常网络主链 1–2s 即返回；主链被墙时最坏也要给后面的
+/// 代理候选留出机会，所以总预算必须明显大于单次时限（0.31.26：15s → 30s）。
+const UPDATE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 设置页-关于：检查 GitHub Release 是否有新版本（0.25.19 起一次拉取最近多条）。
 ///
@@ -512,6 +795,9 @@ fn outcome_to_json(outcome: &UpdateCheckOutcome) -> serde_json::Value {
         "release_url": outcome.release_url,
         "release_notes": outcome.release_notes,
         "degraded": outcome.degraded,
+        // 降级时如实带出原因与来源（前端按真实 wire 字段名消费）；非降级为 null
+        "degraded_cause": outcome.degraded_detail.map(|d| d.cause.as_str()),
+        "degraded_via": outcome.degraded_detail.map(|d| d.via.as_str()),
         "latest_is_prerelease": outcome.latest_is_prerelease,
         "updates": release_entries_json(&outcome.updates),
         "recent_updates": release_entries_json(&outcome.recent_updates),
@@ -538,17 +824,43 @@ fn is_prerelease(release: &serde_json::Value) -> bool {
     release["prerelease"].as_bool().unwrap_or(false)
 }
 
-/// release 的版本号（tag 去掉前导 `v`）；没有 `tag_name` 时为 None。
+/// release 的版本号（tag 去掉前导 `v`）；没有 `tag_name`，或含 semver 以外的字符
+/// 时为 None。版本号会原样进界面文本，字符白名单是对网络来源（含经代理转发的
+/// API 响应）的兜底：HTML 元字符在这里就被拒掉。
 fn release_version(release: &serde_json::Value) -> Option<&str> {
-    release["tag_name"].as_str().map(|t| t.trim_start_matches('v'))
+    release["tag_name"]
+        .as_str()
+        .map(|t| t.trim_start_matches('v'))
+        .filter(|v| is_safe_version(v))
+}
+
+fn is_safe_version(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// release 页面链接：只接受 github.com 的 https 地址。主链数据可能经第三方代理
+/// 转发，其它 host 的链接不进界面（该链接由用户点击后在浏览器打开）。
+fn release_page_url(raw: &str) -> String {
+    let accepted = reqwest::Url::parse(raw).is_ok_and(|u| {
+        u.scheme() == "https" && u.host_str() == Some("github.com")
+    });
+    if accepted {
+        raw.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// release → 更新说明条目；正文经 `extract_changelog` 过滤 release 模板段。
+/// 版本号不合法的条目整体丢弃（`release_version` 为 None）。
 fn release_entry(release: &serde_json::Value) -> Option<ReleaseEntry> {
     Some(ReleaseEntry {
         version: release_version(release)?.to_string(),
         notes: extract_changelog(release["body"].as_str().unwrap_or("")),
-        release_url: release["html_url"].as_str().unwrap_or("").to_string(),
+        release_url: release_page_url(release["html_url"].as_str().unwrap_or("")),
         prerelease: is_prerelease(release),
     })
 }
@@ -1345,8 +1657,8 @@ pub async fn show_theme_debug_cmd(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_pending_updates, collect_recent_updates, extract_changelog, manifest_matches_target,
-        updater_manifest_endpoint,
+        CheckPlan, CheckTimeouts, ManifestCandidate, MirrorSource, collect_pending_updates,
+        collect_recent_updates, extract_changelog, manifest_matches_target, updater_manifest_endpoint,
     };
 
     /// release.yml 生成的完整模板形态（照抄 `.github/workflows/release.yml` 的 body 块）
@@ -1510,15 +1822,28 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// 单用途 HTTP 桩：按序服务 n 个请求，回写固定 body；记录请求 path。
     fn spawn_http_stub(responses: Vec<(u16, String)>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        spawn_http_stub_with(
+            responses
+                .into_iter()
+                .map(|(status, body)| (status, body, Vec::new()))
+                .collect(),
+        )
+    }
+
+    /// 带自定义响应头的桩（限流场景要带 `x-ratelimit-remaining`）。
+    fn spawn_http_stub_with(
+        responses: Vec<(u16, String, Vec<&'static str>)>,
+    ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = paths.clone();
         std::thread::spawn(move || {
-            for (status, body) in responses {
+            for (status, body, extra_headers) in responses {
                 let Ok((stream, _)) = listener.accept() else { break };
                 let mut reader = BufReader::new(stream);
                 let mut request_line = String::new();
@@ -1551,8 +1876,12 @@ mod tests {
                     404 => "Not Found",
                     _ => "Error",
                 };
+                let extra = extra_headers
+                    .iter()
+                    .map(|h| format!("{h}\r\n"))
+                    .collect::<String>();
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len(),
                 );
                 let _ = reader.get_mut().write_all(response.as_bytes());
@@ -1569,6 +1898,69 @@ mod tests {
             .connect_timeout(std::time::Duration::from_secs(3))
             .build()
             .expect("client")
+    }
+
+    /// 黑洞桩：接下连接后一直不回包，模拟被墙到超时的候选。比「连一个没人监听
+    /// 的端口」更适合做传输失败夹具——Windows 上连接被拒要重试 SYN，耗时不可控。
+    fn spawn_silent_stub() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                // 握住连接、不读不写，直到对端放弃；时限由被测方的候选超时决定
+                std::thread::sleep(Duration::from_secs(5));
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    /// 一个此刻无人监听的本地端口（连上去最终被拒；Windows 上可能要 1–2s）。
+    fn closed_port() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr")
+    }
+
+    fn official(url: impl Into<String>) -> ManifestCandidate {
+        ManifestCandidate {
+            url: url.into(),
+            source: MirrorSource::Official,
+        }
+    }
+
+    fn proxied(url: impl Into<String>) -> ManifestCandidate {
+        ManifestCandidate {
+            url: url.into(),
+            source: MirrorSource::Proxy,
+        }
+    }
+
+    /// 测试用检查计划：地址全部指向本地桩，时限取短值（不拖慢测试）。
+    fn test_plan(
+        client: &reqwest::Client,
+        api_url: impl Into<String>,
+        proxied_api_urls: Vec<String>,
+        manifest_urls: Vec<ManifestCandidate>,
+    ) -> CheckPlan<'_> {
+        CheckPlan {
+            client,
+            api_url: api_url.into(),
+            proxied_api_urls,
+            manifest_urls,
+            timeouts: CheckTimeouts {
+                main_chain: Duration::from_millis(500),
+                candidate: Duration::from_millis(400),
+            },
+        }
+    }
+
+    fn releases_body(tags: &[(&str, bool, &str)]) -> String {
+        let releases: Vec<serde_json::Value> = tags
+            .iter()
+            .map(|(tag, pre, notes)| release_item(tag, *pre, notes))
+            .collect();
+        serde_json::to_string(&releases).expect("releases 序列化")
     }
 
     /// 主链成功：releases 列表解析出完整 outcome（notes + 多版本 pending）。
@@ -1666,66 +2058,410 @@ mod tests {
         assert!(inclusive.latest_is_prerelease);
     }
 
-    /// 主链非 2xx / 坏 JSON → Err（由调用方决定降级）。
+    /// 主链非 2xx / 坏 JSON → Err（由调用方决定降级）；原因分别是 Http 与 Parse。
     #[tokio::test]
     async fn main_chain_non_2xx_and_bad_json_return_err() {
         let (addr, _) = spawn_http_stub(vec![(404, "{}".to_string())]);
         let url = format!("http://{addr}/releases");
-        assert!(super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", false).await.is_err());
+        let err = super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", false)
+            .await
+            .expect_err("404 应失败");
+        assert_eq!(err.cause, super::MainChainCause::Http);
+        assert_eq!(err.to_string(), "GitHub API 返回 404 Not Found");
 
         let (addr2, _) = spawn_http_stub(vec![(200, "not json".to_string())]);
         let url2 = format!("http://{addr2}/releases");
-        assert!(super::check_via_github_api(&stub_client(), &url2, "o/r", "0.27.3", true).await.is_err());
+        let err = super::check_via_github_api(&stub_client(), &url2, "o/r", "0.27.3", true)
+            .await
+            .expect_err("坏 JSON 应失败");
+        assert_eq!(err.cause, super::MainChainCause::Parse);
+        assert!(err.to_string().starts_with("响应解析失败"), "{}", err);
+
+        // 连接被拒 → Unreachable（「主站不可达」）
+        let url3 = format!("http://{}/releases", closed_port());
+        let err = super::check_via_github_api(&stub_client(), &url3, "o/r", "0.27.3", false)
+            .await
+            .expect_err("连接被拒应失败");
+        assert_eq!(err.cause, super::MainChainCause::Unreachable);
     }
 
-    /// 镜像降级：latest.json 只判版本，notes 空、updates 空、degraded 未置位
-    /// （由 perform_update_check 统一置位）。
+    /// 限流判定：429 恒算；403 只在剩余额度为 0 时算（其它 403 是普通接口错误）。
     #[tokio::test]
-    async fn mirror_latest_json_reports_version_without_notes() {
+    async fn rate_limit_is_429_or_403_with_no_quota() {
+        use super::is_rate_limited;
+        use reqwest::header::{HeaderMap, HeaderValue};
+        use reqwest::StatusCode;
+
+        let headers = |value: &str| {
+            let mut map = HeaderMap::new();
+            map.insert("x-ratelimit-remaining", HeaderValue::from_str(value).unwrap());
+            map
+        };
+        assert!(is_rate_limited(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new()));
+        assert!(is_rate_limited(StatusCode::FORBIDDEN, &headers("0")));
+        assert!(!is_rate_limited(StatusCode::FORBIDDEN, &HeaderMap::new()));
+        assert!(!is_rate_limited(StatusCode::FORBIDDEN, &headers("12")));
+        assert!(!is_rate_limited(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &headers("0")
+        ));
+
+        // 403 + 额度为 0 经主链归为 RateLimited，而不是笼统的接口错误
+        let (addr, _) = spawn_http_stub_with(vec![(
+            403,
+            r#"{"message":"API rate limit exceeded"}"#.to_string(),
+            vec!["x-ratelimit-remaining: 0"],
+        )]);
+        let url = format!("http://{addr}/releases");
+        let err = super::check_via_github_api(&stub_client(), &url, "o/r", "0.27.3", false)
+            .await
+            .expect_err("限流应失败");
+        assert_eq!(err.cause, super::MainChainCause::RateLimited);
+        assert_eq!(err.to_string(), "GitHub API 返回 403 Forbidden");
+    }
+
+    /// 0.31.26：主链被限流 → 同一接口经代理重试拿到完整结果（说明、多版本列表、
+    /// 预发布标记俱全），不算降级，不再去拉 latest.json。
+    #[tokio::test]
+    async fn proxied_main_chain_recovers_full_result() {
+        use super::run_update_check;
+        let client = stub_client();
+        let (main_addr, main_paths) = spawn_http_stub_with(vec![(
+            403,
+            "{}".to_string(),
+            vec!["x-ratelimit-remaining: 0"],
+        )]);
+        let (proxy_addr, proxy_paths) = spawn_http_stub(vec![(
+            200,
+            releases_body(&[
+                ("v0.27.4", false, "经代理拿到的更新日志"),
+                ("v0.27.5-beta", true, "预发布说明"),
+                ("v0.27.3", false, "当前版本"),
+            ]),
+        )]);
+        let api_url = format!("http://{main_addr}/repos/o/r/releases?per_page=10");
+        let proxied_api = format!("http://{proxy_addr}/https://api.github.com/repos/o/r/releases?per_page=10");
+        let plan = test_plan(&client, api_url, vec![proxied_api], Vec::new());
+
+        let out = run_update_check(&plan, "o/r", "0.27.3", true).await;
+
+        assert_eq!(main_paths.lock().unwrap().len(), 1, "直连只试一次");
+        assert_eq!(
+            proxy_paths.lock().unwrap().as_slice(),
+            ["/https://api.github.com/repos/o/r/releases?per_page=10"],
+            "代理地址 = 代理前缀 + 原接口地址"
+        );
+        assert!(!out.degraded, "经代理恢复是全量结果，不是降级");
+        assert!(out.degraded_detail.is_none());
+        assert!(out.error.is_none());
+        assert!(out.has_update);
+        assert_eq!(out.latest_version, "0.27.5-beta", "包含预发布的语义与直连一致");
+        assert!(out.latest_is_prerelease);
+        // 最新版是版本号最高的 beta，说明取它的；正式版 0.27.4 的说明在待更新列表里
+        assert!(out.release_notes.contains("预发布说明"));
+        assert!(out.updates[1].notes.contains("经代理拿到的更新日志"));
+        let pending: Vec<&str> = out.updates.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(pending, ["0.27.5-beta", "0.27.4"]);
+        assert_eq!(out.recent_updates.len(), 3, "更新日志同样可用");
+    }
+
+    /// 0.31.26：代理重试逐个换源——第一个代理不转发 API（403），第二个可用。
+    #[tokio::test]
+    async fn proxied_main_chain_falls_through_to_next_proxy() {
+        use super::run_update_check;
+        let client = stub_client();
+        let (main_addr, _) = spawn_http_stub_with(vec![(
+            403,
+            "{}".to_string(),
+            vec!["x-ratelimit-remaining: 0"],
+        )]);
+        let (refusing_addr, refusing_paths) =
+            spawn_http_stub(vec![(403, "only github.com paths".to_string())]);
+        let (working_addr, _) = spawn_http_stub(vec![(200, releases_body(&[("v0.27.4", false, "说明")]))]);
+        let plan = test_plan(
+            &client,
+            format!("http://{main_addr}/repos/o/r/releases"),
+            vec![
+                format!("http://{refusing_addr}/https://api.github.com/repos/o/r/releases"),
+                format!("http://{working_addr}/https://api.github.com/repos/o/r/releases"),
+            ],
+            Vec::new(),
+        );
+
+        let out = run_update_check(&plan, "o/r", "0.27.3", false).await;
+
+        assert_eq!(refusing_paths.lock().unwrap().len(), 1);
+        assert!(!out.degraded);
+        assert!(out.has_update);
+        assert_eq!(out.latest_version, "0.27.4");
+    }
+
+    /// 0.31.26：主链与全部代理都连不上（连上不回包直到超时）→ 镜像 latest.json
+    /// 判出版本；降级详情如实记为「主站不可达 + 经代理」。清单里的 notes 不采用
+    /// ——降级语义固定为只判版本。
+    #[tokio::test]
+    async fn all_chains_unreachable_degrades_via_proxy_with_cause() {
+        use super::{DegradedInfo, MainChainCause, MirrorSource, run_update_check};
+        let client = stub_client();
         let latest = serde_json::json!({
             "version": "0.27.4",
             "notes": "镜像也有 notes，但降级语义固定不采用",
             "platforms": {},
         })
         .to_string();
-        let (addr, _) = spawn_http_stub(vec![(200, latest)]);
-        let candidates = vec![format!("http://{addr}/releases/latest/download/latest.json")];
+        let (mirror_addr, _) = spawn_http_stub(vec![(200, latest)]);
+        let plan = test_plan(
+            &client,
+            format!("http://{}/repos/o/r/releases", spawn_silent_stub()),
+            vec![format!(
+                "http://{}/https://api.github.com/repos/o/r/releases",
+                spawn_silent_stub()
+            )],
+            vec![proxied(format!("http://{mirror_addr}/latest.json"))],
+        );
 
-        let out = super::check_via_mirror_latest(&stub_client(), &candidates, "o/r", "0.27.3")
-            .await
-            .expect("镜像应成功");
+        let out = run_update_check(&plan, "o/r", "0.27.3", false).await;
+
+        assert!(out.degraded);
+        assert_eq!(
+            out.degraded_detail,
+            Some(DegradedInfo {
+                cause: MainChainCause::Unreachable,
+                via: MirrorSource::Proxy,
+            })
+        );
         assert!(out.has_update);
         assert_eq!(out.latest_version, "0.27.4");
         assert!(!out.latest_is_prerelease, "镜像清单是 latest，只代表正式版");
-        assert!(out.release_notes.is_empty(), "镜像降级不提供更新说明");
+        assert!(out.release_notes.is_empty(), "降级仍不提供更新说明");
         assert!(out.updates.is_empty(), "latest.json 无多版本列表");
-        assert!(!out.degraded, "degraded 由调用方置位");
         assert!(out.error.is_none());
     }
 
-    /// 镜像版本不高于当前 → 降级 + 无更新（不是失败）。
+    /// 0.31.26：主链被限流、代理不可用，清单由官方地址应答——原因是「限流」，
+    /// 来源是「官方」，不能再说成「主站不可达，经镜像检查」。
     #[tokio::test]
-    async fn mirror_latest_json_no_update_is_valid_outcome() {
+    async fn rate_limited_degrade_reports_cause_and_official_source() {
+        use super::{DegradedInfo, MainChainCause, MirrorSource, run_update_check};
+        let client = stub_client();
+        let (main_addr, _) = spawn_http_stub_with(vec![(
+            403,
+            "{}".to_string(),
+            vec!["x-ratelimit-remaining: 0"],
+        )]);
         let latest = serde_json::json!({"version": "0.27.3", "platforms": {}}).to_string();
-        let (addr, _) = spawn_http_stub(vec![(200, latest)]);
-        let candidates = vec![format!("http://{addr}/latest.json")];
+        let (mirror_addr, _) = spawn_http_stub(vec![(200, latest)]);
+        let plan = test_plan(
+            &client,
+            format!("http://{main_addr}/repos/o/r/releases"),
+            vec![format!(
+                "http://{}/https://api.github.com/repos/o/r/releases",
+                spawn_silent_stub()
+            )],
+            vec![official(format!("http://{mirror_addr}/releases/latest/download/latest.json"))],
+        );
 
-        let out = super::check_via_mirror_latest(&stub_client(), &candidates, "o/r", "0.27.3")
-            .await
-            .expect("版本可检查就是成功降级");
-        assert!(!out.has_update);
+        let out = run_update_check(&plan, "o/r", "0.27.3", false).await;
+
+        assert!(!out.has_update, "镜像版本不高于当前：降级 + 无更新（不是失败）");
         assert_eq!(out.latest_version, "0.27.3");
+        assert!(out.error.is_none());
+        assert_eq!(
+            out.degraded_detail,
+            Some(DegradedInfo {
+                cause: MainChainCause::RateLimited,
+                via: MirrorSource::Official,
+            })
+        );
     }
 
-    /// 镜像坏响应（缺 version）/ 全部不可达 → Err（检查失败，不报「已是最新」）。
+    /// 0.31.26：一个候选黑洞（连上不回包）只耗掉自己的时限，下一个候选照常应答。
+    #[tokio::test]
+    async fn silent_candidate_times_out_and_next_candidate_answers() {
+        use super::{MirrorSource, run_update_check};
+        let client = stub_client();
+        let (main_addr, _) = spawn_http_stub_with(vec![(
+            403,
+            "{}".to_string(),
+            vec!["x-ratelimit-remaining: 0"],
+        )]);
+        let latest = serde_json::json!({"version": "0.27.4", "platforms": {}}).to_string();
+        let (mirror_addr, _) = spawn_http_stub(vec![(200, latest)]);
+        let plan = test_plan(
+            &client,
+            format!("http://{main_addr}/repos/o/r/releases"),
+            Vec::new(),
+            vec![
+                proxied(format!("http://{}/latest.json", spawn_silent_stub())),
+                proxied(format!("http://{mirror_addr}/latest.json")),
+            ],
+        );
+
+        let started = std::time::Instant::now();
+        let out = run_update_check(&plan, "o/r", "0.27.3", false).await;
+        let elapsed = started.elapsed();
+
+        assert!(out.has_update, "黑洞候选之后仍拿到结果");
+        assert_eq!(out.latest_version, "0.27.4");
+        assert_eq!(out.degraded_detail.map(|d| d.via), Some(MirrorSource::Proxy));
+        assert!(
+            elapsed >= plan.timeouts.candidate,
+            "至少等满了黑洞候选的时限，实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < plan.timeouts.candidate * 3,
+            "没有按 client 的 5s 总超时干等，实际 {elapsed:?}"
+        );
+    }
+
+    /// 镜像清单的版本号必须是 semver：异常值不进界面，换下一个候选。
+    #[tokio::test]
+    async fn mirror_latest_json_with_invalid_version_is_skipped() {
+        use super::run_update_check;
+        let client = stub_client();
+        let (main_addr, _) = spawn_http_stub_with(vec![(
+            403,
+            "{}".to_string(),
+            vec!["x-ratelimit-remaining: 0"],
+        )]);
+        let (bad_addr, _) = spawn_http_stub(vec![(
+            200,
+            serde_json::json!({"version": "999.0.0.<img src=x onerror=alert(1)>", "platforms": {}})
+                .to_string(),
+        )]);
+        let (good_addr, _) = spawn_http_stub(vec![(
+            200,
+            serde_json::json!({"version": "0.27.4", "platforms": {}}).to_string(),
+        )]);
+        let plan = test_plan(
+            &client,
+            format!("http://{main_addr}/repos/o/r/releases"),
+            Vec::new(),
+            vec![
+                proxied(format!("http://{bad_addr}/latest.json")),
+                proxied(format!("http://{good_addr}/latest.json")),
+            ],
+        );
+
+        let out = run_update_check(&plan, "o/r", "0.27.3", false).await;
+
+        assert!(out.has_update);
+        assert_eq!(out.latest_version, "0.27.4", "非法版本号被跳过");
+    }
+
+    /// 全部候选失败才报检查失败，且不报「已是最新」。
     #[tokio::test]
     async fn mirror_all_fail_returns_err_not_latest() {
-        // 缺 version 字段 + 桩关闭后连接失败：全部候选失败 → Err（不报「已是最新」）
-        let (addr, _) = spawn_http_stub(vec![(200, r#"{"notes":"no version"}"#.to_string())]);
-        let base = format!("http://{addr}");
-        let candidates = (0..2).map(|i| format!("{base}/mirror{i}/latest.json")).collect::<Vec<_>>();
-        let _ = super::check_via_mirror_latest(&stub_client(), &candidates, "o/r", "0.27.3")
+        use super::run_update_check;
+        let client = stub_client();
+        // 缺 version 字段 + 候选连上不回包：全部候选失败
+        let (bad_addr, _) = spawn_http_stub(vec![(200, r#"{"notes":"no version"}"#.to_string())]);
+        let plan = test_plan(
+            &client,
+            format!("http://{}/repos/o/r/releases", closed_port()),
+            Vec::new(),
+            vec![
+                proxied(format!("http://{bad_addr}/mirror0/latest.json")),
+                proxied(format!("http://{}/mirror1/latest.json", spawn_silent_stub())),
+            ],
+        );
+
+        let out = run_update_check(&plan, "o/r", "0.27.3", false).await;
+
+        let err = out.error.expect("坏响应 + 连接失败必须整体失败，不得报「已是最新」");
+        assert!(!out.has_update);
+        assert!(err.contains("镜像亦不可达"), "{err}");
+        assert!(out.degraded_detail.is_none(), "检查失败不是降级");
+    }
+
+    /// 生产候选展开：API 重试只含「代理前缀 + 接口地址」，latest.json 候选 =
+    /// 官方清单 + 全部代理。不断言顺序——它随「国内镜像优先」偏好（进程级状态）变。
+    #[test]
+    fn production_plan_covers_proxies_and_official_manifest() {
+        let client = stub_client();
+        let api_url = "https://api.github.com/repos/o/r/releases?per_page=10";
+        let plan = CheckPlan::production(&client, api_url, "o/r");
+
+        assert_eq!(plan.proxied_api_urls.len(), 3, "{:?}", plan.proxied_api_urls);
+        for url in &plan.proxied_api_urls {
+            assert!(url.starts_with("https://") && url.ends_with(api_url), "{url}");
+            assert_ne!(url, api_url, "直连那一次不在重试列表里");
+        }
+
+        let official: Vec<&str> = plan
+            .manifest_urls
+            .iter()
+            .filter(|c| c.source == MirrorSource::Official)
+            .map(|c| c.url.as_str())
+            .collect();
+        assert_eq!(
+            official,
+            ["https://github.com/o/r/releases/latest/download/latest.json"]
+        );
+        let proxies: Vec<&ManifestCandidate> = plan
+            .manifest_urls
+            .iter()
+            .filter(|c| c.source == MirrorSource::Proxy)
+            .collect();
+        assert_eq!(proxies.len(), 3);
+        for candidate in proxies {
+            assert!(candidate.url.ends_with("/releases/latest/download/latest.json"), "{}", candidate.url);
+        }
+    }
+
+    /// 真实网络验证（默认跳过）。维护 `mirrors::GH_PROXY_HOSTS` 时手动跑：
+    /// `cargo test --bin blink real_network_sources -- --ignored`
+    /// 按生产地址展开逐个实连，断言至少一个代理能转发 GitHub API、至少一个
+    /// latest.json 候选可用；失败信息里带每个候选的结果。
+    #[tokio::test]
+    #[ignore = "依赖真实网络与第三方代理"]
+    async fn real_network_sources_still_serve_update_data() {
+        let client = crate::infra::net::client(crate::infra::net::RequestCategory::Update);
+        let repo_path = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/");
+        let api_url = format!("https://api.github.com/repos/{repo_path}/releases?per_page=10");
+        let plan = CheckPlan::production(&client, &api_url, repo_path);
+
+        // 版本取一个必低于线上最新版的值，拿到结果即说明接口数据可用
+        let mut api: Vec<(String, Result<(), String>)> = Vec::new();
+        for url in &plan.proxied_api_urls {
+            let result = super::check_via_github_api(&client, url, repo_path, "0.0.1", false)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            api.push((url.clone(), result));
+        }
+        assert!(
+            api.iter().any(|(_, result)| result.is_ok()),
+            "没有代理能转发 GitHub API：{api:#?}"
+        );
+
+        let (latest, _) = super::check_via_mirror_latest(&plan, repo_path, "0.0.1")
             .await
-            .expect_err("坏响应 + 连接失败必须整体失败，不得报「已是最新」");
+            .expect("没有可用的 latest.json 候选");
+        assert!(!latest.latest_version.is_empty());
+    }
+
+    /// 经代理转发的 API 响应属于不可信输入：版本号只收 semver 字符集，
+    /// 页面链接只收 github.com 的 https 地址。
+    #[test]
+    fn release_entry_rejects_unsafe_version_and_foreign_links() {
+        let entry = |tag: &str, url: &str| {
+            serde_json::json!({"tag_name": tag, "prerelease": false, "body": "说明", "html_url": url})
+        };
+
+        assert!(super::release_entry(&entry("v0.27.4", "https://github.com/o/r/releases/tag/v0.27.4")).is_some());
+        assert!(super::release_entry(&entry("v0.28.0-beta.1", "")).is_some(), "版本号合法即可");
+        assert!(
+            super::release_entry(&entry("v999.0.0.<img src=x onerror=alert(1)>", "https://github.com/o/r")).is_none(),
+            "带 HTML 元字符的版本号整条丢弃"
+        );
+        assert!(super::release_entry(&entry("", "https://github.com/o/r")).is_none());
+
+        let link = |url: &str| super::release_entry(&entry("v0.27.4", url)).unwrap().release_url;
+        assert_eq!(link("https://github.com/o/r/releases/tag/v0.27.4"), "https://github.com/o/r/releases/tag/v0.27.4");
+        assert_eq!(link("https://evil.example/phishing"), "", "非 github.com 的链接不进界面");
+        assert_eq!(link("http://github.com/o/r/releases"), "", "必须 https");
+        assert_eq!(link("https://github.com.evil.example/"), "", "host 必须恰好是 github.com");
+        assert_eq!(link("javascript:alert(1)"), "");
     }
 }

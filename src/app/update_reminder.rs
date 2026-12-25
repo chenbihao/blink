@@ -320,18 +320,25 @@ pub(crate) fn check_result_items(
         } else {
             format!("发现新版本 {}", outcome.latest_version)
         };
-        // 0.27.4：镜像降级（主站不可达、镜像判出版本）时说明不可用，如实标注
-        let desc = match (en, outcome.degraded) {
-            (true, true) => "Press Enter to view update details (release notes unavailable; checked via mirror)",
-            (true, false) => "Press Enter to view update details",
-            (false, true) => "回车查看更新内容（更新说明暂不可用，经镜像检查）",
-            (false, false) => "回车查看更新内容",
+        // 0.27.4：镜像降级（主站不可达、镜像判出版本）时说明不可用，如实标注；
+        // 0.31.26：原因与来源按实际降级详情出，限流不再说成「主站不可达」
+        let desc = match (en, degraded_detail(outcome)) {
+            (true, None) => "Press Enter to view update details".to_string(),
+            (true, Some(d)) => format!(
+                "Press Enter to view update details (release notes unavailable; {})",
+                degraded_source_en(d)
+            ),
+            (false, None) => "回车查看更新内容".to_string(),
+            (false, Some(d)) => format!(
+                "回车查看更新内容（更新说明暂不可用，{}）",
+                degraded_source_zh(d)
+            ),
         };
         // settings kind = 纯 UI 导航（Interaction 层协议，不伪装 Capability），
         // payload = 目标 tab（后端命令带白名单校验）
         return vec![item(
             name,
-            desc,
+            &desc,
             "download",
             false,
             vec![serde_json::json!({"kind": "settings", "payload": "about"})],
@@ -342,19 +349,77 @@ pub(crate) fn check_result_items(
     } else {
         format!("已是最新版本（{}）", outcome.current_version)
     };
-    let desc = match (en, outcome.degraded) {
-        (true, true) => "Checked via mirror; release notes unavailable",
-        (true, false) => "Latest release on GitHub",
-        (false, true) => "经镜像检查（主站不可达），更新说明暂不可用",
-        (false, false) => "GitHub 最新发布版本",
+    let desc = match (en, degraded_detail(outcome)) {
+        (true, None) => "Latest release on GitHub".to_string(),
+        (true, Some(d)) => format!(
+            "{}; release notes unavailable",
+            capitalize(&degraded_source_en(d))
+        ),
+        (false, None) => "GitHub 最新发布版本".to_string(),
+        (false, Some(d)) => format!("{}，更新说明暂不可用", degraded_source_zh(d)),
     };
     vec![item(
         name,
-        desc,
+        &desc,
         "check",
         false,
         vec![serde_json::json!({"kind": "copy", "payload": outcome.current_version})],
     )]
+}
+
+/// 降级详情；`degraded = true` 却没有详情的结果按最初的语义兜底
+/// （主站不可达、经镜像检查）。
+fn degraded_detail(
+    outcome: &crate::app::commands::UpdateCheckOutcome,
+) -> Option<crate::app::commands::DegradedInfo> {
+    outcome.degraded_detail.or(outcome.degraded.then_some(
+        crate::app::commands::DegradedInfo {
+            cause: crate::app::commands::MainChainCause::Unreachable,
+            via: crate::app::commands::MirrorSource::Proxy,
+        },
+    ))
+}
+
+/// 「经镜像检查（主站不可达）」/「读取更新清单（接口被限流）」。
+fn degraded_source_zh(d: crate::app::commands::DegradedInfo) -> String {
+    use crate::app::commands::{MainChainCause, MirrorSource};
+    let via = match d.via {
+        MirrorSource::Proxy => "经镜像检查",
+        MirrorSource::Official => "读取更新清单",
+    };
+    let cause = match d.cause {
+        MainChainCause::Unreachable => "主站不可达",
+        MainChainCause::RateLimited => "接口被限流",
+        MainChainCause::Http => "接口返回异常",
+        MainChainCause::Parse => "接口响应异常",
+    };
+    format!("{via}（{cause}）")
+}
+
+/// "checked via mirror: GitHub unreachable" /
+/// "checked from the update manifest: GitHub API rate-limited"（句中小写）。
+fn degraded_source_en(d: crate::app::commands::DegradedInfo) -> String {
+    use crate::app::commands::{MainChainCause, MirrorSource};
+    let via = match d.via {
+        MirrorSource::Proxy => "checked via mirror",
+        MirrorSource::Official => "checked from the update manifest",
+    };
+    let cause = match d.cause {
+        MainChainCause::Unreachable => "GitHub unreachable",
+        MainChainCause::RateLimited => "GitHub API rate-limited",
+        MainChainCause::Http => "GitHub API error",
+        MainChainCause::Parse => "GitHub API response invalid",
+    };
+    format!("{via}: {cause}")
+}
+
+/// 首字母大写（按字符处理，不切字节）。
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 // ── 后台静默检查任务 ────────────────────────────────────────────────────────
@@ -515,6 +580,7 @@ mod tests {
             recent_updates: Vec::new(),
             error: None,
             degraded: false,
+            degraded_detail: None,
         };
         let zh = check_result_items(&ok_latest, "zh");
         assert_eq!(zh.len(), 1);
@@ -549,6 +615,63 @@ mod tests {
             zh[0]["actions"].as_array().map(Vec::len),
             Some(0),
             "错误行不带动作（前端 isError 拦截激活）"
+        );
+    }
+
+    /// 0.31.26：降级条目按实际原因与来源出文案——限流 + 官方清单不再说成
+    /// 「主站不可达，经镜像检查」；没有详情的降级结果按最初语义兜底。
+    #[test]
+    fn check_result_items_degraded_copy_follows_detail() {
+        use crate::app::commands::{DegradedInfo, MainChainCause, MirrorSource, UpdateCheckOutcome};
+
+        let base = UpdateCheckOutcome {
+            has_update: true,
+            current_version: "0.26.20".into(),
+            latest_version: "0.26.21".into(),
+            error: None,
+            degraded: true,
+            degraded_detail: Some(DegradedInfo {
+                cause: MainChainCause::RateLimited,
+                via: MirrorSource::Official,
+            }),
+            ..Default::default()
+        };
+        let zh = check_result_items(&base, "zh");
+        assert_eq!(
+            zh[0]["description"],
+            "回车查看更新内容（更新说明暂不可用，读取更新清单（接口被限流））"
+        );
+        let en = check_result_items(&base, "en");
+        assert_eq!(
+            en[0]["description"],
+            "Press Enter to view update details (release notes unavailable; checked from the update manifest: GitHub API rate-limited)"
+        );
+
+        let unreachable = UpdateCheckOutcome {
+            has_update: false,
+            degraded_detail: Some(DegradedInfo {
+                cause: MainChainCause::Unreachable,
+                via: MirrorSource::Proxy,
+            }),
+            ..base.clone()
+        };
+        assert_eq!(
+            check_result_items(&unreachable, "zh")[0]["description"],
+            "经镜像检查（主站不可达），更新说明暂不可用"
+        );
+        assert_eq!(
+            check_result_items(&unreachable, "en")[0]["description"],
+            "Checked via mirror: GitHub unreachable; release notes unavailable"
+        );
+
+        let legacy = UpdateCheckOutcome {
+            degraded_detail: None,
+            ..unreachable.clone()
+        };
+        assert_eq!(
+            check_result_items(&legacy, "zh")[0]["description"],
+            "经镜像检查（主站不可达），更新说明暂不可用",
+            "degraded 却没有详情：按最初语义兜底"
         );
     }
 }

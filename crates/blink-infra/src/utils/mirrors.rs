@@ -4,9 +4,9 @@
 //! - **HuggingFace**（`huggingface.co`）：`BLINK_HF_ENDPOINT` 自建端点 → 主站 →
 //!   hf-mirror.com 整站镜像（URL 路径同构，仅换 host）。
 //! - **GitHub release 资产**（`github.com/{owner}/{repo}/releases/download/...`）：
-//!   主站 → ghfast.top / gh-proxy.com / ghproxy.net 前缀式加速代理
-//!   （2026-09 实测均可返回真实资产内容；社区代理，可用性随时间波动，
-//!   逐个降级、全部失败才报错）。
+//!   主站 → gh-proxy.com / gh-proxy.org / ghproxy.net 前缀式加速代理
+//!   （2026-12 实测均可返回真实资产内容且与主站字节一致；社区代理，可用性
+//!   随时间波动，逐个降级、全部失败才报错）。
 //! - **raw.githubusercontent 文件**：主站 → cdn/fastly.jsdelivr.net
 //!   （路径改写 `{owner}/{repo}@{branch}/{path}`；2026-09 实测字节一致）。
 //!
@@ -33,9 +33,13 @@ const GH_RELEASE_PREFIX: &str = "https://github.com/";
 /// release 下载路径中段（`{owner}/{repo}/releases/download/{tag}/{file}`）。
 const GH_RELEASE_MID: &str = "/releases/download/";
 /// GitHub release 加速代理（前缀式：`{proxy}/{完整原链}`）。
+/// 顺序即降级顺序。ghproxy.net 排最后：2026-12-25 本机实测取 latest.json，
+/// gh-proxy.com 1.3s / gh-proxy.org 0.9s / ghproxy.net 4.3s。
+/// ghfast.top 已移出：同期实测 TLS 握手恒失败，留在表里只会让每次检查与
+/// 下载先撞一次死站（0.31.26）。
 const GH_PROXY_HOSTS: &[&str] = &[
-    "https://ghfast.top",
     "https://gh-proxy.com",
+    "https://gh-proxy.org",
     "https://ghproxy.net",
 ];
 
@@ -394,7 +398,7 @@ mod tests {
         assert_eq!(c[0].kind, CandidateKind::Official);
         assert_eq!(
             c[1].url,
-            "https://ghfast.top/https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-win-x64-1.19.2.zip"
+            "https://gh-proxy.com/https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-win-x64-1.19.2.zip"
         );
         // 每个代理都是完整原链拼接
         for (proxy, cand) in GH_PROXY_HOSTS.iter().zip(c.iter().skip(1)) {
@@ -413,7 +417,7 @@ mod tests {
         assert_eq!(c[0].url, endpoint);
         assert_eq!(
             c[1].url,
-            format!("https://ghfast.top/{endpoint}")
+            format!("https://gh-proxy.com/{endpoint}")
         );
         for (proxy, cand) in GH_PROXY_HOSTS.iter().zip(c.iter().skip(1)) {
             assert_eq!(cand.url, format!("{proxy}/{endpoint}"));
@@ -482,7 +486,7 @@ mod tests {
         let github = "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.7z";
         let combined = combine_candidates_with_preference(&[gyan, github], true);
         assert_eq!(combined.len(), 5, "去重后 1+4 个候选");
-        assert!(combined[0].url.starts_with("https://ghfast.top/"), "镜像优先时代理在前");
+        assert!(combined[0].url.starts_with("https://gh-proxy.com/"), "镜像优先时代理在前");
         assert_eq!(combined[0].kind, CandidateKind::Proxy);
         assert_eq!(combined[3], DownloadCandidate::new(gyan, CandidateKind::Official));
         assert_eq!(combined[4], DownloadCandidate::new(github, CandidateKind::Official));

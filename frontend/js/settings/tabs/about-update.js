@@ -37,7 +37,7 @@ export function installArgs(result) {
  */
 export function statusLine(r, {includePrerelease = false} = {}) {
     // 镜像清单只代表正式版：包含预发布的检查降级后要如实说明预发布部分没查到
-    const hints = (r.degraded ? t("about.update.degraded") : "")
+    const hints = (r.degraded ? degradedHint(r) : "")
         + (r.degraded && includePrerelease ? t("about.update.prerelease_unchecked") : "");
     if (r.has_update) {
         // 间距跟着标签词条走：中文全角括号后不留空，英文词条首尾带空格；
@@ -47,4 +47,23 @@ export function statusLine(r, {includePrerelease = false} = {}) {
     }
     const scope = includePrerelease ? t("about.update.inclusive_tag") : "";
     return {text: `已是最新版本（${r.current_version}${scope}）${hints}`, url: ""};
+}
+
+/**
+ * 降级提示：按后端报出的原因与来源组合（0.31.26）。限流、接口异常不再一律说成
+ * 「主站不可达」；清单由官方地址应答时不说「经镜像检查」。缺字段的旧结果按最初
+ * 的语义兜底（主站不可达、经镜像检查）。
+ * @param {object} r check_update 结果（degraded 为 true）；`degraded_cause` 取
+ *   unreachable / rate_limited / http / parse，`degraded_via` 取 official / proxy
+ * @returns {string}
+ */
+export function degradedHint(r) {
+    const cause = r.degraded_cause === "rate_limited" ? "rate_limited"
+        : ["http", "parse"].includes(r.degraded_cause) ? "error"
+        : "unreachable";
+    const via = r.degraded_via === "official" ? "manifest" : "mirror";
+    return t("about.update.degraded", {
+        cause: t(`about.update.degraded.${cause}`),
+        via: t(`about.update.via.${via}`),
+    });
 }

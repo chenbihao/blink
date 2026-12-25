@@ -18,7 +18,7 @@ import {t} from "../../i18n/index.js";
 import {navigateSettings} from "../navigation.js";
 import {saveConfig} from "../../shared/config-keys.js";
 import {initDeveloperMode} from '../developer-mode.js';
-import {checkArgs, installArgs, statusLine} from "./about-update.js";
+import {checkArgs, degradedHint, installArgs, statusLine} from "./about-update.js";
 
 /**
  * 初始化关于 Tab
@@ -394,18 +394,24 @@ function renderCheckResult(r, {includePrerelease = lastCheckInclusive} = {}) {
         notesMode = null;
     } else {
         const {text, url} = statusLine(r, {includePrerelease});
+        // 状态行按 DOM 构建：版本号等后端字段只进文本节点，不经 innerHTML 拼接
+        // （0.31.26：检查结果可能来自经第三方代理转发的数据）
+        updateEl.textContent = text;
         if (r.has_update) {
             // .external-link + data-url 走统一外链委托（外部浏览器打开）；
             // .about-update-link 套用项目统一超链样式（accent 色）
-            const link = url
-                ? ` · <a href="#" class="external-link about-update-link" data-url="${url}">查看</a>`
-                : "";
-            updateEl.innerHTML = `${text}${link}`;
+            if (url) {
+                const link = document.createElement("a");
+                link.href = "#";
+                link.className = "external-link about-update-link";
+                link.dataset.url = url;
+                link.textContent = "查看";
+                updateEl.append(" · ", link);
+            }
             if (installBtn) installBtn.hidden = false;
             renderUpdateNotes(notesEl, r);
             notesMode = "pending";
         } else {
-            updateEl.textContent = text;
             notesMode = null;
         }
     }
@@ -460,7 +466,10 @@ function renderUpdateNotes(notesEl, r) {
                 prerelease: !!r.latest_is_prerelease}]
             : [];
     if (!updates.length) {
-        notesEl.textContent = t("about.update.no_notes");
+        // 降级时说明是「拿不到」而不是「这一版没写」，不能落到 no_notes 误导
+        notesEl.textContent = r.degraded
+            ? t("about.update.notes_unavailable_hint")
+            : t("about.update.no_notes");
         notesEl.hidden = false;
         return;
     }
@@ -495,7 +504,7 @@ function renderRecentNotes(notesEl, r) {
     }
     const recent = recentEntries(r);
     if (!recent.length) {
-        notesEl.textContent = r.degraded ? t("about.update.degraded") : t("about.update.no_notes");
+        notesEl.textContent = r.degraded ? degradedHint(r) : t("about.update.no_notes");
         notesEl.hidden = false;
         return;
     }
