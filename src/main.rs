@@ -822,7 +822,8 @@ fn setup_app(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
 
     // 主窗口启动即隐藏；注册焦点事件
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
+        // 只收原生窗口：此刻页面尚未加载，WebView 留给就绪后的延迟挂起先完成首屏渲染。
+        let _ = w.hide(); // native-only visibility
         // 拦截 Alt+Space 系统菜单 + 启用系统级圆角（Win11+ DWM）
         if let Ok(hwnd) = w.hwnd() {
             // hwnd 来自 Tauri(windows 0.61)，转成本项目依赖的 windows 0.62 HWND

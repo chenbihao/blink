@@ -18,6 +18,7 @@ use tauri::Manager;
 
 use crate::app::command_error::CommandError;
 use crate::app::plugin_surface;
+use crate::infra::platform::window::WindowVisibility;
 use crate::domain::capability::{
     CapabilityRegistry, CapabilityResult, InvocationOrigin, InvokeContext, RuntimeCapabilities,
 };
@@ -245,7 +246,7 @@ pub async fn plugin_page_close(
     plugin_surface::page_session(&surface, &app, &window, &engine, &plugin_id)
         .map_err(|e| CommandError::new("permission_denied", e, false))?;
     window
-        .hide()
+        .hide_with_webview()
         .map_err(|e| CommandError::new("internal", format!("隐藏窗口失败: {e}"), true))
 }
 

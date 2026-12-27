@@ -55,6 +55,11 @@ mod paste;
 #[cfg(target_os = "windows")]
 pub use paste::PasteTarget;
 
+// 0.31.27：窗口显隐与 WebView 可见性同步（只依赖 Tauri API，不限平台）。
+mod visibility;
+
+pub use visibility::{WindowVisibility, suspend_hidden_webview_when_settled};
+
 #[cfg(target_os = "windows")]
 pub use windows::{
     ChatCloseCallback, ChatPrefillAttachment, ChatPrefillData, ImageEditorInit, PinImage, PinReplace, PinTranslate,

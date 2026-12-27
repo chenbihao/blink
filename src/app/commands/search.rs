@@ -65,8 +65,9 @@ pub fn hide_window(app: tauri::AppHandle, expected_revision: Option<u64>) {
 /// 隐藏设置窗口（供设置页的 ESC 调用）。
 #[tauri::command]
 pub fn hide_settings_window(app: tauri::AppHandle) {
+    use crate::infra::platform::window::WindowVisibility;
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.hide();
+        let _ = win.hide_with_webview();
         tracing::debug!("hide_settings_window: 隐藏设置窗口");
     }
 }

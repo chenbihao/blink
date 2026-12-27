@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use blink_infra::platform::window;
+use blink_infra::platform::window::WindowVisibility;
 
 use crate::domain::plugin::{PluginEngine, PluginHandle};
 
@@ -276,7 +277,7 @@ pub fn open_plugin_page(
             // 派发 null（空唤起信号，页面据此重置为新会话，不遗留旧查询文本）。
             surface.deliver_payload(&label, payload.unwrap_or(serde_json::Value::Null));
             let _ = win.unminimize();
-            win.show().map_err(|e| format!("显示插件窗口失败: {e}"))?;
+            win.show_with_webview().map_err(|e| format!("显示插件窗口失败: {e}"))?;
             window::clamp_to_work_area(&win);
             win.set_focus()
                 .map_err(|e| format!("聚焦插件窗口失败: {e}"))?;
@@ -366,7 +367,7 @@ pub fn open_plugin_page(
                 if !window::is_app_exiting() {
                     api.prevent_close();
                     if let Some(w) = app_clone.get_webview_window(&label_for_close) {
-                        let _ = w.hide();
+                        let _ = w.hide_with_webview();
                     }
                 }
             }

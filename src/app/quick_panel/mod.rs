@@ -13,6 +13,7 @@ use blink_domain::quick_panel::{
     Confidence, Edit, PinCandidate, ShortcutTarget, Target, display_title, same_kind, shell_app_path,
 };
 use blink_infra::platform::hotkey::get_latest_ui_state;
+use blink_infra::platform::window::WindowVisibility;
 use blink_infra::platform::shell::read_shortcut_target;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -365,7 +366,7 @@ async fn show(
         }
         let window = app.get_webview_window(LABEL).ok_or("window_missing")?;
         if !window.is_visible().unwrap_or(false) {
-            window.show().map_err(|e| e.to_string())?;
+            window.show_with_webview().map_err(|e| e.to_string())?;
         }
         if let Err(error) = window.set_always_on_top(false) {
             tracing::warn!(epoch, %error, "quick panel failed to reset temporary foreground");
@@ -599,7 +600,7 @@ fn hide_window(app: &AppHandle) {
     save_geometry(app, true);
     crate::app::commands::hide_context_menu_for_owner(app, LABEL);
     if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.hide();
+        let _ = window.hide_with_webview();
         if let Err(error) = window.set_always_on_top(false) {
             tracing::warn!(%error, "quick panel failed to clear temporary foreground");
         }

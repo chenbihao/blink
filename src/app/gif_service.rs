@@ -27,6 +27,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use blink_domain::gif::Timeline;
 use blink_infra::event_names::EventNames;
+use blink_infra::platform::window::WindowVisibility;
 use blink_infra::gif::{
     self as infra_gif, CaptureCommand, CaptureCtl, CaptureOutcome, EncodeFrame, EncodePlan,
     SessionMeta, SpoolReader, SpoolWriter, spawn_pipeline,
@@ -1092,7 +1093,7 @@ pub fn open_editor(app: &AppHandle, session_id: &str) -> bool {
             if created {
                 bind_editor_lifecycle(app, &win);
             }
-            let _ = win.show();
+            let _ = win.show_with_webview();
             let _ = win.set_focus();
             let _ = app.emit_to(
                 EDITOR_LABEL,
@@ -1125,7 +1126,7 @@ pub fn open_editor_entry(app: &AppHandle) {
     match current {
         Some(session_id) => {
             if let Some(win) = app.get_webview_window(EDITOR_LABEL) {
-                let _ = win.show();
+                let _ = win.show_with_webview();
                 let _ = win.set_focus();
                 let _ = app.emit_to(
                     EDITOR_LABEL,
@@ -1180,7 +1181,7 @@ pub fn open_editor_home(app: &AppHandle) -> GifResult<()> {
             if created {
                 bind_editor_lifecycle(app, &win);
             }
-            win.show()
+            win.show_with_webview()
                 .map_err(|e| GifServiceError::EditorWindow(e.to_string()))?;
             if let Err(error) = win.set_focus() {
                 tracing::warn!(%error, "录制编辑器首页聚焦失败");

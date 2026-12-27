@@ -4,7 +4,7 @@
 
 > 📖 **文档入口**：[docs/README.md](docs/README.md)（文档体系总览）→ [docs/product.md](docs/product.md)（产品是什么、为什么）→ [docs/specs/](docs/specs/)（怎么做·铁则）→ [docs/phases/](docs/phases/)（各版做了什么）。
 
-更新时间 20261126
+更新时间 20261227
 
 ---
 
@@ -94,6 +94,7 @@ cargo test -p blink-domain-stt
 | 事件名常量化 / invoke 路径收敛 | [spec-backend.md §五/§六](docs/specs/spec-backend.md) |
 | 数据存储（SQLite 四库） | [spec-backend.md §七](docs/specs/spec-backend.md) |
 | 前端 CSS 七层 / token / 主题 / 图标 / 视觉交互铁则 | [spec-frontend.md](docs/specs/spec-frontend.md) |
+| 窗口显隐与 WebView 挂起（隐藏窗口不空转、隐藏页的 rAF 语义、显隐源码守卫） | [spec-frontend.md §1.4](docs/specs/spec-frontend.md) |
 | 分层架构 / 四域 / Capability·Interaction·ResultAction / 信任边界 | [spec-architecture.md](docs/specs/spec-architecture.md) |
 
 **仍在本文件有效的通用工作铁则**：

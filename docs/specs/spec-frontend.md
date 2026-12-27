@@ -53,6 +53,7 @@
 - **窗口级初始化只执行一次**：`on_window_event`、系统菜单拦截、圆角等初始化必须收敛到统一创建成功钩子，或使用幂等 `ensure_*`；不得依赖“必定由预热创建”或“必定由用户路径创建”的分支假设
 - **settings 特殊初始化**：`strip_window_border` + `enable_rounded_corners` 必须纳入统一创建成功钩子或幂等 `ensure_*`，预热创建与用户 fallback 创建不得产生不同外观
 - **内存预算**：8 个预热窗口 + 动态便签，常驻内存 < 300MB（WebView2 每窗口 ~10-20MB）
+- **隐藏即挂起 WebView（0.31.27）**：窗口显隐一律经 `WindowVisibility` 的 `show_with_webview` / `hide_with_webview`，禁止直接调窗口的 `show()` / `hide()`——那只切原生窗口，WebView2 仍按前台页满帧率渲染，隐藏窗口里残留一个动画就持续占 GPU（`src/arch_guard.rs` 有源码守卫）。页面加载完成 1.5 秒后仍隐藏的窗口由宿主自动挂起 WebView：隐藏时页面 `visibilityState` 为 `hidden`，`requestAnimationFrame`、`ResizeObserver` 与渲染事件不再派发，定时器按后台页节流，Tauri 事件与 `eval` 不受影响。依赖前端监听器的流程不得假设隐藏窗口里 rAF 会执行；确需只动原生窗口的调用在行尾标注 `native-only visibility` 并写明原因。取舍见 [0.31 §5.27](../phases/0.31-content-actions.md)
 
 **插件主题注入**：宿主提供完整 tokens → 有效主题 → 公共页面基础样式；`auto` 须解析为实际主题，资产缺失须有明确失败/主题回退，禁止输出不存在的 auto.css。开发与发布模式分别验证资产可达性；页面与桥接权限边界见 spec-architecture §A7.5。
 

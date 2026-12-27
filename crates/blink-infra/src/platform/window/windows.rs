@@ -276,6 +276,7 @@ pub fn get_pin_snapshot(label: &str) -> Option<PinSnapshot> {
     active_pins().lock().unwrap().get(label).cloned()
 }
 
+use super::visibility::WindowVisibility;
 use crate::event_names::EventNames;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 use tokio::time::sleep;
@@ -572,6 +573,8 @@ pub fn mark_window_page_ready(app: &AppHandle, label: &str) {
         pending = pending.is_some(),
         "window lifecycle: Ready"
     );
+    // 预热窗口从不显示，没有 hide 可供挂钩：页面就绪后仍隐藏的，由这里收尾挂起 WebView。
+    super::visibility::suspend_hidden_webview_when_settled(app, &label);
     if let Some(pending) = pending {
         // hide/cancel 或更新的唤起可能在 Finished 回调期间使旧动作过期。
         let still_current = window_ready_states()
@@ -944,7 +947,7 @@ pub fn show_main_window_with_placement(
     tracing::trace!(grace_ms, "show_main_window: show + set_focus");
     // 0.19 修正：show 失败时不能写 Visible——内部状态不能在窗口根本没显示时
     // 被写成 Visible，否则输入状态机误判窗口可见、watchdog 不隐藏。
-    if let Err(error) = win.show() {
+    if let Err(error) = win.show_with_webview() {
         tracing::warn!(%error, "show_main_window: 主窗口 show 失败，保持 Hidden");
         return Err(format!("主窗口 show 失败: {error}"));
     }
@@ -991,7 +994,7 @@ pub fn hide_main_if_current(app: &AppHandle, revision: u64, reason: &str) -> Opt
 fn hide_with_revision(app: &AppHandle, reason: &str) -> Option<u64> {
     let mut hidden = None;
     if let Some(win) = app.get_webview_window("main") {
-        match win.hide() {
+        match win.hide_with_webview() {
             Ok(()) => {
                 tracing::debug!(reason, "hide: state -> HIDDEN");
                 let revision = transition_visibility(false);
@@ -1005,7 +1008,7 @@ fn hide_with_revision(app: &AppHandle, reason: &str) -> Option<u64> {
     }
     // 主窗口隐藏时联动隐藏右键菜单（保留窗口供下次复用）
     if let Some(menu_win) = app.get_webview_window("context-menu") {
-        let _ = menu_win.hide();
+        let _ = menu_win.hide_with_webview();
     }
     hidden
 }
@@ -1880,7 +1883,7 @@ pub fn show_chat_window(
                     (cb.0)(&app_clone);
                 }
                 if let Some(w) = app_clone.get_webview_window("chat") {
-                    let _ = w.hide();
+                    let _ = w.hide_with_webview();
                 }
                 tracing::debug!("chat window: CloseRequested → prevent_close + hide");
             }
@@ -1890,7 +1893,7 @@ pub fn show_chat_window(
     // 每次显示时居中到当前屏幕（与主窗口行为一致）
     let _ = win.center();
     // show 失败：回滚 pending 后返回错误
-    if let Err(e) = win.show() {
+    if let Err(e) = win.show_with_webview() {
         if let Some(rev) = prefill_rev {
             clear_chat_prefill(rev);
         }
@@ -1927,7 +1930,7 @@ pub fn show_chat_window(
 /// 若窗口不存在则 no-op。
 pub fn hide_chat_window_primitive(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("chat") {
-        let _ = win.hide();
+        let _ = win.hide_with_webview();
         tracing::debug!("chat window: 已隐藏");
     }
 }
@@ -2032,7 +2035,7 @@ pub fn show_content_editor_window(app: &AppHandle) -> Result<(), String> {
 
     // 复用窗口可能被 hide 了，需要重新 show；新窗口已 visible(true) 创建
     if !is_new {
-        win.show().map_err(|e| format!("显示编辑器窗口失败: {e}"))?;
+        win.show_with_webview().map_err(|e| format!("显示编辑器窗口失败: {e}"))?;
     }
     let _ = win.unminimize();
     clamp_to_work_area(&win);
@@ -2084,13 +2087,13 @@ pub fn show_theme_debug_window(app: &AppHandle) -> Result<(), String> {
                 }
                 api.prevent_close();
                 if let Some(w) = app_clone.get_webview_window(LABEL) {
-                    let _ = w.hide();
+                    let _ = w.hide_with_webview();
                 }
                 tracing::debug!("theme-debug window: CloseRequested → prevent_close + hide");
             }
         });
     } else {
-        win.show()
+        win.show_with_webview()
             .map_err(|e| format!("显示主题调试窗口失败: {e}"))?;
     }
     let _ = win.unminimize();
@@ -2111,7 +2114,7 @@ pub fn show_welcome_window(app: &AppHandle) {
 
     // 已存在则直接 show + focus（安全兜底，正常不会走到——完成引导后不再弹）
     if let Some(win) = app.get_webview_window(LABEL) {
-        let _ = win.show();
+        let _ = win.show_with_webview();
         let _ = win.set_focus();
         return;
     }
@@ -2522,7 +2525,7 @@ fn reveal_sticky_window(win: &WebviewWindow, focus: bool) -> Result<(), String> 
         enable_rounded_corners(hwnd);
     }
 
-    win.show().map_err(|e| format!("显示便签窗口失败: {e}"))?;
+    win.show_with_webview().map_err(|e| format!("显示便签窗口失败: {e}"))?;
     let _ = win.unminimize();
     // 0.16.11：恢复路径（focus=false）不抢焦点，不影响主窗口 Alt+Space
     if focus {
@@ -2593,7 +2596,7 @@ pub fn restore_recording_overlay(app: &AppHandle) -> Result<(), String> {
         apply_cloak(HWND(hwnd.0 as _), false);
         force_topmost(HWND(hwnd.0 as _));
     }
-    win.show().map_err(|e| e.to_string())
+    win.show_with_webview().map_err(|e| e.to_string())
 }
 
 /// 0.16.11：退出前 flush 所有便签窗口的未保存内容。
@@ -2721,7 +2724,7 @@ fn clamp_sticky_geometry(x: i32, y: i32, width: i32, height: i32) -> (i32, i32, 
 /// 隐藏便签窗口（不删除数据）。
 pub fn hide_sticky_window(app: &AppHandle, sticky_id: &str) -> Result<(), String> {
     if let Some(win) = get_sticky_window(app, sticky_id) {
-        win.hide().map_err(|e| e.to_string())?;
+        win.hide_with_webview().map_err(|e| e.to_string())?;
         tracing::debug!(sticky_id, "sticky window: 已隐藏");
     }
     Ok(())
@@ -2787,7 +2790,7 @@ fn recycle_borrowed_spare(app: &AppHandle, label: &str) {
     };
     if can_recycle {
         // 先收起来再回预热态：它不会再显示任何便签。
-        let _ = window.hide();
+        let _ = window.hide_with_webview();
         let _ = window.eval("if (window.__stickyReset) window.__stickyReset();");
         tracing::debug!(
             spare_label = label,
@@ -2844,7 +2847,7 @@ pub fn show_voice_overlay(app: &AppHandle, owner_hwnd: Option<isize>) {
                 if let Some(hwnd) = hwnd {
                     apply_no_activate(hwnd);
                 }
-                win.show()
+                win.show_with_webview()
                     .map_err(|error| format!("显示 voice-overlay 失败: {error}"))?;
                 // hidden WebView2 复用后，Tauri 的 always_on_top 标记不一定会
                 // 重新把 HWND 提到 topmost 带顶部。任务栏本身也是 topmost，
@@ -2876,7 +2879,7 @@ pub fn show_voice_overlay(app: &AppHandle, owner_hwnd: Option<isize>) {
 pub fn hide_voice_overlay(app: &AppHandle) {
     cancel_pending_window_activation("voice-overlay");
     if let Some(win) = app.get_webview_window("voice-overlay") {
-        let _ = win.hide();
+        let _ = win.hide_with_webview();
     }
 }
 
@@ -3304,7 +3307,7 @@ pub fn show_image_editor_window(
         if let Some((label, session)) = &source_pin {
             demote_pin_for_editor(&app_for_activation, label, *session);
         }
-        if let Err(error) = win.show() {
+        if let Err(error) = win.show_with_webview() {
             restore_demoted_pin(&app_for_activation);
             return Err(error.to_string());
         }
@@ -3587,7 +3590,7 @@ fn activate_screenshot_overlay_window(
     win: WebviewWindow,
     session_js: String,
 ) -> Result<(), String> {
-    win.show()
+    win.show_with_webview()
         .map_err(|e| format!("显示截图 overlay 失败: {e}"))?;
     let win_for_post_show = win.clone();
     win.run_on_main_thread(move || {
@@ -3934,7 +3937,7 @@ pub fn hide_screenshot_overlay(app: &AppHandle) {
             // 避免 fullscreen 透明窗口 hide 触发的 DWM 全屏重组闪烁（视频场景尤为明显）。
             apply_cloak(HWND(hwnd.0 as _), true);
         }
-        let _ = win.hide();
+        let _ = win.hide_with_webview();
     }
     crate::platform::screenshot::end_session();
     // 同一 WebView 也承载通用图片编辑；看门狗/脚本兜底退出需释放两类短期载荷。
@@ -3952,7 +3955,7 @@ pub fn hide_image_editor_window(app: &AppHandle) {
     super::scroll_capture::reset_capture_input(app);
     cancel_pending_window_activation("chord-screenshot");
     if let Some(win) = app.get_webview_window("chord-screenshot") {
-        let _ = win.hide();
+        let _ = win.hide_with_webview();
     }
     crate::platform::image_editor::end_session();
     // 0.20.4：清除编辑器活跃标志，恢复 watchdog 正常行为
@@ -4099,7 +4102,7 @@ fn show_pin_window_inner(
             place_at_physical(HWND(hwnd.0 as _), win_x, win_y, win_w, win_h);
         }
         active_pins().lock().unwrap().insert(al.clone(), snapshot);
-        if let Err(error) = spare_win.eval(&js).and_then(|()| spare_win.show()) {
+        if let Err(error) = spare_win.eval(&js).and_then(|()| spare_win.show_with_webview()) {
             active_pins().lock().unwrap().remove(&al);
             let _ = spare_win.destroy();
             return Err(format!("显示预热钉图窗口失败: {error}"));
@@ -4190,7 +4193,7 @@ fn show_pin_window_inner(
                 let _ = win.destroy();
                 return;
             }
-            if let Err(e) = win.show() {
+            if let Err(e) = win.show_with_webview() {
                 tracing::error!(
                     pin_label = %init_label,
                     error = %e,
@@ -4461,7 +4464,7 @@ fn close_pin(app: &AppHandle, label: &str, expected: Option<(u64, u64)>) -> Resu
             return Ok(false);
         }
         if let Some(window) = app.get_webview_window(label) {
-            window.hide().map_err(|error| error.to_string())?;
+            window.hide_with_webview().map_err(|error| error.to_string())?;
         }
         pins.remove(label);
     }
@@ -4676,7 +4679,7 @@ pub fn hide_for_screenshot(app: &AppHandle) {
         if let Ok(hwnd) = win.hwnd() {
             apply_cloak(HWND(hwnd.0 as _), true);
         }
-        match win.hide() {
+        match win.hide_with_webview() {
             Ok(()) => {
                 let revision = transition_visibility(false);
                 let _ = app.emit(EventNames::HIDDEN, serde_json::json!({ "revision": revision }));
@@ -4691,7 +4694,7 @@ pub fn hide_for_screenshot(app: &AppHandle) {
     }
     // 联动隐藏右键菜单（保留窗口供下次复用）
     if let Some(menu_win) = app.get_webview_window("context-menu") {
-        let _ = menu_win.hide();
+        let _ = menu_win.hide_with_webview();
     }
 }
 
@@ -4812,7 +4815,7 @@ fn create_sticky_spare(app: &AppHandle) {
                         Some(sid) => request_sticky_close(&app_clone, &label_owned, &sid, api),
                         None => {
                             if let Some(w) = app_clone.get_webview_window(&label_owned) {
-                                let _ = w.hide();
+                                let _ = w.hide_with_webview();
                             }
                             tracing::debug!(spare_label = %label_owned, "sticky-spare: 空闲关闭 → hide");
                         }
@@ -5218,12 +5221,12 @@ pub fn open_settings(app: &AppHandle) {
     if let Some(h) = hwnd_raw {
         let hwnd = HWND(h.0 as _);
         place_at_physical(hwnd, fx, fy, win_w as u32, win_h as u32);
-        let _ = win.show();
+        let _ = win.show_with_webview();
         // 补一次：show 触发 WM_DPICHANGED 时 tao 会改尺寸，覆盖回来
         place_at_physical(hwnd, fx, fy, win_w as u32, win_h as u32);
     } else {
         let _ = win.set_position(PhysicalPosition::new(fx, fy));
-        let _ = win.show();
+        let _ = win.show_with_webview();
     }
     let _ = win.set_focus();
 }

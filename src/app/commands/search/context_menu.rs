@@ -1,6 +1,7 @@
 //! 独立右键菜单窗口 commands。
 
 use super::*;
+use crate::infra::platform::window::WindowVisibility;
 /// 会话与内容代次原子更新；旧协议 None 也必须与当前 None 严格匹配。
 struct ActiveMenu {
     id: String,
@@ -232,7 +233,7 @@ pub async fn show_context_menu(
             crate::infra::platform::window::place_at_physical(hwnd, x, y, w, h);
             crate::infra::platform::window::apply_cloak(hwnd, false);
             if !is_update || !menu.is_visible().unwrap_or(false) {
-                menu.show().map_err(|e| e.to_string())?;
+                menu.show_with_webview().map_err(|e| e.to_string())?;
                 // 覆盖 show / WM_DPICHANGED 带来的首次跨屏尺寸调整。
                 crate::infra::platform::window::place_at_physical(hwnd, x, y, w, h);
                 crate::infra::platform::window::force_topmost(hwnd);
@@ -242,7 +243,7 @@ pub async fn show_context_menu(
                 .map_err(|e| e.to_string())?;
             menu.set_position(tauri::PhysicalPosition::new(x, y))
                 .map_err(|e| e.to_string())?;
-            menu.show().map_err(|e| e.to_string())?;
+            menu.show_with_webview().map_err(|e| e.to_string())?;
         }
         menu.eval(&render_menu_script(&items, &theme, glass_opacity))
             .map_err(|e| e.to_string())?;
@@ -322,7 +323,7 @@ fn hide_context_menu_window(
                 true,
             );
         }
-        let _ = win.hide();
+        let _ = win.hide_with_webview();
         tracing::trace!("hide_context_menu: 已隐藏右键菜单窗口");
     }
     // Action callbacks have their own completion event; a dismissal must not

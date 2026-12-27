@@ -29,7 +29,7 @@ use crate::domain::sticky::{
     StickyWorkflowError, derive_sticky_title,
 };
 use crate::infra::platform::window::{
-    get_sticky_window, hide_sticky_window, release_sticky_window, show_sticky_window,
+    WindowVisibility, get_sticky_window, hide_sticky_window, release_sticky_window, show_sticky_window,
 };
 
 /// 便签宿主的错误。[`std::fmt::Display`] 的结果就是前端据以分类的稳定错误码。
@@ -504,7 +504,7 @@ async fn bring_to_desktop(app: &AppHandle, note: &StickyNote, at_cursor: bool) -
         {
             // 已在桌面的原窗口：不重设几何、不重载内容。
             if !window.is_visible().unwrap_or(false) {
-                window.show().map_err(|error| error.to_string())?;
+                window.show_with_webview().map_err(|error| error.to_string())?;
             }
             let _ = window.unminimize();
             return focus_window(&window, &note.id);

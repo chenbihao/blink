@@ -9,6 +9,9 @@
 //! - src/domain/** 禁止引用 crate::app 和 tauri::（包括 #[cfg(test)] 内）
 //! - src/infra/** 禁止引用 crate::app
 //! - 不禁止 infra 的平台实现使用 Tauri（infra/platform/window/windows.rs 属允许场景）
+//! - 全仓不得直接调用窗口的 `show()` / `hide()`（0.31.27）：二者只切原生窗口，
+//!   隐藏窗口里的 WebView 仍在后台渲染。窗口显隐须经 `WindowVisibility` 的
+//!   `show_with_webview` / `hide_with_webview`，扫描范围是 src/ 与 crates/*/src/
 //!
 //! 实现方式：轻量 Rust 源码逐行扫描（非 AST，但覆盖常见路径模式）：
 //! - 单行和多行 use
@@ -20,6 +23,15 @@
 //! - 合法的 domain→infra/domain 不误报
 
 use std::path::{Path, PathBuf};
+
+/// 只允许出现在 `WindowVisibility` 实现里的调用片段。
+const RAW_WINDOW_VISIBILITY_CALLS: [&str; 2] = [".show()", ".hide()"];
+
+/// 行尾带这个标记的调用只动原生窗口，是有意为之的例外，原因写在前一行注释里。
+const NATIVE_ONLY_VISIBILITY_MARKER: &str = "native-only visibility";
+
+/// `WindowVisibility` 的实现文件：`show()` / `hide()` 在这里与 WebView 可见性绑定。
+const WINDOW_VISIBILITY_IMPLEMENTATION: &str = "crates/blink-infra/src/platform/window/visibility.rs";
 
 /// 对仓库 src/domain 与 src/infra 执行分层守卫扫描，返回违规列表（空 = 通过）。
 fn check_repo_layers() -> Vec<String> {
@@ -36,6 +48,40 @@ fn check_repo_layers() -> Vec<String> {
     check_layer_for_dir(&src.join("infra"), &["crate::app"], "infra", &mut failures);
 
     failures
+}
+
+/// 对 src/ 与 crates/*/src/ 执行窗口显隐守卫扫描，返回违规列表（空 = 通过）。
+fn check_repo_window_visibility() -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.join("src")];
+    if let Ok(entries) = std::fs::read_dir(root.join("crates")) {
+        for entry in entries.flatten() {
+            let src = entry.path().join("src");
+            if src.is_dir() {
+                dirs.push(src);
+            }
+        }
+    }
+
+    let mut failures = Vec::new();
+    for dir in &dirs {
+        check_window_visibility_in_dir(&dir, &mut failures);
+    }
+    failures
+}
+
+/// 检查目录下所有 .rs 文件：窗口的 `show()` / `hide()` 不得绕过 `WindowVisibility` 直接调用。
+///
+/// 例外两类：实现文件自身，以及行尾带 [`NATIVE_ONLY_VISIBILITY_MARKER`] 的调用。
+fn check_window_visibility_in_dir(dir: &Path, failures: &mut Vec<String>) {
+    for (rel, line_num, line, call) in lines_mentioning(dir, &RAW_WINDOW_VISIBILITY_CALLS) {
+        if rel == WINDOW_VISIBILITY_IMPLEMENTATION || line.contains(NATIVE_ONLY_VISIBILITY_MARKER) {
+            continue;
+        }
+        failures.push(format!(
+            "窗口显隐守卫违反: {rel}:{line_num} 直接调用了窗口的 {call}，隐藏后 WebView 仍在后台渲染\n  > {line}\n  改用 WindowVisibility::show_with_webview / hide_with_webview；确需只动原生窗口时在行尾标注 `{NATIVE_ONLY_VISIBILITY_MARKER}`"
+        ));
+    }
 }
 
 /// 检查目录下所有 .rs 文件是否包含禁止的路径引用。
@@ -57,9 +103,24 @@ fn check_layer_for_dir(
     layer_name: &str,
     failures: &mut Vec<String>,
 ) {
+    for (rel, line_num, trimmed_line, forbidden) in lines_mentioning(dir, forbidden_paths) {
+        failures.push(format!(
+            "分层守卫违反: {layer_name} 层文件 {rel}:{line_num} 引用了 {forbidden}\n  > {trimmed_line}"
+        ));
+    }
+}
+
+/// 递归扫描目录下的 .rs 文件，返回代码文本里仍含任一 `fragments` 片段的行。
+///
+/// 每个命中是 `(相对仓库根的路径, 行号, 原始行, 命中的片段)`；目录不在仓库内时保留完整路径。
+fn lines_mentioning<'a>(
+    dir: &Path,
+    fragments: &[&'a str],
+) -> Vec<(String, usize, String, &'a str)> {
     let mut rs_files = Vec::new();
     collect_rust_files(dir, &mut rs_files);
 
+    let mut hits = Vec::new();
     for file in &rs_files {
         let Ok(content) = std::fs::read_to_string(file) else {
             continue;
@@ -75,23 +136,21 @@ fn check_layer_for_dir(
 
             // 剥离行内注释和字符串字面量
             let cleaned = strip_strings_and_comments(raw_line);
-
-            for forbidden in forbidden_paths {
-                if cleaned.contains(forbidden) {
-                    let rel = file
-                        .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
-                        .unwrap_or(file)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let trimmed_line = raw_line.trim();
-                    failures.push(format!(
-                        "分层守卫违反: {layer_name} 层文件 {rel}:{} 引用了 {forbidden}\n  > {trimmed_line}",
-                        line_num + 1
-                    ));
-                }
-            }
+            let Some(found) = fragments
+                .iter()
+                .find(|fragment| cleaned.contains(*fragment))
+            else {
+                continue;
+            };
+            let rel = file
+                .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            hits.push((rel, line_num + 1, raw_line.trim().to_owned(), *found));
         }
     }
+    hits
 }
 
 /// 剥离一行中的字符串字面量和行内注释。
@@ -152,7 +211,10 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_layer_for_dir, check_repo_layers, strip_strings_and_comments};
+    use super::{
+        check_layer_for_dir, check_repo_layers, check_repo_window_visibility,
+        check_window_visibility_in_dir, strip_strings_and_comments,
+    };
     use std::fs;
     use std::path::PathBuf;
 
@@ -194,6 +256,63 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    /// 全仓窗口显隐守卫：不得绕过 `WindowVisibility` 直接调用窗口的 show()/hide()。
+    /// 隐藏窗口仍在后台渲染的提交在这里被拦下（随 `cargo test --bin blink` 运行）。
+    #[test]
+    fn repo_window_visibility_guard_passes() {
+        let failures = check_repo_window_visibility();
+        assert!(
+            failures.is_empty(),
+            "窗口显隐没有同步 WebView 可见性，共 {} 处:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    // ── 窗口显隐守卫 fixture ──────────────────────────────────────────────
+
+    #[test]
+    fn window_visibility_guard_flags_direct_calls() {
+        let dir = make_tmp_dir(&[
+            ("a.rs", "fn f(w: &Window) { let _ = w.hide(); }\n"),
+            ("b.rs", "w\n    .show()\n    .map_err(|e| e.to_string())\n"),
+        ]);
+
+        let mut failures = Vec::new();
+        check_window_visibility_in_dir(&dir, &mut failures);
+        assert_eq!(
+            failures.len(),
+            2,
+            "直接调用的 hide()/show() 应各命中一次: {failures:?}"
+        );
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn window_visibility_guard_allows_synced_and_marked_calls() {
+        let dir = make_tmp_dir(&[
+            (
+                "a.rs",
+                "fn f(w: &Window) { let _ = w.hide_with_webview(); w.show_with_webview(); }\n",
+            ),
+            (
+                "b.rs",
+                "// 只动原生窗口的原因\nlet _ = w.hide(); // native-only visibility\n",
+            ),
+            ("c.rs", "// 用 hide_screenshot_overlay 而非 win.hide()\nlet s = \".show()\";\n"),
+        ]);
+
+        let mut failures = Vec::new();
+        check_window_visibility_in_dir(&dir, &mut failures);
+        assert!(
+            failures.is_empty(),
+            "同步调用、标注的例外、注释与字符串不应误报: {failures:?}"
+        );
+
+        cleanup(&dir);
     }
 
     // ── 正向 fixture：合法代码不应被误报 ──────────────────────────────────

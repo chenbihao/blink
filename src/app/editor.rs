@@ -27,6 +27,7 @@ use crate::domain::editor::{
 use crate::domain::event::CapabilityEnv;
 use crate::domain::sticky::StickyChangeSource;
 use crate::domain::sticky::StickyError;
+use crate::infra::platform::window::WindowVisibility;
 
 /// 编辑器窗口唯一 label（窗口、命令校验、事件 source 共用）。
 pub const CONTENT_EDITOR_LABEL: &str = "content-editor";
@@ -792,7 +793,7 @@ impl EditorSessionService {
     /// （实机表现为"卡鼠标一两秒"）。隐藏失败不阻断退出。
     fn hide_editor_window_for_exit(&self) {
         if let Some(win) = self.app.get_webview_window(CONTENT_EDITOR_LABEL)
-            && let Err(e) = win.hide()
+            && let Err(e) = win.hide_with_webview()
         {
             tracing::warn!(error = %e, "user exit: 编辑器窗口隐藏失败");
         }
