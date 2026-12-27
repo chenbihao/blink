@@ -24,11 +24,11 @@ import {checkArgs, degradedHint, installArgs, statusLine} from "./about-update.j
  * 初始化关于 Tab
  */
 export function initAboutTab() {
-    initDeveloperMode();
+    const developerMode = initDeveloperMode();
     // 初始化 Markdown 渲染器（vendor 脚本在 settings.html 底部加载）
     initMarkdown();
     loadAboutInfo();
-    initCheckUpdate();
+    initCheckUpdate(developerMode);
     initLicenseNotices();
 
     // 丝滑小妙招入口（0.25.28）：跨 tab 跳转统一走 navigation（spec-frontend §5.7）
@@ -166,7 +166,7 @@ async function loadAboutInfo() {
  *   tab 反复打 GitHub 匿名限流；「自动检查更新」关闭时不自动跑），结果渲染
  *   与手动按钮共用同一函数
  * - 安装：invoke install_update 立即返回 started，之后进度只走
- *   UPDATE_INSTALL_PROGRESS 事件（downloading → installing → 应用被
+ *   UPDATE_INSTALL_PROGRESS 事件（connecting → downloading → verifying → installing → 应用被
  *   安装器接管自动重启，即成功终点）；检查阶段失败走 invoke 错误，
  *   下载阶段失败走 failed 事件。
  *
@@ -178,7 +178,7 @@ async function loadAboutInfo() {
  * 后端按 tag 取清单。本次运行内的自动检查与「更新日志」补查沿用最近一次检查的
  * 范围；各路检查以序号定序，过期响应丢弃（spec-frontend §5.1）。
  */
-function initCheckUpdate() {
+function initCheckUpdate(developerMode) {
     const btn = document.getElementById("about-check-update");
     const preBtn = document.getElementById("about-check-prerelease");
     const updateEl = document.getElementById("about-update");
@@ -189,36 +189,77 @@ function initCheckUpdate() {
     const progressBar = document.getElementById("about-update-progress-bar");
     if (!btn || !updateEl) return;
 
-    // 事件监听在初始化注册一次（settings 窗口常驻）；百分比只更新数值文案，
-    // 阶段文案由 stage 驱动，参照本地引擎「阶段/进度分离」惯例但单事件承载
-    listen(EVENTS.UPDATE_INSTALL_PROGRESS, (event) => {
+    const sourceEl = document.getElementById("about-update-source");
+    const rateEl = document.getElementById("about-update-rate");
+
+    function setInstalling(active) {
+        installing = active;
+        btn.disabled = active;
+        if (preBtn) preBtn.disabled = active;
+        installBtn.disabled = active;
+    }
+
+    function failInstall(error, manualUrl) {
+        setInstalling(false);
+        progressEl.hidden = true;
+        updateEl.textContent = /响应体中断|error decoding response body/i.test(error)
+            ? t("about.update.interrupted") : friendlyUpdateError(error, "更新失败");
+        appendReleaseLink(updateEl, manualUrl || lastCheckResult?.manual_url || lastCheckResult?.release_url,
+            t("about.update.manual"));
+        installBtn.hidden = !lastCheckResult?.has_update;
+    }
+
+    // 先注册再发命令。started 可能晚于首个进度甚至失败事件，不再用它重置进度条。
+    const listening = listen(EVENTS.UPDATE_INSTALL_PROGRESS, (event) => {
+        if (!installing) return;
         const p = event?.payload || {};
-        if (p.stage === "downloading") {
-            progressEl.hidden = false;
-            if (p.total) {
-                const pct = Math.min(100, Math.round((p.downloaded / p.total) * 100));
-                progressBar.style.width = `${pct}%`;
-                progressBar.classList.remove("about-update-progress-indeterminate");
-                updateEl.textContent = t("about.update.downloading", {percent: pct});
-            } else {
-                // total 未知：不确定态动画 + 已下载字节数
-                progressBar.style.width = "100%";
-                progressBar.classList.add("about-update-progress-indeterminate");
-                updateEl.textContent = t("about.update.downloading_no_size", {
-                    downloaded: formatBytes(p.downloaded),
-                });
-            }
-        } else if (p.stage === "installing") {
-            progressEl.hidden = false;
+        if (p.stage === "failed") {
+            failInstall(p.error, p.manual_url);
+            return;
+        }
+        progressEl.hidden = false;
+        if (p.stage === "verifying" || p.stage === "installing") {
             progressBar.style.width = "100%";
             progressBar.classList.remove("about-update-progress-indeterminate");
-            updateEl.textContent = t("about.update.installing");
-        } else if (p.stage === "failed") {
-            progressEl.hidden = true;
-            updateEl.textContent = friendlyUpdateError(p.error, "更新失败");
-            installBtn.hidden = false;
-            installBtn.disabled = false;
+            updateEl.textContent = t(p.stage === "verifying" ? "about.update.verifying" : "about.update.installing");
+            rateEl.textContent = "";
+            return;
         }
+        sourceEl.textContent = p.source
+            ? t("about.update.source", {host: p.source, index: p.attempt, count: p.attempts}) : "";
+        if (p.stage === "connecting") {
+            updateEl.textContent = t(p.attempt > 1 ? "about.update.switching" : "about.update.connecting");
+            rateEl.textContent = "";
+            progressBar.classList.remove("about-update-progress-indeterminate");
+            progressBar.style.width = "0%";
+            return;
+        }
+        const downloaded = formatBytes(p.downloaded);
+        const size = p.total ? downloaded + " / " + formatBytes(p.total) : "";
+        const speed = p.bytes_per_second != null
+            ? t("about.update.speed", {speed: formatBytes(p.bytes_per_second)}) : "";
+        rateEl.textContent = [size, speed].filter(Boolean).join(" · ");
+        progressBar.classList.toggle("about-update-progress-indeterminate", !p.total);
+        if (p.total) {
+            const pct = Math.min(100, Math.round((p.downloaded / p.total) * 100));
+            progressBar.style.width = pct + "%";
+            updateEl.textContent = t("about.update.downloading", {percent: pct});
+        } else {
+            progressBar.style.width = "100%";
+            updateEl.textContent = t("about.update.downloading_no_size", {downloaded});
+        }
+    });
+
+    // 关闭调试入口时丢弃预发布结果和在途检查，后续自动检查恢复正式版范围。
+    document.getElementById("developer-mode-hide")?.addEventListener("click", () => {
+        if (!lastCheckInclusive) return;
+        ++checkSeq;
+        lastCheckInclusive = false;
+        lastCheckResult = null;
+        notesMode = null;
+        if (notesEl) notesEl.hidden = true;
+        if (installBtn) installBtn.hidden = true;
+        if (!installing) updateEl.hidden = true;
     });
 
     /**
@@ -228,6 +269,7 @@ function initCheckUpdate() {
      * @returns {Promise<boolean>} 结果是否已落地；被后发起的检查取代时为 false
      */
     async function runCheck({includePrerelease = false} = {}) {
+        if (installing || (includePrerelease && !developerMode?.enabled)) return false;
         const seq = ++checkSeq;
         lastCheckInclusive = includePrerelease;
         updateEl.hidden = false;
@@ -256,7 +298,7 @@ function initCheckUpdate() {
         try {
             await runCheck();
         } finally {
-            btn.disabled = false;
+            btn.disabled = installing;
         }
     });
 
@@ -267,7 +309,7 @@ function initCheckUpdate() {
         try {
             await runCheck({includePrerelease: true});
         } finally {
-            preBtn.disabled = false;
+            preBtn.disabled = installing;
         }
     });
 
@@ -294,28 +336,23 @@ function initCheckUpdate() {
 
     if (installBtn) {
         installBtn.addEventListener("click", async () => {
-            installBtn.disabled = true;
+            if (installing || !lastCheckResult?.has_update) return;
+            const selected = lastCheckResult;
+            ++checkSeq;
+            setInstalling(true);
             updateEl.hidden = false;
             updateEl.textContent = t("about.update.preparing");
-            if (progressEl) progressEl.hidden = true;
+            progressEl.hidden = true;
             try {
-                const r = await invoke("install_update", installArgs(lastCheckResult));
+                await listening;
+                const r = await invoke("install_update", installArgs(selected));
                 if (r.status === "no_update") {
-                    // 检查展示与点击之间版本状态可能变化（如已装新版）
+                    setInstalling(false);
                     updateEl.textContent = t("about.update.latest");
                     installBtn.hidden = true;
-                } else {
-                    // started —— 进度条归零，后续状态全部由事件驱动
-                    if (progressEl) {
-                        progressEl.hidden = false;
-                        progressBar.style.width = "0%";
-                    }
-                    // 应用即将被安装器接管并自动重启；按钮保持 disabled 防误触
                 }
             } catch (e) {
-                const err = normalizeError(e);
-                updateEl.textContent = friendlyUpdateError(err.message, "更新失败");
-                installBtn.disabled = false;
+                failInstall(normalizeError(e).message, selected.manual_url || selected.release_url);
                 console.error("install_update failed:", e);
             }
         });
@@ -344,6 +381,7 @@ let lastCheckInclusive = false;
  * 而两种范围的结果不同，只接受最新一次发起的响应。
  */
 let checkSeq = 0;
+let installing = false;
 
 /**
  * 日志区当前展示模式：null = 收起；"pending" = 检查发现更新后的待更新版本
@@ -358,6 +396,7 @@ let notesMode = null;
  * 范围沿用本会话最近一次检查（0.31.12）；迟到的响应按序号丢弃。
  */
 export function onAboutTabActivated() {
+    if (installing) return;
     const toggle = document.getElementById("about-auto-check");
     if (toggle && !toggle.checked) return;
     const now = Date.now();
@@ -400,14 +439,7 @@ function renderCheckResult(r, {includePrerelease = lastCheckInclusive} = {}) {
         if (r.has_update) {
             // .external-link + data-url 走统一外链委托（外部浏览器打开）；
             // .about-update-link 套用项目统一超链样式（accent 色）
-            if (url) {
-                const link = document.createElement("a");
-                link.href = "#";
-                link.className = "external-link about-update-link";
-                link.dataset.url = url;
-                link.textContent = "查看";
-                updateEl.append(" · ", link);
-            }
+            appendReleaseLink(updateEl, url, "查看");
             if (installBtn) installBtn.hidden = false;
             renderUpdateNotes(notesEl, r);
             notesMode = "pending";
@@ -566,9 +598,17 @@ function appendNotesSection(notesEl, u, {showTag, currentVersion} = {}) {
     notesEl.appendChild(section);
 }
 
-/**
- * 字节数转用户可读文本（进度 total 未知时的退化展示）。
- */
+function appendReleaseLink(container, url, label) {
+    if (!url) return;
+    const link = document.createElement("a");
+    link.href = "#";
+    link.className = "external-link about-update-link";
+    link.dataset.url = url;
+    link.textContent = label;
+    container.append(" · ", link);
+}
+
+/** 下载量与每秒速率共用单位。 */
 function formatBytes(bytes) {
     const n = Number(bytes) || 0;
     if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;

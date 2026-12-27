@@ -297,11 +297,22 @@ body {
 }
 
 .about-update {
-    margin-left: 8px;
-    padding-left: 10px;
+    margin-top: var(--space-sm);
+    color: var(--text);
     font-size: var(--text-base);
-    color: var(--text-faint);
-    border-left: 1px solid var(--surface);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.about-update-details {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    margin-top: var(--space-sm);
+    color: var(--text-sub);
+    font-size: var(--text-base);
+    font-variant-numeric: tabular-nums;
 }
 
 .about-update-link {
@@ -313,11 +324,10 @@ body {
     text-decoration: underline;
 }
 
-/* 0.25.10：一键更新下载进度条（版本行下方细条，出现/消失单次跳变可接受） */
-.about-update-progress {
-    margin-top: var(--space-sm, 8px);
+.about-update-track {
+    margin-top: var(--space-sm);
     height: 4px;
-    border-radius: 2px;
+    border-radius: var(--radius-sm);
     background: var(--surface);
     overflow: hidden;
 }

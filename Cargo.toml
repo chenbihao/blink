@@ -1,6 +1,6 @@
 [package]
 name = "blink"
-version = "0.31.27"
+version = "0.31.28"
 edition = "2024"
 description = "Blink — Windows Universal Action Layer"
 license = "MIT"
@@ -130,7 +130,9 @@ tauri-plugin-autostart = "2.5.1"
 tauri-plugin-dialog = "2.7.1"
 # 0.25.10 应用内一键更新：检测/下载/验签/静默安装（NSIS passive）。
 # updater 2.13 起要求 tauri ^2.12，与当前 Tauri 2.12 系列兼容。
-tauri-plugin-updater = "2.12.0"
+tauri-plugin-updater = "2.13.1"
+# 自行换源下载时，在调用 updater.install 之前执行与插件相同的签名校验。
+minisign-verify = "0.2.5"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

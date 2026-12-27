@@ -278,7 +278,10 @@ impl EventNames {
 
     // ── 应用更新（0.25.10）──
     /// 应用内一键更新（tauri-plugin-updater）安装进度。payload:
-    /// `{ stage, downloaded, total, error? }`。
+    /// 除 stage、downloaded、total、error 外，带 source（仅主机名）、attempt、
+    /// attempts、bytes_per_second 和 manual_url（本仓库版本页）。
+    /// - connecting：正尝试连接一个新来源，计数及速度重置。
+    /// - verifying：正在校验签名。
     ///
     /// - `stage: "downloading"`：下载中，`downloaded`/`total` 为字节计数
     ///   （`total` 为 null 表示大小未知；进度已节流 ≥200ms/条）。

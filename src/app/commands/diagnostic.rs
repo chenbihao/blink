@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::Manager;
-use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::app::update_reminder::version_gt;
+
+mod update_package;
 
 /// 设置页-存储：获取四库统计信息（0.12.0 DB 四层拆分）。
 ///
@@ -793,6 +794,7 @@ fn outcome_to_json(outcome: &UpdateCheckOutcome) -> serde_json::Value {
         "current_version": outcome.current_version,
         "latest_version": outcome.latest_version,
         "release_url": outcome.release_url,
+        "manual_url": update_package::release_url(&outcome.latest_version),
         "release_notes": outcome.release_notes,
         "degraded": outcome.degraded,
         // 降级时如实带出原因与来源（前端按真实 wire 字段名消费）；非降级为 null
@@ -931,27 +933,6 @@ fn extract_changelog(notes: &str) -> String {
 /// 所有可返回的错误路径与防御分支都显式复位。
 static UPDATE_INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// 进度事件发送 helper（stage: downloading / installing / failed）。
-fn emit_update_progress(
-    app: &tauri::AppHandle,
-    stage: &str,
-    downloaded: u64,
-    total: Option<u64>,
-    error: Option<&str>,
-) {
-    if let Err(e) = app.emit(
-        crate::infra::event_names::EventNames::UPDATE_INSTALL_PROGRESS,
-        serde_json::json!({
-            "stage": stage,
-            "downloaded": downloaded,
-            "total": total,
-            "error": error,
-        }),
-    ) {
-        tracing::debug!(%e, "emit UPDATE_INSTALL_PROGRESS 失败");
-    }
-}
-
 /// updater 清单地址（0.31.12 提取为纯函数，供单测覆盖）。
 ///
 /// - 不指定目标版本：`releases/latest/download/latest.json`。GitHub 把 `latest`
@@ -1002,12 +983,13 @@ async fn check_updater_update(
 
     let mut builder = app.updater_builder();
     builder = builder
+        .timeout(CheckTimeouts::default().main_chain)
         .endpoints(endpoints)
         .map_err(|e| format!("更新地址配置失败: {e}"))?;
     if let Some(ref proxy) = proxy_url {
         match tauri::Url::parse(proxy) {
             Ok(u) => builder = builder.proxy(u),
-            Err(e) => tracing::warn!(proxy = %proxy, %e, "install_update: 代理配置无效，回退直连"),
+            Err(e) => tracing::warn!(%e, "install_update: 代理配置无效，回退直连"),
         }
     }
     builder = builder.on_before_exit(|| {
@@ -1034,11 +1016,8 @@ async fn check_updater_update(
 
 /// 设置页-关于：一键下载并安装更新。
 ///
-/// 流程：拉取 latest.json（主站 → 加速代理候选链，见
-/// `infra::utils::mirrors::github_proxy_candidates`）→ minisign 验签（公钥嵌在
-/// tauri.conf.json）→ 版本比较（仅升不降）→ 下载（进度经 `UPDATE_INSTALL_PROGRESS`
-/// 事件推送，≥200ms 节流）→ 启动 NSIS 安装器（passive 进度条）→ 应用退出，
-/// 安装完成后自动重启。
+/// 流程：拉取清单并比较版本 → 逐源下载 → 校验安装包签名 → 启动 NSIS 安装器。
+/// 通过 UPDATE_INSTALL_PROGRESS 推送各阶段和字节进度，安装后自动重启。
 ///
 /// 检查在本 command 内同步执行：返回 `{status: "no_update"}` 或
 /// `{status: "started", version}`；下载/安装在后台任务进行，结果只通过事件
@@ -1082,149 +1061,17 @@ pub async fn install_update(
         }
     };
     let install_version = update.version.clone();
-    let version_for_task = install_version.clone();
     tracing::info!(version = %install_version, "install_update: 开始下载更新");
-
-    // 0.28.27：安装包接入镜像候选——描述文件（latest.json）端点候选链之外，
-    // 安装包本体 URL 也按「国内镜像优先」偏好展开（GitHub release 资产 → 官方
-    // 主站 + 加速代理）。字节经共享下载内核累积后交 `update.install(bytes)`
-    // 走插件原生验签（minisign 公钥在 tauri.conf.json）——镜像只换传输源，
-    // 不放宽签名校验。磁盘暂存文件仅作传输中转，安装读取内存字节。
-    let package_url = update.download_url.as_str().to_string();
-    let package_candidates = crate::infra::utils::mirrors::download_candidates(&package_url);
-    tracing::debug!(
-        version = %install_version,
-        package = %crate::infra::utils::download::sanitize_url_for_log(&package_url),
-        candidates = package_candidates.len(),
-        mirror_first = crate::infra::utils::mirrors::prefer_cn_mirror(),
-    );
-
-    let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {
-        // 共享进度快照：下载闭包写入，下载完成闭包与错误路径读取。
-        let progress = std::sync::Arc::new(std::sync::Mutex::new((0u64, None::<u64>)));
-
-        let client = crate::infra::net::client(crate::infra::net::RequestCategory::Update);
-        let limits = crate::infra::utils::download::StreamLimits {
-            request_timeout: std::time::Duration::from_secs(600),
-            stall_timeout: std::time::Duration::from_secs(60),
-            max_bytes: Some(crate::infra::utils::download::UPDATE_PACKAGE_MAX_BYTES),
-            deadline: None,
-        };
-        let prog_chunk = progress.clone();
-        let app_chunk = app_for_task.clone();
-        let tmp_path = updater_tmp_path();
-        let mut bytes: Option<Vec<u8>> = None;
-        let mut last_err: Option<String> = None;
-        for candidate in &package_candidates {
-            // 换源后进度从 0 重新计数（内核回调累计字节）
-            let mut last_emit: Option<std::time::Instant> = None;
-            let hash = std::sync::Mutex::new(Vec::<u8>::new());
-            let result = crate::infra::utils::download::stream_to_file(
-                &client,
-                candidate,
-                std::path::Path::new(&tmp_path),
-                &limits,
-                None,
-                |chunk, total| {
-                    let mut p = prog_chunk.lock().unwrap();
-                    p.0 = chunk;
-                    p.1 = total;
-                    drop(p);
-                    // 节流：≥200ms 才发一条，避免 IPC 事件洪泛
-                    let now = std::time::Instant::now();
-                    if last_emit
-                        .map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_millis(200))
-                    {
-                        last_emit = Some(now);
-                        let p = prog_chunk.lock().unwrap();
-                        emit_update_progress(&app_chunk, "downloading", p.0, p.1, None);
-                    }
-                },
-                |chunk: &[u8]| hash.lock().unwrap().extend_from_slice(chunk),
-            )
-            .await;
-            match result {
-                Ok(outcome) => {
-                    bytes = Some(hash.into_inner().unwrap());
-                    tracing::info!(
-                        url = %crate::infra::utils::download::sanitize_url_for_log(candidate),
-                        bytes = outcome.bytes,
-                        speed = %crate::infra::utils::download::format_speed(outcome.bytes, outcome.elapsed),
-                        "更新安装包下载完成（待验签安装）"
-                    );
-                    break;
-                }
-                Err(crate::infra::utils::download::AttemptError::Local { reason }) => {
-                    last_err = Some(reason);
-                    break;  // 本地错误不换源
-                }
-                Err(crate::infra::utils::download::AttemptError::Retryable { reason }) => {
-                    tracing::warn!(
-                        url = %crate::infra::utils::download::sanitize_url_for_log(candidate),
-                        error = %reason,
-                        "更新安装包下载失败"
-                    );
-                    last_err = Some(reason);
-                }
-                Err(crate::infra::utils::download::AttemptError::Cancelled) => {
-                    last_err = Some("已取消".into());
-                    break;
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&tmp_path);
-
-        if bytes.is_none() {
-            let message = last_err.unwrap_or_else(|| "无可用下载源".into());
-            tracing::warn!(version = %version_for_task, error = %message, "install_update: 安装包下载失败");
-            let (downloaded, total) = *progress.lock().unwrap();
-            emit_update_progress(&app_for_task, "failed", downloaded, total, Some(&message));
-            UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
-            return;
-        }
-
-        // 验签 + 安装（插件原生 install：minisign 验签失败即拒绝安装）
-        let prog_finish = progress.clone();
-        let app_for_finish = app_for_task.clone();
-        let (downloaded, total) = *prog_finish.lock().unwrap();
-        emit_update_progress(&app_for_finish, "installing", downloaded, total, None);
-        let install_result = update.install(bytes.unwrap());
-        match install_result {
-            Ok(()) => {
-                // Windows 上安装阶段进程会被 exit(0)，正常不应到达这里；
-                // 防御性复位，避免标志位卡死
-                UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
-                tracing::info!(
-                    version = %version_for_task,
-                    "install_update: 下载安装流程返回（预期进程已被安装器接管）"
-                );
-            }
-            Err(e) => {
-                UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
-                tracing::warn!(version = %version_for_task, error = %e, "install_update: 下载/安装失败");
-                let (downloaded, total) = *progress.lock().unwrap();
-                emit_update_progress(
-                    &app_for_task,
-                    "failed",
-                    downloaded,
-                    total,
-                    Some(&e.to_string()),
-                );
-            }
+        let mut progress = update_package::Progress::default();
+        let result = progress.download_and_install(&app, update).await;
+        UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+        if let Err(error) = result {
+            progress.failed(&app, error);
         }
     });
 
     Ok(serde_json::json!({ "status": "started", "version": install_version }))
-}
-
-/// 更新安装包下载暂存路径（共享内核按文件落盘；字节同时累积在内存供验签安装，
-/// 该临时文件仅作传输中转，安装读取内存字节，不信任磁盘暂存）。
-fn updater_tmp_path() -> String {
-    std::env::temp_dir()
-        .join(format!("blink-updater-{}.exe", std::process::id()))
-        .display()
-        .to_string()
 }
 
 /// 打开当天日志文件（资源管理器中定位；文件不存在则打开文件夹）。

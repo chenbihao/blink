@@ -221,8 +221,9 @@ export const EVENTS = Object.freeze({
     // ── 应用更新（0.25.10）──
     /**
      * 应用内一键更新（tauri-plugin-updater）安装进度。
-     * payload: { stage, downloaded, total, error? }
-     * stage: "downloading"（下载中，字节进度已节流 ≥200ms/条）
+     * payload: { stage, downloaded, total, error, source, attempt, attempts, bytes_per_second, manual_url }
+     * stage: "connecting"（开始尝试新来源）| "verifying"（验签中）
+     *      | "downloading"（下载中，字节进度已节流 ≥200ms/条）
      *      | "installing"（安装器已启动，应用即将退出并自动重启）
      *      | "failed"（任一环节失败，error 为用户可读原因）。
      * 应用退出后事件不再产生，以「应用自动重启」作为成功终点。

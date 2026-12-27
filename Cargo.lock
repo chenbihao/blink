@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "blink"
-version = "0.31.27"
+version = "0.31.28"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -623,6 +623,7 @@ dependencies = [
  "kaldi-native-fbank",
  "keyring",
  "keyring-core",
+ "minisign-verify",
  "ndarray",
  "nucleo",
  "oar-ocr",

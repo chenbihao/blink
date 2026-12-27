@@ -24,7 +24,7 @@ use crate::domain::plugin::{
 
 /// 目录内存缓存有效期：窗口内重复 get_plugin_catalog 不再发网络请求。
 const CATALOG_TTL: Duration = Duration::from_secs(5 * 60);
-/// 目录拉取总时限（json 小文件，与 Update 类别同量级）。
+/// 单个目录请求的总时限，包含响应体。
 const CATALOG_FETCH_BUDGET: Duration = Duration::from_secs(15);
 /// 资产下载总时限（词库约百 MB，与托管运行时下载同预算）。
 const ASSET_DOWNLOAD_BUDGET: Duration = Duration::from_secs(600);
@@ -231,9 +231,12 @@ async fn fetch_catalog(endpoint: &str) -> Result<PluginCatalog, String> {
     let mut last_err = String::from("无候选端点");
     for url in &candidates {
         let attempt = async {
-            let raw = tokio::time::timeout(CATALOG_FETCH_BUDGET, client.get(url).send())
+            // 请求级覆盖 Update 客户端的 10s 默认值，读取正文也受同一预算约束。
+            let raw = client
+                .get(url)
+                .timeout(CATALOG_FETCH_BUDGET)
+                .send()
                 .await
-                .map_err(|_| "拉取超时".to_string())?
                 .map_err(|e| e.to_string())?;
             if !raw.status().is_success() {
                 return Err(format!("HTTP {}", raw.status()));
@@ -762,6 +765,27 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_body_uses_its_own_fifteen_second_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/catalog", listener.local_addr().unwrap());
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{").await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(11)).await;
+            tokio::time::resume();
+            socket.write_all(b"\"format_version\":1}").await.unwrap();
+        };
+        let ((), result) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(server, fetch_catalog(&endpoint))
+        }).await.unwrap();
+        assert_eq!(result.unwrap().format_version, 1);
+    }
 
     #[test]
     fn catalog_response_exposes_the_frontend_dev_mode_field() {
